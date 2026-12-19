@@ -1,0 +1,17 @@
+Package: cero-ve-native
+Version: 1.0.3
+Architecture: amd64
+Maintainer: CeroSphere <cerosphere@gmail.com>
+Depends: qemu-system-x86, qemu-utils, novnc, libjs-xterm, lxc, lxcfs, uidmap, curl, wget, xz-utils, zstd, bzip2, gnupg, rsync, e2fsprogs, usbutils, ca-certificates, iproute2, ifupdown2, nftables, genisoimage, openssl, pciutils, nfs-common, cifs-utils, samba, smartmontools, hdparm, mdadm, btrfs-progs, xfsprogs, ntfs-3g, lzop, ovmf, bridge-utils, swtpm, swtpm-tools, attr, openssh-client, parted, dosfstools, squashfs-tools
+Recommends: dnsmasq, lvm2, zfsutils-linux, open-iscsi, gdisk, certbot, corosync, ldap-utils, socat
+Filename: ./cero-ve-native_1.0.3_amd64.deb
+Size: 2827908
+MD5sum: fdb45231be9fdb41affd7aaa4d427ac5
+SHA1: 2586bda5a55a099ba8d42031c807dfde93a6a86e
+SHA256: 9466c27ad7098a84ea70e06c14ca5fc261dc5640385f5f866514a11c60ed9fbd
+Section: admin
+Priority: optional
+Description: Cero VE Native 100% Rust Hypervisor (KVM/QEMU + LXC)
+ Ultra-lightweight, Proxmox-free virtualization platform built in Rust on
+ Debian 13 (Trixie) with embedded responsive CeroSphere Web UI (~150-250 MB RAM idle).
+
