@@ -987,6 +987,9 @@ fn execute_install<F: FnMut(u16, &str)>(p: &InstallParams, mut on_progress: F) -
     let _ = fs::create_dir_all("/target/etc/default");
     let _ = fs::write("/target/etc/default/lxc-net", "USE_LXC_BRIDGE=\"false\"\n");
     let _ = fs::remove_file("/target/etc/systemd/system/multi-user.target.wants/lxc-net.service");
+    if !Path::new("/target/var/lib/cero-ve/cluster.json").exists() {
+        let _ = fs::remove_file("/target/etc/systemd/system/multi-user.target.wants/corosync.service");
+    }
 
     if p.static_mode && !p.dns.is_empty() {
         let _ = fs::write("/target/etc/resolv.conf", format!("nameserver {}\n", p.dns));

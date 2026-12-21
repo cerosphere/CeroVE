@@ -110,6 +110,9 @@ export DEBIAN_FRONTEND=noninteractive
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 apt-get install -y /tmp/cero-ve-native.deb
 rm -f /tmp/cero-ve-native.deb
+# corosync is a Recommends so dpkg configures it after cero-ve-native postinst; disable on standalone image
+systemctl disable corosync.service 2>/dev/null || true
+rm -f /etc/systemd/system/multi-user.target.wants/corosync.service
 apt-get clean
 rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 CHROOT_CERO
