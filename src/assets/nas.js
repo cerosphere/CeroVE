@@ -22,6 +22,7 @@ const ICO = {
   grid: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`,
   list: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>`,
   home: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>`,
+  more: `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5.5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="18.5" r="1.8"/></svg>`,
 };
 
 const PREVIEW_IMG = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
@@ -44,6 +45,7 @@ const st = {
   err: "",
   editingShare: null,
   trashCount: null,
+  menuPath: null,
 };
 
 function loadPins() {
@@ -366,35 +368,26 @@ function renderEntries() {
     return `<div class="card-body"><div class="fm-grid">${st.entries
       .map((e) => {
         const pinned = st.pins.includes(e.path);
-        const dlUrl = `/api/v1/files/download?path=${encodeURIComponent(e.path)}`;
-        return `<div class="fm-tile">
+        const on = st.menuPath === e.path;
+        return `<div class="fm-tile" data-entry-path="${esc(e.path)}">
+          <button type="button" class="fm-kebab ${on ? "on" : ""}" data-kebab="${esc(e.path)}" title="Actions" aria-label="Actions for ${esc(e.name)}" aria-haspopup="menu" aria-expanded="${on}">${ICO.more}</button>
           <button type="button" class="fm-tile-open" data-entry-open="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}" data-ext="${esc(e.ext)}" title="${esc(e.name)}">
             <span class="fm-tile-icw">${e.is_dir ? SVG_FOLDER(52) : SVG_FILE(52)}${pinned ? `<span class="fm-pin-dot" title="Pinned">*</span>` : ""}</span>
             <span class="fm-tile-name">${esc(e.name)}</span>
             <span class="fm-tile-meta mono">${e.is_dir ? "Folder" : fmtBytes(e.size)}</span>
           </button>
-          <div class="fm-tile-acts">
-            ${e.is_dir ? `<button type="button" class="btn xs ghost" data-pin="${esc(e.path)}">${pinned ? "Unpin" : "Pin"}</button>` : `<a class="btn xs ghost" href="${dlUrl}">DL</a>`}
-            <button type="button" class="btn xs ghost" data-rename="${esc(e.path)}" data-old-name="${esc(e.name)}">Ren</button>
-            <button type="button" class="btn xs danger-outline" data-trash="${esc(e.path)}" data-name="${esc(e.name)}">Del</button>
-          </div>
         </div>`;
       })
       .join("")}</div></div>`;
   }
-  return `<div class="tbl-wrap"><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th><th style="text-align:right">Actions</th></tr></thead><tbody>${st.entries
+  return `<div class="tbl-wrap"><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th><th style="width:52px;text-align:right"></th></tr></thead><tbody>${st.entries
     .map((e) => {
-      const pinned = st.pins.includes(e.path);
-      const dlUrl = `/api/v1/files/download?path=${encodeURIComponent(e.path)}`;
-      return `<tr>
+      const on = st.menuPath === e.path;
+      return `<tr class="fm-row" data-entry-path="${esc(e.path)}">
         <td><button type="button" class="row-name-btn" data-entry-open="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}" data-ext="${esc(e.ext)}">${e.is_dir ? SVG_FOLDER(22) : SVG_FILE(22)}<span>${esc(e.name)}</span></button></td>
         <td class="mono">${e.is_dir ? "-" : fmtBytes(e.size)}</td>
         <td class="dim">${esc(fmtDate(e.modified))}</td>
-        <td style="text-align:right"><div class="row-acts">
-          ${e.is_dir ? `<button type="button" class="btn xs ghost" data-pin="${esc(e.path)}">${pinned ? "Unpin" : "Pin"}</button>` : `<a class="btn xs ghost" href="${dlUrl}">Download</a>`}
-          <button type="button" class="btn xs ghost" data-rename="${esc(e.path)}" data-old-name="${esc(e.name)}">Rename</button>
-          <button type="button" class="btn xs danger-outline" data-trash="${esc(e.path)}" data-name="${esc(e.name)}">Trash</button>
-        </div></td>
+        <td style="text-align:right"><button type="button" class="fm-kebab ${on ? "on" : ""}" data-kebab="${esc(e.path)}" title="Actions" aria-label="Actions for ${esc(e.name)}" aria-haspopup="menu" aria-expanded="${on}">${ICO.more}</button></td>
       </tr>`;
     })
     .join("")}</tbody></table></div>`;
@@ -531,7 +524,136 @@ function renderShares() {
     </section>`;
 }
 
+function closeItemMenu() {
+  st.menuPath = null;
+  const host = $("#fm-menu");
+  if (host) host.remove();
+  document.querySelectorAll(".fm-kebab.on").forEach((b) => {
+    b.classList.remove("on");
+    b.setAttribute("aria-expanded", "false");
+  });
+}
+
+function openItemMenu(path, rect = null, pt = null, triggerBtn = null) {
+  const e = st.entries.find((x) => x.path === path);
+  if (!e) return;
+  closeItemMenu();
+  st.menuPath = path;
+  if (triggerBtn) {
+    triggerBtn.classList.add("on");
+    triggerBtn.setAttribute("aria-expanded", "true");
+  }
+  const pinned = st.pins.includes(e.path);
+  const dlUrl = `/api/v1/files/download?path=${encodeURIComponent(e.path)}`;
+  const mi = (label, act, cls = "") => `<button type="button" class="fm-mi ${cls}" role="menuitem" data-mi-act="${act}" data-mi-path="${esc(e.path)}">${label}</button>`;
+  const sep = `<div class="fm-mi-sep" role="separator"></div>`;
+  const parts = [
+    e.is_dir ? "" : `<a class="fm-mi" role="menuitem" href="${dlUrl}">Download</a>`,
+    mi("Copy path", "copypath"),
+    sep,
+    e.is_dir ? mi(pinned ? "Unpin from sidebar" : "Pin to sidebar", "pin", pinned ? "on" : "") : "",
+    mi("Rename", "rename"),
+    e.is_dir ? mi("Share via SMB", "share") : "",
+    sep,
+    mi("Move to Trash", "trash"),
+    mi("Delete permanently", "purge", "danger"),
+  ].filter(Boolean);
+  const host = document.createElement("div");
+  host.id = "fm-menu";
+  host.className = "fm-menu";
+  host.setAttribute("role", "menu");
+  host.innerHTML = parts.join("");
+  document.body.appendChild(host);
+  const w = 216;
+  const h = host.offsetHeight || 260;
+  let x = pt ? pt.x : Math.min((rect?.right || 220) - w, window.innerWidth - w - 8);
+  let y = pt ? pt.y : (rect?.bottom || 0) + 6;
+  if (y + h > window.innerHeight - 8) {
+    y = pt ? Math.max(8, pt.y - h) : Math.max(8, (rect?.top || 0) - h - 6);
+  }
+  host.style.left = `${Math.max(8, Math.min(x, window.innerWidth - w - 8))}px`;
+  host.style.top = `${Math.max(8, y)}px`;
+  host.querySelector(".fm-mi")?.focus();
+  const off = (ev) => {
+    if (ev.type === "keydown" && ev.key !== "Escape") return;
+    if (ev.type === "mousedown" && (host.contains(ev.target) || ev.target.closest?.(".fm-kebab"))) return;
+    closeItemMenu();
+    document.removeEventListener("mousedown", off, true);
+    document.removeEventListener("keydown", off, true);
+    window.removeEventListener("scroll", off, true);
+  };
+  setTimeout(() => {
+    document.addEventListener("mousedown", off, true);
+    document.addEventListener("keydown", off, true);
+    window.addEventListener("scroll", off, true);
+  }, 0);
+}
+
+async function runItemMenuAct(act, path) {
+  const e = st.entries.find((x) => x.path === path);
+  closeItemMenu();
+  if (!e) return;
+  if (act === "copypath") {
+    try {
+      await navigator.clipboard.writeText(e.path);
+      toast("Path copied.");
+    } catch {
+      toast(e.path);
+    }
+    return;
+  }
+  if (act === "pin") {
+    st.pins = st.pins.includes(e.path) ? st.pins.filter((x) => x !== e.path) : [...st.pins, e.path];
+    savePins();
+    render();
+    return;
+  }
+  if (act === "share") {
+    openShareDlg(null, e.path, basename(e.path).replace(/[^A-Za-z0-9._-]+/g, "_"));
+    return;
+  }
+  if (act === "rename") {
+    const next = await askPrompt("Rename", "New name", e.name, "Rename");
+    if (!next || next === e.name) return;
+    try {
+      await api("/files/rename", "POST", { path: e.path, new_name: next });
+      toast(`Renamed to '${next}'.`);
+      if (st.view === "search") await runSearch();
+      else await openDir(st.path, false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+    return;
+  }
+  if (act === "trash") {
+    const ok = await askConfirm("Move to Trash", `Move '${e.name}' to Recycle bin?`, "Move to Trash");
+    if (!ok) return;
+    try {
+      await api("/files/delete", "POST", { path: e.path, permanent: false });
+      toast(`Moved '${e.name}' to Trash.`);
+      if (st.view === "search") await runSearch();
+      else await openDir(st.path, false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+    return;
+  }
+  if (act === "purge") {
+    const ok = await askConfirm("Delete permanently", `Permanently delete '${e.name}'? This cannot be undone.`, "Delete");
+    if (!ok) return;
+    try {
+      await api("/files/delete", "POST", { path: e.path, permanent: true });
+      toast(`Deleted '${e.name}'.`);
+      if (st.view === "search") await runSearch();
+      else await openDir(st.path, false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+}
+
 function render() {
+  closeItemMenu();
   const shell = $("#fm-shell");
   const side = $("#fm-side");
   const main = $("#fm-main");
@@ -692,6 +814,18 @@ function bindDropzone() {
 }
 
 document.addEventListener("click", async (e) => {
+  const kebabBtn = e.target.closest("[data-kebab]");
+  if (kebabBtn) {
+    e.stopPropagation();
+    const p = kebabBtn.dataset.kebab;
+    if (st.menuPath === p) closeItemMenu();
+    else openItemMenu(p, kebabBtn.getBoundingClientRect(), null, kebabBtn);
+    return;
+  }
+  const miBtn = e.target.closest("[data-mi-act]");
+  if (miBtn) {
+    return runItemMenuAct(miBtn.dataset.miAct, miBtn.dataset.miPath);
+  }
   const closeBtn = e.target.closest("[data-close-dlg]");
   if (closeBtn) {
     document.getElementById(closeBtn.dataset.closeDlg)?.close();
@@ -766,42 +900,6 @@ document.addEventListener("click", async (e) => {
     const p = entryBtn.dataset.entryOpen;
     if (entryBtn.dataset.isDir === "1") return openDir(p);
     return openPreview(p, entryBtn.dataset.ext || "");
-  }
-  const pinBtn = e.target.closest("[data-pin]");
-  if (pinBtn) {
-    const p = pinBtn.dataset.pin;
-    st.pins = st.pins.includes(p) ? st.pins.filter((x) => x !== p) : [...st.pins, p];
-    savePins();
-    render();
-    return;
-  }
-  const renBtn = e.target.closest("[data-rename]");
-  if (renBtn) {
-    const next = await askPrompt("Rename", "New name", renBtn.dataset.oldName, "Rename");
-    if (!next || next === renBtn.dataset.oldName) return;
-    try {
-      await api("/files/rename", "POST", { path: renBtn.dataset.rename, new_name: next });
-      toast(`Renamed to '${next}'.`);
-      if (st.view === "search") await runSearch();
-      else await openDir(st.path, false);
-    } catch (err) {
-      toast(err.message, "err");
-    }
-    return;
-  }
-  const trashBtn = e.target.closest("[data-trash]");
-  if (trashBtn) {
-    const ok = await askConfirm("Move to Trash", `Move '${trashBtn.dataset.name}' to Recycle bin?`, "Move to Trash");
-    if (!ok) return;
-    try {
-      await api("/files/delete", "POST", { path: trashBtn.dataset.trash, permanent: false });
-      toast(`Moved '${trashBtn.dataset.name}' to Trash.`);
-      if (st.view === "search") await runSearch();
-      else await openDir(st.path, false);
-    } catch (err) {
-      toast(err.message, "err");
-    }
-    return;
   }
   const restBtn = e.target.closest("[data-restore]");
   if (restBtn) {
@@ -881,6 +979,14 @@ document.addEventListener("click", async (e) => {
       toast(err.message, "err");
     }
   }
+});
+
+document.addEventListener("contextmenu", (e) => {
+  const card = e.target.closest("[data-entry-path]");
+  if (!card || (st.view !== "browse" && st.view !== "search")) return;
+  e.preventDefault();
+  const kb = card.querySelector(".fm-kebab");
+  openItemMenu(card.dataset.entryPath, null, { x: e.clientX, y: e.clientY }, kb);
 });
 
 document.addEventListener("change", (e) => {
