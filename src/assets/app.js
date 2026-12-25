@@ -423,6 +423,84 @@ function clearLoginInvalid() {
   ["#login-user", "#login-pass"].forEach((s) => $(s)?.removeAttribute("aria-invalid"));
 }
 
+let loginLiqRaf = 0;
+function cubicBez(x1, y1, x2, y2) {
+  return (t) => {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    let lo = 0, hi = 1, u = t;
+    for (let i = 0; i < 12; i++) {
+      u = (lo + hi) * 0.5;
+      const x = 3 * (1 - u) * (1 - u) * u * x1 + 3 * (1 - u) * u * u * x2 + u * u * u;
+      if (x < t) lo = u; else hi = u;
+    }
+    return 3 * (1 - u) * (1 - u) * u * y1 + 3 * (1 - u) * u * u * y2 + u * u * u;
+  };
+}
+const liqEaseMask = cubicBez(0.32, 0.05, 0.25, 1);
+const liqEaseRip = cubicBez(0.22, 1, 0.36, 1);
+function liqLerp(f, a, b, v0, v1, ease) {
+  const t = Math.max(0, Math.min(1, (f - a) / (b - a)));
+  return v0 + (v1 - v0) * (ease ? ease(t) : t);
+}
+function liqLerp3(f, a, b, c, v0, v1, v2, ease) {
+  return f <= b ? liqLerp(f, a, b, v0, v1, ease) : liqLerp(f, b, c, v1, v2, ease);
+}
+// One-shot Remotion LiquidFlowVariant reveal (no float, holds crisp static logo after frame 74).
+function playLoginLiquidFlow() {
+  if (loginLiqRaf) { cancelAnimationFrame(loginLiqRaf); loginLiqRaf = 0; }
+  const body = $("#cero-liq-body");
+  const maskPath = $("#cero-liq-mask-path");
+  const edgeOff = $("#cero-edge-off");
+  const edgeDisp = $("#cero-edge-disp");
+  const ripOff = $("#cero-rip-off");
+  const ripDisp = $("#cero-rip-disp");
+  const sheen = $("#cero-liq-sheen");
+  const pool = $("#cero-liq-pool");
+  if (!body || !maskPath || !edgeOff || !edgeDisp || !ripOff || !ripDisp || !sheen || !pool) return;
+  const settle = () => {
+    body.removeAttribute("mask");
+    body.removeAttribute("filter");
+    sheen.style.opacity = "0";
+    pool.style.opacity = "0.44";
+  };
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+    settle();
+    return;
+  }
+  const t0 = performance.now();
+  const apply = (f) => {
+    edgeOff.setAttribute("dx", liqLerp(f, 4, 66, 20, -24).toFixed(2));
+    edgeOff.setAttribute("dy", liqLerp(f, 4, 66, -8, 12).toFixed(2));
+    edgeDisp.setAttribute("scale", liqLerp3(f, 4, 34, 66, 14, 6, 0, liqEaseRip).toFixed(2));
+    maskPath.setAttribute("stroke-dashoffset", liqLerp(f, 4, 62, 1000, 0, liqEaseMask).toFixed(1));
+    maskPath.setAttribute("opacity", liqLerp(f, 4, 9, 0, 1).toFixed(2));
+    const ripScale = liqLerp3(f, 6, 36, 70, 12, 5, 0, liqEaseRip);
+    ripOff.setAttribute("dx", liqLerp(f, 0, 70, 22, -16).toFixed(2));
+    ripOff.setAttribute("dy", liqLerp(f, 0, 70, -6, 10).toFixed(2));
+    ripDisp.setAttribute("scale", ripScale.toFixed(2));
+    if (f < 68) body.setAttribute("mask", "url(#cero-liq-mask)");
+    else body.removeAttribute("mask");
+    if (ripScale > 0.05 && f < 70) body.setAttribute("filter", "url(#cero-liq-ripple)");
+    else body.removeAttribute("filter");
+    pool.style.opacity = liqLerp(f, 0, 45, 0, 0.44).toFixed(2);
+    let op = 0;
+    if (f >= 8 && f <= 74) {
+      op = f < 18 ? liqLerp(f, 8, 18, 0, 0.9) : f <= 62 ? liqLerp(f, 18, 62, 0.9, 0.75) : liqLerp(f, 62, 74, 0.75, 0);
+    }
+    sheen.style.opacity = op.toFixed(2);
+    sheen.setAttribute("stroke-dashoffset", liqLerp(f, 8, 74, 130, -1000, liqEaseMask).toFixed(1));
+  };
+  apply(0);
+  const step = (now) => {
+    const f = ((now - t0) / 1000) * 30;
+    if (f >= 74) { settle(); loginLiqRaf = 0; return; }
+    apply(f);
+    loginLiqRaf = requestAnimationFrame(step);
+  };
+  loginLiqRaf = requestAnimationFrame(step);
+}
+
 function showLoginError(msg, markInvalid = false) {
   const errEl = $("#login-error");
   if (errEl) {
@@ -589,6 +667,7 @@ function renderAuth() {
   document.body.classList.toggle("auth-locked", showLogin);
   if (showLogin && wasHidden) {
     syncLoginRealmUi();
+    playLoginLiquidFlow();
     requestAnimationFrame(() => {
       if (loginScreen && !loginScreen.contains(document.activeElement)) {
         const userEl = $("#login-user");
@@ -1790,7 +1869,10 @@ async function boot() {
   initSplitters();
   loadUiPrefs();
   renderAll();
+  const loginHostEl = $("#login-host");
+  if (loginHostEl) loginHostEl.textContent = window.location.hostname || "";
   fetch("/api/v1/auth/realms-public").then((r) => r.json()).then((j) => {
+    if (loginHostEl && j.hostname) loginHostEl.textContent = j.hostname;
     if (j.version) {
       state.version = j.version;
       document.querySelectorAll(".version-tag").forEach((el) => { el.textContent = `v${j.version}`; });

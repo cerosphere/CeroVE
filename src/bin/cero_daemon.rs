@@ -5571,7 +5571,7 @@ async fn api_realms_public() -> impl IntoResponse {
         .into_iter()
         .map(|r| json!({ "name": r.name, "kind": r.kind }))
         .collect();
-    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION"), "hostname": local_hostname() }))
 }
 
 async fn api_task_detail(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
