@@ -1,0 +1,21 @@
+Architectures: amd64
+Codename: trixie
+Date: Fri, 25 Dec 2026 21:51:07 +0000
+Label: Cero VE
+Origin: CeroSphere
+MD5Sum:
+ 94b1e6cdfc08fafb5a8eaaf4bf85f2ea             1108 Packages
+ ef5f88e2e6b5400b845a624fec11eb11              756 Packages.gz
+ e87ac18b8bd7caea284972edb1285026              110 Release
+SHA1:
+ 46e3371762f508b3bf0a4ed69969adad2e71e91d             1108 Packages
+ a4b36653d65a57da66efe3af2abe9263073b02dd              756 Packages.gz
+ 70b95c110953447065c81a1998609006d28916b4              110 Release
+SHA256:
+ 20d6bd026ee735db077267077afe0e5ebeefd28029fa06d7b78e71e5cd0e36e9             1108 Packages
+ 4ae74a463266caaec7a465fe29f52721a414cc1c253ca161702fcab84185ef4e              756 Packages.gz
+ 995e0ae3da4b58389d946750203fd33b41769c65606a573b40c0a68cfb2d1887              110 Release
+SHA512:
+ b373851ac2f2493e4dd2b430dcabae145911cc280b8dda4152c9c93ed8ac11bb6c7f94854ddd6644b6c5d6b2f46c528a616cc7308e1a06a76e793bf35ff7d6c7             1108 Packages
+ f76b47a34ffe41417f675fe3281ec493c4c971c4e02b5cc089b2809460b734a7972b18040b958711f7bd16164f6da8585f3a36ff6fd48b2c731760aa01ce7cc5              756 Packages.gz
+ e32e15a8f2d04303c61fc52f1dabc27cd6fc0a330f93ea5c73b580644e7124fefe62aba56be1df493c3b34b12181f16c00de34e47389f265e90882b961d3ec8f              110 Release
