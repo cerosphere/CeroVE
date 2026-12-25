@@ -11,8 +11,43 @@
   <body>
     <div id="login-screen" class="login-screen" hidden>
       <form id="login-form" class="login-card" role="dialog" aria-modal="true" aria-labelledby="login-title">
-        <div class="login-header">
-          <h2 class="login-title" id="login-title">Cero VE Login</h2>
+        <div class="login-header login-hero">
+          <svg width="0" height="0" aria-hidden="true" style="position:absolute;pointer-events:none;">
+            <defs>
+              <filter id="cero-liq-edge" x="-25%" y="-25%" width="150%" height="150%">
+                <feTurbulence type="fractalNoise" baseFrequency="0.025 0.025" numOctaves="2" seed="7" result="edgeNoise" />
+                <feOffset id="cero-edge-off" dx="20" dy="-8" in="edgeNoise" result="edgeFlow" />
+                <feDisplacementMap id="cero-edge-disp" in="SourceGraphic" in2="edgeFlow" scale="14" xChannelSelector="R" yChannelSelector="G" result="wavyMask" />
+                <feGaussianBlur in="wavyMask" stdDeviation="4.5" />
+              </filter>
+              <filter id="cero-liq-ripple" x="-25%" y="-25%" width="150%" height="150%">
+                <feTurbulence type="fractalNoise" baseFrequency="0.014 0.026" numOctaves="2" seed="4" x="-30%" y="-30%" width="160%" height="160%" result="noise" />
+                <feOffset id="cero-rip-off" dx="22" dy="-6" in="noise" result="shifted" />
+                <feDisplacementMap id="cero-rip-disp" in="SourceGraphic" in2="shifted" scale="12" xChannelSelector="R" yChannelSelector="G" />
+              </filter>
+              <mask id="cero-liq-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="267" height="220">
+                <path id="cero-liq-mask-path" d="M 256 14 C 236 32, 212 42, 185 42 L 130 42 C 106 42, 92 52, 74 70 L 26 118 C 12 132, 22 154, 48 159 C 62 161, 80 160, 128 160 C 150 160, 160 144, 176 128 C 190 116, 206 118, 226 116 C 242 114, 254 104, 268 94" pathLength="1000" fill="none" stroke="#ffffff" stroke-width="58" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="1000 1100" stroke-dashoffset="0" filter="url(#cero-liq-edge)" />
+              </mask>
+              <mask id="cero-sheen-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="267" height="220" style="mask-type:alpha;">
+                <image href="/assets/logo.png" width="267" height="220" />
+              </mask>
+            </defs>
+          </svg>
+          <div class="login-logo-rig" aria-hidden="true">
+            <div class="login-logo-pool" id="cero-liq-pool"></div>
+            <svg viewBox="0 0 267 220" width="84" height="69" class="login-logo-svg">
+              <g id="cero-liq-body">
+                <image href="/assets/logo.png" width="267" height="220" />
+                <g mask="url(#cero-sheen-mask)">
+                  <path id="cero-liq-sheen" d="M 256 14 C 236 32, 212 42, 185 42 L 130 42 C 106 42, 92 52, 74 70 L 26 118 C 12 132, 22 154, 48 159 C 62 161, 80 160, 128 160 C 150 160, 160 144, 176 128 C 190 116, 206 118, 226 116 C 242 114, 254 104, 268 94" pathLength="1000" fill="none" stroke="rgba(215, 250, 255, 0.36)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="130 1000" stroke-dashoffset="130" style="filter:blur(6px);mix-blend-mode:soft-light;opacity:0;" />
+                </g>
+              </g>
+            </svg>
+          </div>
+          <div class="login-head-meta">
+            <h2 class="login-title" id="login-title">Cero VE Login</h2>
+            <div class="login-host" id="login-host"></div>
+          </div>
         </div>
         <div class="login-body">
           <div class="login-row" id="login-user-row">

@@ -3,7 +3,10 @@
 pub fn lookup(path: &str) -> Option<(&'static str, &'static [u8], bool)> {
     match path {
         "/" | "/index.html" => Some(("text/html; charset=utf-8", include_bytes!("assets/index.html"), false)),
+        "/nas" | "/nas.html" => Some(("text/html; charset=utf-8", include_bytes!("assets/nas.html"), false)),
         "/assets/app.css" => Some(("text/css; charset=utf-8", include_bytes!("assets/app.css"), false)),
+        "/assets/nas.css" => Some(("text/css; charset=utf-8", include_bytes!("assets/nas.css"), false)),
+        "/assets/nas.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/nas.js"), false)),
         "/assets/app.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/app.js"), false)),
         "/assets/ui/core.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/core.js"), false)),
         "/assets/ui/charts.js" => Some(("application/javascript; charset=utf-8", include_bytes!("assets/ui/charts.js"), false)),
@@ -47,6 +50,7 @@ mod tests {
             "/assets/ui/events_dc.js",
             "/assets/ui/events_node.js",
             "/assets/ui/events_guest.js",
+            "/assets/nas.js",
         ];
         for p in js_paths {
             let (ct, body, imm) = lookup(p).expect("missing js asset");
@@ -55,7 +59,9 @@ mod tests {
             assert!(!imm);
         }
         assert!(!lookup("/").unwrap().1.is_empty());
+        assert!(!lookup("/nas").unwrap().1.is_empty());
         assert!(!lookup("/assets/app.css").unwrap().1.is_empty());
+        assert!(!lookup("/assets/nas.css").unwrap().1.is_empty());
         assert!(lookup("/assets/logo.png").unwrap().2);
         assert!(lookup("/assets/open-sans-latin.woff2").unwrap().2);
         assert!(lookup("/assets/nonexistent.js").is_none());

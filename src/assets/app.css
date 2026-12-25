@@ -84,11 +84,11 @@ body.auth-locked .pve-shell { filter: blur(2.5px); pointer-events: none; user-se
 }
 .login-card {
   width: 100%;
-  max-width: 400px;
+  max-width: 420px;
   margin: auto;
   background: var(--surface);
   border: 1px solid var(--border-control);
-  border-radius: 4px;
+  border-radius: 6px;
   padding: 0;
   overflow: hidden;
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.34);
@@ -100,7 +100,34 @@ body.auth-locked .pve-shell { filter: blur(2.5px); pointer-events: none; user-se
   background: var(--surface-alt);
   border-bottom: 1px solid var(--border);
 }
-.login-title { margin: 0; font-size: 0.9rem; font-weight: 600; color: var(--text); }
+.login-hero {
+  position: relative;
+  gap: 14px;
+  padding: 14px 18px;
+  overflow: hidden;
+}
+.login-logo-rig {
+  position: relative;
+  width: 84px;
+  height: 69px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.login-logo-pool {
+  position: absolute;
+  width: 150%;
+  height: 150%;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(0, 231, 255, 0.22) 0%, rgba(51, 79, 254, 0.12) 42%, rgba(7, 11, 20, 0) 72%);
+  pointer-events: none;
+  opacity: 0.44;
+}
+.login-logo-svg { position: relative; display: block; width: 84px; height: 69px; }
+.login-head-meta { position: relative; min-width: 0; }
+.login-title { margin: 0; font-size: 0.96rem; font-weight: 700; color: var(--text); }
+.login-host { margin-top: 2px; font-family: var(--font-mono); font-size: 0.78rem; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .login-body { padding: 14px 16px 10px; }
 .login-row { display: grid; grid-template-columns: 92px minmax(0, 1fr); align-items: center; gap: 8px 10px; margin-bottom: 8px; }
 .login-row label { font-size: 0.82rem; color: var(--text); font-weight: 500; text-align: right; white-space: nowrap; }
@@ -250,6 +277,8 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
   align-items: center;
   gap: 6px;
   font-size: 0.83rem;
+  color: inherit;
+  text-decoration: none;
 }
 .tree-item, .ctx-item {
   width: 100%;
@@ -263,6 +292,8 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
   align-items: center;
   gap: 6px;
   font-size: 0.83rem;
+  color: inherit;
+  text-decoration: none;
 }
 
 .tree-item:hover, .ctx-item:hover { background: var(--surface-alt); }
@@ -302,7 +333,8 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
 .btn-split { display: inline-flex; align-items: stretch; }
 .btn-split > button:first-child { border-radius: 5px 0 0 5px; }
 .btn-menu { position: relative; display: inline-flex; }
-.btn-menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; border-left: 1px solid rgba(255,255,255,0.25); border-radius: 0 5px 5px 0; padding: 0 7px; }
+.btn-menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; }
+.btn-split > .btn-menu > summary { border-left: 1px solid rgba(255,255,255,0.25); border-radius: 0 5px 5px 0; padding: 0 7px; }
 .btn-menu > summary::-webkit-details-marker { display: none; }
 .btn-menu-pop { position: absolute; top: calc(100% + 4px); right: 0; min-width: 155px; background: var(--surface); border: 1px solid var(--border); border-radius: 5px; box-shadow: 0 6px 18px rgba(0,0,0,0.16); padding: 4px; z-index: 80; }
 

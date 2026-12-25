@@ -110,8 +110,12 @@ use cero_core::sdn::{
     apply_frr_live, frr_status, list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
 };
 use cero_core::smb::{
-    add_share, delete_share, delete_smb_user, install_samba, set_smb_user, smb_status,
-    AddShareRequest, SetSmbUserRequest,
+    add_share, cancel_nas_upload, create_nas_dir, delete_nas_entry, delete_share, delete_smb_user,
+    empty_trash, finish_nas_upload, init_nas_upload, install_samba, list_dir_entries,
+    list_file_volumes, list_trash, load_nas_upload, nas_upload_offset, rename_nas_entry,
+    resolve_jailed_existing, restore_trash_item, safe_inline_content_type, sanitize_nas_filename,
+    search_files, set_smb_user, smb_status, update_share, AddShareRequest, SetSmbUserRequest,
+    UpdateShareRequest, UPLOAD_CHUNK_BYTES,
 };
 use cero_core::storage::{
     delete_iso_in, delete_orphan_volume_in, delete_snippet_in, download_iso_in, isos_dir_for,
@@ -546,6 +550,8 @@ async fn main() {
     let app = Router::new()
         .route("/", get(|| async { serve_web_asset("/") }))
         .route("/index.html", get(|| async { serve_web_asset("/index.html") }))
+        .route("/nas", get(|| async { serve_web_asset("/nas") }))
+        .route("/nas.html", get(|| async { serve_web_asset("/nas.html") }))
         .route("/assets/{*path}", get(|Path(p): Path<String>| async move { serve_web_asset(&format!("/assets/{p}")) }))
         .route("/novnc/{*path}", get(serve_novnc_asset))
         .route("/xterm/{*path}", get(serve_xterm_asset))
@@ -714,9 +720,25 @@ async fn main() {
         .route("/api/v1/smb", get(api_smb_status))
         .route("/api/v1/smb/install", post(api_smb_install))
         .route("/api/v1/smb/shares", post(api_smb_add_share))
-        .route("/api/v1/smb/shares/{name}", delete(api_smb_del_share))
+        .route("/api/v1/smb/shares/{name}", put(api_smb_update_share).delete(api_smb_del_share))
         .route("/api/v1/smb/users", post(api_smb_set_user))
         .route("/api/v1/smb/users/{username}", delete(api_smb_del_user))
+        .route("/api/v1/files/volumes", get(api_files_volumes))
+        .route("/api/v1/files/list", get(api_files_list))
+        .route("/api/v1/files/search", get(api_files_search))
+        .route("/api/v1/files/mkdir", post(api_files_mkdir))
+        .route("/api/v1/files/rename", post(api_files_rename))
+        .route("/api/v1/files/delete", post(api_files_delete))
+        .route("/api/v1/files/trash", get(api_files_trash_list))
+        .route("/api/v1/files/trash/restore", post(api_files_trash_restore))
+        .route("/api/v1/files/trash/empty", post(api_files_trash_empty))
+        .route("/api/v1/files/upload", post(api_files_upload).layer(DefaultBodyLimit::disable()))
+        .route("/api/v1/files/upload/init", post(api_files_upload_init))
+        .route("/api/v1/files/upload/status", get(api_files_upload_status))
+        .route("/api/v1/files/upload/chunk", put(api_files_upload_chunk).layer(DefaultBodyLimit::disable()))
+        .route("/api/v1/files/upload/finish", post(api_files_upload_finish))
+        .route("/api/v1/files/upload/{id}", delete(api_files_upload_cancel))
+        .route("/api/v1/files/download", get(api_files_download))
         .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
         .route("/api/v1/vms/{id}/cloudinit/dump", get(api_dump_vm_cloudinit))
         .route("/api/v1/vms/{id}/pending/revert", post(api_revert_vm_pending))
@@ -4547,6 +4569,25 @@ async fn api_smb_add_share(
     }
 }
 
+async fn api_smb_update_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<UpdateShareRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let res = update_share(&name, req);
+    state
+        .tasks
+        .record_instant("smb-share-update", &name, &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .await;
+    match res {
+        Ok(s) => Json(json!({ "data": s })).into_response(),
+        Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_smb_del_share(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4555,6 +4596,7 @@ async fn api_smb_del_share(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_share(&name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -4581,8 +4623,365 @@ async fn api_smb_del_user(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_smb_user(&username) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) if e.contains("not found") => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct FilesPathQuery {
+    path: String,
+    #[serde(default)]
+    inline: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct FilesSearchQuery {
+    root: String,
+    q: String,
+}
+
+#[derive(Deserialize)]
+struct FilesRootQuery {
+    root: String,
+}
+
+#[derive(Deserialize)]
+struct FilesDirQuery {
+    dir: String,
+}
+
+#[derive(Deserialize)]
+struct FilesMkdirReq {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct FilesRenameReq {
+    path: String,
+    new_name: String,
+}
+
+#[derive(Deserialize)]
+struct FilesDeleteReq {
+    path: String,
+    #[serde(default)]
+    permanent: bool,
+}
+
+#[derive(Deserialize)]
+struct FilesRestoreReq {
+    root: String,
+    id: String,
+}
+
+async fn api_files_volumes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(list_file_volumes).await {
+        Ok(vols) => Json(json!({ "data": vols })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_files_list(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<FilesPathQuery>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let p = q.path;
+    match tokio::task::spawn_blocking(move || list_dir_entries(&p)).await {
+        Ok(Ok(entries)) => Json(json!({ "data": entries })).into_response(),
+        Ok(Err(e)) if e.contains("not found") => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_files_search(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<FilesSearchQuery>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(move || search_files(&q.root, &q.q)).await {
+        Ok(Ok(entries)) => Json(json!({ "data": entries })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_files_mkdir(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesMkdirReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = create_nas_dir(&req.path);
+    record_audit(&info.username, "nas-mkdir", &req.path, res.is_ok(), "");
+    match res {
+        Ok(p) => (StatusCode::CREATED, Json(json!({ "ok": true, "path": p }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_rename(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesRenameReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = rename_nas_entry(&req.path, &req.new_name);
+    record_audit(&info.username, "nas-rename", &req.path, res.is_ok(), &req.new_name);
+    match res {
+        Ok(p) => Json(json!({ "ok": true, "path": p })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_delete(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesDeleteReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = delete_nas_entry(&req.path, req.permanent);
+    record_audit(&info.username, if req.permanent { "nas-delete" } else { "nas-trash" }, &req.path, res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_trash_list(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<FilesRootQuery>) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(move || list_trash(&q.root)).await {
+        Ok(Ok(items)) => Json(json!({ "data": items })).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn api_files_trash_restore(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesRestoreReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = restore_trash_item(&req.root, &req.id);
+    record_audit(&info.username, "nas-trash-restore", &req.id, res.is_ok(), "");
+    match res {
+        Ok(p) => Json(json!({ "ok": true, "path": p })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_trash_empty(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesRootQuery>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = empty_trash(&req.root);
+    record_audit(&info.username, "nas-trash-empty", &req.root, res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FilesDirQuery>,
+    mut multipart: Multipart,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let (dir, _) = match resolve_jailed_existing(&q.dir) {
+        Ok(v) if v.0.is_dir() => v,
+        Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Destination is not a directory" }))).into_response(),
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let mut uploaded = Vec::new();
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let Some(raw_name) = field.file_name().map(|s| s.to_string()) else {
+            continue;
+        };
+        let clean = match sanitize_nas_filename(&raw_name) {
+            Ok(n) => n,
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+        };
+        let dest = dir.join(&clean);
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let tmp = dir.join(format!(".cero-up-{ts}-{clean}.tmp"));
+        let mut file = match tokio::fs::File::create(&tmp).await {
+            Ok(f) => f,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+        };
+        while let Ok(Some(chunk)) = field.chunk().await {
+            if let Err(e) = file.write_all(&chunk).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+            }
+        }
+        if let Err(e) = file.flush().await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+        drop(file);
+        if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+        }
+        record_audit(&info.username, "nas-upload", &dest.to_string_lossy(), true, "");
+        uploaded.push(clean);
+    }
+    if uploaded.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No file field provided" }))).into_response();
+    }
+    (StatusCode::CREATED, Json(json!({ "ok": true, "files": uploaded }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct FilesUploadInitReq {
+    dir: String,
+    name: String,
+    size: u64,
+    #[serde(default)]
+    hint_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilesUploadIdQuery {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct FilesUploadChunkQuery {
+    id: String,
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+struct FilesUploadFinishReq {
+    id: String,
+}
+
+async fn api_files_upload_init(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FilesUploadInitReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match init_nas_upload(&req.dir, &req.name, req.size, req.hint_id.as_deref()) {
+        Ok((sess, offset)) => Json(json!({
+            "id": sess.id,
+            "offset": offset,
+            "chunk_size": UPLOAD_CHUNK_BYTES,
+            "size": sess.size,
+        })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_upload_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FilesUploadIdQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match load_nas_upload(&q.id) {
+        Ok(sess) => Json(json!({
+            "id": sess.id,
+            "dir": sess.dir,
+            "name": sess.name,
+            "size": sess.size,
+            "offset": nas_upload_offset(&sess),
+            "chunk_size": UPLOAD_CHUNK_BYTES,
+        })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_upload_chunk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FilesUploadChunkQuery>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let sess = match load_nas_upload(&q.id) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+    let cur = nas_upload_offset(&sess);
+    if q.offset != cur {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Offset mismatch", "offset": cur }))).into_response();
+    }
+    if (body.len() as u64) > UPLOAD_CHUNK_BYTES * 4 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Chunk exceeds maximum size" }))).into_response();
+    }
+    let next_len = cur.saturating_add(body.len() as u64);
+    if next_len > sess.size {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Chunk exceeds declared file size" }))).into_response();
+    }
+    let mut file = match tokio::fs::OpenOptions::new().append(true).open(&sess.part_path).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    if let Err(e) = file.write_all(&body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    if let Err(e) = file.flush().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    Json(json!({ "ok": true, "offset": next_len })).into_response()
+}
+
+async fn api_files_upload_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FilesUploadFinishReq>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = finish_nas_upload(&req.id);
+    record_audit(&info.username, "nas-upload-chunked", &req.id, res.is_ok(), "");
+    match res {
+        Ok(path) => (StatusCode::CREATED, Json(json!({ "ok": true, "path": path }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_upload_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cancel_nas_upload(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FilesPathQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let (target, _) = match resolve_jailed_existing(&q.path) {
+        Ok(v) if v.0.is_file() => v,
+        Ok(_) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Not a file" }))).into_response(),
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("download").to_string();
+    let safe_name = name.replace(['"', '\\', '\r', '\n'], "_");
+    let inline_ct = if q.inline == Some(1) { safe_inline_content_type(&name) } else { None };
+    let (ct, disp) = match inline_ct {
+        Some(c) => (c, format!("inline; filename=\"{safe_name}\"")),
+        None => ("application/octet-stream", format!("attachment; filename=\"{safe_name}\"")),
+    };
+    let file = match tokio::fs::File::open(&target).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let body_stream = stream::unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 65536];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), f))
+            }
+            Err(e) => Some((Err(e), f)),
+        }
+    });
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    resp_headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if let Ok(v) = HeaderValue::from_str(&disp) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if size > 0 {
+        if let Ok(v) = HeaderValue::from_str(&size.to_string()) {
+            resp_headers.insert(header::CONTENT_LENGTH, v);
+        }
+    }
+    (resp_headers, Body::from_stream(body_stream)).into_response()
 }
 
 // --- Phase C Enterprise Handlers ---
@@ -5172,7 +5571,7 @@ async fn api_realms_public() -> impl IntoResponse {
         .into_iter()
         .map(|r| json!({ "name": r.name, "kind": r.kind }))
         .collect();
-    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION") }))
+    Json(json!({ "data": realms, "version": env!("CARGO_PKG_VERSION"), "hostname": local_hostname() }))
 }
 
 async fn api_task_detail(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
