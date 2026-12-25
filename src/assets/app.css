@@ -306,7 +306,8 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
 .btn-split { display: inline-flex; align-items: stretch; }
 .btn-split > button:first-child { border-radius: 5px 0 0 5px; }
 .btn-menu { position: relative; display: inline-flex; }
-.btn-menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; border-left: 1px solid rgba(255,255,255,0.25); border-radius: 0 5px 5px 0; padding: 0 7px; }
+.btn-menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; }
+.btn-split > .btn-menu > summary { border-left: 1px solid rgba(255,255,255,0.25); border-radius: 0 5px 5px 0; padding: 0 7px; }
 .btn-menu > summary::-webkit-details-marker { display: none; }
 .btn-menu-pop { position: absolute; top: calc(100% + 4px); right: 0; min-width: 155px; background: var(--surface); border: 1px solid var(--border); border-radius: 5px; box-shadow: 0 6px 18px rgba(0,0,0,0.16); padding: 4px; z-index: 80; }
 
