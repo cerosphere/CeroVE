@@ -110,11 +110,12 @@ use cero_core::sdn::{
     apply_frr_live, frr_status, list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
 };
 use cero_core::smb::{
-    add_share, create_nas_dir, delete_nas_entry, delete_share, delete_smb_user, empty_trash,
-    install_samba, list_dir_entries, list_file_volumes, list_trash, rename_nas_entry,
+    add_share, cancel_nas_upload, create_nas_dir, delete_nas_entry, delete_share, delete_smb_user,
+    empty_trash, finish_nas_upload, init_nas_upload, install_samba, list_dir_entries,
+    list_file_volumes, list_trash, load_nas_upload, nas_upload_offset, rename_nas_entry,
     resolve_jailed_existing, restore_trash_item, safe_inline_content_type, sanitize_nas_filename,
     search_files, set_smb_user, smb_status, update_share, AddShareRequest, SetSmbUserRequest,
-    UpdateShareRequest,
+    UpdateShareRequest, UPLOAD_CHUNK_BYTES,
 };
 use cero_core::storage::{
     delete_iso_in, delete_orphan_volume_in, delete_snippet_in, download_iso_in, isos_dir_for,
@@ -732,6 +733,11 @@ async fn main() {
         .route("/api/v1/files/trash/restore", post(api_files_trash_restore))
         .route("/api/v1/files/trash/empty", post(api_files_trash_empty))
         .route("/api/v1/files/upload", post(api_files_upload).layer(DefaultBodyLimit::disable()))
+        .route("/api/v1/files/upload/init", post(api_files_upload_init))
+        .route("/api/v1/files/upload/status", get(api_files_upload_status))
+        .route("/api/v1/files/upload/chunk", put(api_files_upload_chunk).layer(DefaultBodyLimit::disable()))
+        .route("/api/v1/files/upload/finish", post(api_files_upload_finish))
+        .route("/api/v1/files/upload/{id}", delete(api_files_upload_cancel))
         .route("/api/v1/files/download", get(api_files_download))
         .route("/api/v1/vms/{id}/cloudinit", post(api_vm_cloudinit))
         .route("/api/v1/vms/{id}/cloudinit/dump", get(api_dump_vm_cloudinit))
@@ -4806,6 +4812,128 @@ async fn api_files_upload(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "No file field provided" }))).into_response();
     }
     (StatusCode::CREATED, Json(json!({ "ok": true, "files": uploaded }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct FilesUploadInitReq {
+    dir: String,
+    name: String,
+    size: u64,
+    #[serde(default)]
+    hint_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FilesUploadIdQuery {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct FilesUploadChunkQuery {
+    id: String,
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+struct FilesUploadFinishReq {
+    id: String,
+}
+
+async fn api_files_upload_init(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FilesUploadInitReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match init_nas_upload(&req.dir, &req.name, req.size, req.hint_id.as_deref()) {
+        Ok((sess, offset)) => Json(json!({
+            "id": sess.id,
+            "offset": offset,
+            "chunk_size": UPLOAD_CHUNK_BYTES,
+            "size": sess.size,
+        })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_upload_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FilesUploadIdQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match load_nas_upload(&q.id) {
+        Ok(sess) => Json(json!({
+            "id": sess.id,
+            "dir": sess.dir,
+            "name": sess.name,
+            "size": sess.size,
+            "offset": nas_upload_offset(&sess),
+            "chunk_size": UPLOAD_CHUNK_BYTES,
+        })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_upload_chunk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FilesUploadChunkQuery>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let sess = match load_nas_upload(&q.id) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    };
+    let cur = nas_upload_offset(&sess);
+    if q.offset != cur {
+        return (StatusCode::CONFLICT, Json(json!({ "error": "Offset mismatch", "offset": cur }))).into_response();
+    }
+    if (body.len() as u64) > UPLOAD_CHUNK_BYTES * 4 {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "Chunk exceeds maximum size" }))).into_response();
+    }
+    let next_len = cur.saturating_add(body.len() as u64);
+    if next_len > sess.size {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Chunk exceeds declared file size" }))).into_response();
+    }
+    let mut file = match tokio::fs::OpenOptions::new().append(true).open(&sess.part_path).await {
+        Ok(f) => f,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    if let Err(e) = file.write_all(&body).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    if let Err(e) = file.flush().await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    Json(json!({ "ok": true, "offset": next_len })).into_response()
+}
+
+async fn api_files_upload_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FilesUploadFinishReq>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = finish_nas_upload(&req.id);
+    record_audit(&info.username, "nas-upload-chunked", &req.id, res.is_ok(), "");
+    match res {
+        Ok(path) => (StatusCode::CREATED, Json(json!({ "ok": true, "path": path }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_files_upload_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cancel_nas_upload(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_files_download(

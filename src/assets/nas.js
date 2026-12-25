@@ -145,10 +145,24 @@ function pushHist(path) {
   st.hi = st.hist.length - 1;
 }
 
+function syncUrl() {
+  const qs = new URLSearchParams();
+  if (st.view === "shares") qs.set("view", "shares");
+  else if (st.view === "browse" && st.path) { qs.set("view", "browse"); qs.set("path", st.path); }
+  else if (st.view === "trash" && st.root) { qs.set("view", "trash"); qs.set("root", st.root); }
+  else if (st.view === "search" && st.root && st.query) { qs.set("view", "search"); qs.set("root", st.root); qs.set("q", st.query); }
+  const q = qs.toString();
+  const next = q ? `/nas?${q}` : "/nas";
+  if (window.location.pathname + window.location.search !== next) {
+    history.replaceState(null, "", next);
+  }
+}
+
 async function goHome() {
   st.view = "volumes";
   st.err = "";
   st.query = "";
+  syncUrl();
   st.loading = true;
   render();
   try {
@@ -164,6 +178,7 @@ async function goHome() {
 async function openShares() {
   st.view = "shares";
   st.err = "";
+  syncUrl();
   st.loading = true;
   render();
   try {
@@ -183,6 +198,7 @@ async function openDir(path, record = true) {
   st.path = clean;
   st.query = "";
   st.err = "";
+  syncUrl();
   st.loading = true;
   if (record) pushHist(clean);
   render();
@@ -201,14 +217,16 @@ async function openDir(path, record = true) {
   render();
 }
 
-async function runSearch() {
-  const q = ($("#fm-q")?.value || "").trim();
+async function runSearch(overrideQ = null) {
+  const q = (overrideQ !== null ? overrideQ : ($("#fm-q")?.value || "")).trim();
   if (!q) return openDir(st.path || st.root, false);
   const root = st.root || st.volumes[0]?.path;
   if (!root) return;
   st.view = "search";
+  st.root = root;
   st.query = q;
   st.err = "";
+  syncUrl();
   st.loading = true;
   render();
   try {
@@ -228,6 +246,7 @@ async function openTrash() {
   st.root = root;
   st.view = "trash";
   st.err = "";
+  syncUrl();
   st.loading = true;
   render();
   try {
@@ -778,24 +797,364 @@ async function openPreview(path, ext) {
   $("#preview-dlg").showModal();
 }
 
-async function uploadFiles(fileList) {
-  if (!fileList?.length || st.view !== "browse") return;
-  const fd = new FormData();
-  for (const f of fileList) fd.append("file", f, f.name);
-  toast(`Uploading ${fileList.length} file(s)...`);
+// --- Resumable chunked upload queue (IndexedDB + 4 MiB XHR chunks) ---
+const UP_DB_NAME = "cero-nas-uploads";
+const UP_STORE = "jobs";
+const CHUNK_SIZE_FALLBACK = 4 * 1024 * 1024;
+let UP_JOBS = [];
+let UP_SEQ = 0;
+let UP_RUNNING = false;
+let UP_COLLAPSED = false;
+
+function upOpenDb() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+    const req = indexedDB.open(UP_DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(UP_STORE, { keyPath: "localId" });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPutJob(job) {
+  if (!job.file) return false;
   try {
-    const res = await fetch(`/api/v1/files/upload?dir=${encodeURIComponent(st.path)}`, {
-      method: "POST",
-      credentials: "same-origin",
-      body: fd,
+    const db = await upOpenDb();
+    await new Promise((res, rej) => {
+      const tx = db.transaction(UP_STORE, "readwrite");
+      tx.objectStore(UP_STORE).put({
+        localId: job.localId,
+        id: job.id || "",
+        dir: job.dir,
+        name: job.name,
+        size: job.size,
+        offset: job.offset || 0,
+        chunkSize: job.chunkSize || CHUNK_SIZE_FALLBACK,
+        file: job.file,
+      });
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    toast(`Uploaded ${(data.files || []).length} file(s).`);
-    await openDir(st.path, false);
-  } catch (e) {
-    toast(e.message, "err");
+    db.close();
+    return true;
+  } catch {
+    return false;
   }
+}
+
+async function idbDelJob(localId) {
+  try {
+    const db = await upOpenDb();
+    await new Promise((res) => {
+      const tx = db.transaction(UP_STORE, "readwrite");
+      tx.objectStore(UP_STORE).delete(localId);
+      tx.oncomplete = res;
+      tx.onerror = res;
+    });
+    db.close();
+  } catch {}
+}
+
+async function idbGetAllJobs() {
+  try {
+    const db = await upOpenDb();
+    const rows = await new Promise((res) => {
+      const tx = db.transaction(UP_STORE, "readonly");
+      const req = tx.objectStore(UP_STORE).getAll();
+      req.onsuccess = () => res(req.result || []);
+      req.onerror = () => res([]);
+    });
+    db.close();
+    return rows;
+  } catch {
+    return [];
+  }
+}
+
+function upSpeed(job) {
+  if (job.status !== "active" || !job.t0) return 0;
+  const dt = (performance.now() - job.t0) / 1000;
+  return dt > 0.2 ? Math.max(0, job.sent - (job.startSent || 0)) / dt : 0;
+}
+
+function renderUploadDock() {
+  const dock = $("#up-dock");
+  if (!dock) return;
+  if (!UP_JOBS.length) {
+    dock.hidden = true;
+    document.body.classList.remove("has-up-dock");
+    document.documentElement.style.setProperty("--up-dock-h", "0px");
+    return;
+  }
+  dock.hidden = false;
+  document.body.classList.add("has-up-dock");
+  const active = UP_JOBS.filter((j) => j.status === "active" || j.status === "queued").length;
+  const doneCnt = UP_JOBS.filter((j) => j.status === "done").length;
+  const totalBytes = UP_JOBS.reduce((a, j) => a + (j.size || 0), 0);
+  const sentBytes = UP_JOBS.reduce((a, j) => a + Math.min(j.size || 0, j.sent || 0), 0);
+  const ovPct = totalBytes ? Math.min(100, Math.round((sentBytes * 100) / totalBytes)) : 0;
+  const title = active ? `Uploading ${active} file${active === 1 ? "" : "s"} (${ovPct}%)` : `Uploads complete (${doneCnt}/${UP_JOBS.length})`;
+  const rows = UP_COLLAPSED
+    ? ""
+    : `<div class="up-dock-list">${UP_JOBS.map((j) => {
+        const pct = j.size ? Math.min(100, Math.round((Math.min(j.size, j.sent) * 100) / j.size)) : (j.status === "done" ? 100 : 0);
+        const sp = upSpeed(j);
+        const statusTxt =
+          j.status === "done" ? "Done" :
+          j.status === "cancel" ? "Cancelled" :
+          j.status === "error" ? `<span class="up-row-err">${esc(j.error || "Failed")}</span>` :
+          j.status === "queued" ? "Queued" :
+          `${fmtBytes(j.sent)} / ${fmtBytes(j.size)}${sp ? ` · ${fmtBytes(sp)}/s` : ""}`;
+        const actBtn =
+          j.status === "active" || j.status === "queued"
+            ? `<button type="button" class="up-x" data-up-cancel="${esc(j.localId)}">Cancel</button>`
+            : j.status === "error"
+              ? `<button type="button" class="up-x" data-up-retry="${esc(j.localId)}">Retry</button><button type="button" class="up-x" data-up-dismiss="${esc(j.localId)}">&times;</button>`
+              : `<button type="button" class="up-x" data-up-dismiss="${esc(j.localId)}">&times;</button>`;
+        return `<div class="up-row ${j.status}" data-up-id="${esc(j.localId)}">
+          <div class="up-row-top">
+            <span class="up-row-name" title="${esc(j.dir)}/${esc(j.name)}">${esc(j.name)}</span>
+            <span class="up-row-pct mono">${pct}%</span>
+          </div>
+          <div class="up-bar"><i style="width:${pct}%"></i></div>
+          <div class="up-row-meta"><span class="mono">${statusTxt}</span><span class="sp"></span>${actBtn}</div>
+        </div>`;
+      }).join("")}</div>`;
+  dock.innerHTML = `<div class="up-dock-head">
+    <span>${esc(title)}</span>
+    <span class="sp"></span>
+    <button type="button" class="up-x" id="up-toggle">${UP_COLLAPSED ? "Show" : "Hide"}</button>
+    ${active ? "" : `<button type="button" class="up-x" id="up-clear">Clear</button>`}
+  </div>${rows}`;
+  document.documentElement.style.setProperty("--up-dock-h", `${dock.offsetHeight}px`);
+}
+
+function sendChunkXhr(job, offset, blob) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    job.xhr = xhr;
+    xhr.open("PUT", `/api/v1/files/upload/chunk?id=${encodeURIComponent(job.id)}&offset=${offset}`, true);
+    xhr.withCredentials = true;
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        job.sent = Math.min(job.size, offset + ev.loaded);
+        renderUploadDock();
+      }
+    };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+      else if (xhr.status === 409 && typeof data.offset === "number") resolve({ conflict: true, offset: data.offset });
+      else reject(new Error(data.error || `HTTP ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("Network error"));
+    xhr.onabort = () => reject(new Error("CANCELLED"));
+    xhr.send(blob);
+  });
+}
+
+async function runUploadJob(job) {
+  if (job.status === "cancel") return;
+  job.status = "active";
+  job.error = "";
+  job.t0 = performance.now();
+  job.startSent = job.offset || 0;
+  renderUploadDock();
+  try {
+    const initRes = await api("/files/upload/init", "POST", {
+      dir: job.dir,
+      name: job.name,
+      size: job.size,
+      hint_id: job.id || "",
+    });
+    job.id = initRes.id;
+    job.chunkSize = initRes.chunk_size || CHUNK_SIZE_FALLBACK;
+    job.offset = initRes.offset || 0;
+    job.sent = job.offset;
+    job.persisted = await idbPutJob(job);
+    renderUploadDock();
+    while (job.offset < job.size) {
+      if (job.status === "cancel") return;
+      const end = Math.min(job.size, job.offset + job.chunkSize);
+      const blob = job.file.slice(job.offset, end);
+      const res = await sendChunkXhr(job, job.offset, blob);
+      job.offset = res.offset;
+      job.sent = job.offset;
+      if (job.persisted) await idbPutJob(job);
+      renderUploadDock();
+    }
+    await api("/files/upload/finish", "POST", { id: job.id });
+    job.status = "done";
+    job.sent = job.size;
+    job.xhr = null;
+    await idbDelJob(job.localId);
+    renderUploadDock();
+    toast(`Uploaded '${job.name}'.`);
+    if (st.view === "browse" && st.path === job.dir) await openDir(st.path, false);
+  } catch (err) {
+    job.xhr = null;
+    if (err.message === "CANCELLED" || job.status === "cancel") {
+      job.status = "cancel";
+      await idbDelJob(job.localId);
+      if (job.id) api(`/files/upload/${encodeURIComponent(job.id)}`, "DELETE").catch(() => {});
+    } else {
+      job.status = "error";
+      job.error = err.message || "Failed";
+      if (job.persisted) await idbPutJob(job);
+    }
+    renderUploadDock();
+  }
+}
+
+async function pumpUploadQueue() {
+  if (UP_RUNNING) return;
+  UP_RUNNING = true;
+  try {
+    while (true) {
+      const next = UP_JOBS.find((j) => j.status === "queued");
+      if (!next) break;
+      await runUploadJob(next);
+    }
+  } finally {
+    UP_RUNNING = false;
+  }
+}
+
+async function uploadFiles(fileList, baseDir = null) {
+  if (!fileList?.length) return;
+  const targetBase = String(baseDir || st.path || "").replace(/\/+$/, "");
+  if (!targetBase) return toast("Open a folder before uploading.", "err");
+  const files = Array.from(fileList);
+  // Pre-create subdirectories for folder upload (webkitRelativePath).
+  const dirs = new Set();
+  for (const f of files) {
+    const rel = f.webkitRelativePath || "";
+    if (!rel.includes("/")) continue;
+    const parts = rel.split("/").slice(0, -1);
+    let acc = "";
+    for (const part of parts) {
+      acc += `/${part}`;
+      dirs.add(`${targetBase}${acc}`);
+    }
+  }
+  for (const d of Array.from(dirs).sort((a, b) => a.length - b.length)) {
+    try { await api("/files/mkdir", "POST", { path: d }); } catch {}
+  }
+  for (const f of files) {
+    const rel = f.webkitRelativePath || "";
+    const dir = rel.includes("/") ? `${targetBase}/${rel.split("/").slice(0, -1).join("/")}` : targetBase;
+    const job = {
+      localId: `l_${Date.now()}_${++UP_SEQ}`,
+      id: "",
+      dir,
+      name: f.name,
+      size: f.size,
+      offset: 0,
+      sent: 0,
+      chunkSize: CHUNK_SIZE_FALLBACK,
+      file: f,
+      status: "queued",
+      persisted: false,
+      xhr: null,
+      t0: 0,
+      startSent: 0,
+      error: "",
+    };
+    job.persisted = await idbPutJob(job);
+    UP_JOBS.push(job);
+  }
+  UP_COLLAPSED = false;
+  renderUploadDock();
+  pumpUploadQueue();
+}
+
+async function resumePersistedUploads() {
+  const saved = await idbGetAllJobs();
+  if (!saved.length) return;
+  let resumed = 0;
+  for (const row of saved) {
+    if (!row.file || !row.dir || !row.name) {
+      await idbDelJob(row.localId);
+      continue;
+    }
+    if (UP_JOBS.some((j) => j.localId === row.localId || (row.id && j.id === row.id))) continue;
+    let offset = 0;
+    let id = row.id || "";
+    if (id) {
+      try {
+        const s = await api(`/files/upload/status?id=${encodeURIComponent(id)}`);
+        offset = s.offset || 0;
+      } catch {
+        id = "";
+        offset = 0;
+      }
+    }
+    UP_JOBS.push({
+      ...row,
+      id,
+      offset,
+      sent: offset,
+      status: "queued",
+      persisted: true,
+      xhr: null,
+      t0: 0,
+      startSent: offset,
+      error: "",
+    });
+    resumed += 1;
+  }
+  if (resumed) {
+    UP_COLLAPSED = false;
+    renderUploadDock();
+    toast(`Resuming ${resumed} upload(s)...`);
+    pumpUploadQueue();
+  }
+}
+
+window.addEventListener("beforeunload", (e) => {
+  const unpersistedActive = UP_JOBS.some((j) => (j.status === "active" || j.status === "queued") && !j.persisted);
+  if (unpersistedActive) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+
+function openFolderMenu(pt) {
+  closeItemMenu();
+  const mi = (label, act) => `<button type="button" class="fm-mi" role="menuitem" data-ctx-act="${act}">${label}</button>`;
+  const sep = `<div class="fm-mi-sep" role="separator"></div>`;
+  const host = document.createElement("div");
+  host.id = "fm-menu";
+  host.className = "fm-menu";
+  host.setAttribute("role", "menu");
+  host.innerHTML = [
+    mi("New folder", "mkdir"),
+    mi("Upload files", "upload-files"),
+    mi("Upload folder", "upload-folder"),
+    sep,
+    mi("Refresh", "refresh"),
+    mi("Manage folders", "shares"),
+  ].join("");
+  document.body.appendChild(host);
+  const w = 210;
+  const h = host.offsetHeight || 220;
+  host.style.left = `${Math.max(8, Math.min(pt.x, window.innerWidth - w - 8))}px`;
+  host.style.top = `${Math.max(8, Math.min(pt.y, window.innerHeight - h - 8))}px`;
+  host.querySelector(".fm-mi")?.focus();
+  const off = (ev) => {
+    if (ev.type === "keydown" && ev.key !== "Escape") return;
+    if (ev.type === "mousedown" && host.contains(ev.target)) return;
+    closeItemMenu();
+    document.removeEventListener("mousedown", off, true);
+    document.removeEventListener("keydown", off, true);
+    window.removeEventListener("scroll", off, true);
+  };
+  setTimeout(() => {
+    document.addEventListener("mousedown", off, true);
+    document.addEventListener("keydown", off, true);
+    window.addEventListener("scroll", off, true);
+  }, 0);
 }
 
 function bindDropzone() {
@@ -825,6 +1184,67 @@ document.addEventListener("click", async (e) => {
   const miBtn = e.target.closest("[data-mi-act]");
   if (miBtn) {
     return runItemMenuAct(miBtn.dataset.miAct, miBtn.dataset.miPath);
+  }
+  const ctxBtn = e.target.closest("[data-ctx-act]");
+  if (ctxBtn) {
+    const act = ctxBtn.dataset.ctxAct;
+    closeItemMenu();
+    if (act === "mkdir") {
+      const name = await askPrompt("New folder", "Folder name", "", "Create");
+      if (!name) return;
+      try {
+        await api("/files/mkdir", "POST", { path: `${st.path}/${name}` });
+        toast(`Created folder '${name}'.`);
+        await openDir(st.path, false);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    } else if (act === "upload-files") {
+      $("#fm-upload-input")?.click();
+    } else if (act === "upload-folder") {
+      $("#fm-upload-folder-input")?.click();
+    } else if (act === "refresh") {
+      await openDir(st.path, false);
+    } else if (act === "shares") {
+      await openShares();
+    }
+    return;
+  }
+  if (e.target.id === "up-toggle") {
+    UP_COLLAPSED = !UP_COLLAPSED;
+    return renderUploadDock();
+  }
+  if (e.target.id === "up-clear") {
+    UP_JOBS = UP_JOBS.filter((j) => j.status === "active" || j.status === "queued");
+    return renderUploadDock();
+  }
+  const upCancel = e.target.closest("[data-up-cancel]");
+  if (upCancel) {
+    const job = UP_JOBS.find((j) => j.localId === upCancel.dataset.upCancel);
+    if (job) {
+      job.status = "cancel";
+      if (job.xhr) try { job.xhr.abort(); } catch {}
+      await idbDelJob(job.localId);
+      if (job.id) api(`/files/upload/${encodeURIComponent(job.id)}`, "DELETE").catch(() => {});
+      renderUploadDock();
+    }
+    return;
+  }
+  const upRetry = e.target.closest("[data-up-retry]");
+  if (upRetry) {
+    const job = UP_JOBS.find((j) => j.localId === upRetry.dataset.upRetry);
+    if (job) {
+      job.status = "queued";
+      job.error = "";
+      renderUploadDock();
+      pumpUploadQueue();
+    }
+    return;
+  }
+  const upDismiss = e.target.closest("[data-up-dismiss]");
+  if (upDismiss) {
+    UP_JOBS = UP_JOBS.filter((j) => j.localId !== upDismiss.dataset.upDismiss);
+    return renderUploadDock();
   }
   const closeBtn = e.target.closest("[data-close-dlg]");
   if (closeBtn) {
@@ -982,15 +1402,23 @@ document.addEventListener("click", async (e) => {
 });
 
 document.addEventListener("contextmenu", (e) => {
-  const card = e.target.closest("[data-entry-path]");
-  if (!card || (st.view !== "browse" && st.view !== "search")) return;
+  if (st.view !== "browse" && st.view !== "search") return;
+  const dz = $("#fm-dropzone");
+  if (!dz || !dz.contains(e.target)) return;
   e.preventDefault();
-  const kb = card.querySelector(".fm-kebab");
-  openItemMenu(card.dataset.entryPath, null, { x: e.clientX, y: e.clientY }, kb);
+  const card = e.target.closest("[data-entry-path]");
+  if (card) {
+    const kb = card.querySelector(".fm-kebab");
+    openItemMenu(card.dataset.entryPath, null, { x: e.clientX, y: e.clientY }, kb);
+    return;
+  }
+  if (st.view === "browse") {
+    openFolderMenu({ x: e.clientX, y: e.clientY });
+  }
 });
 
 document.addEventListener("change", (e) => {
-  if (e.target.id === "fm-upload-input") {
+  if (e.target.id === "fm-upload-input" || e.target.id === "fm-upload-folder-input") {
     uploadFiles(e.target.files);
     e.target.value = "";
   }
@@ -1063,9 +1491,18 @@ $("#user-form").addEventListener("submit", async (e) => {
     const r = me.role || "";
     $("#nas-user").textContent = r ? `${u} (${r})` : u;
     $("#fm-shell").hidden = false;
+    await loadMeta();
     const params = new URLSearchParams(window.location.search);
-    if (params.get("view") === "shares") await openShares();
+    const v = params.get("view");
+    const p = params.get("path");
+    const rootParam = params.get("root");
+    const q = params.get("q");
+    if (v === "shares") await openShares();
+    else if (v === "browse" && p) await openDir(p);
+    else if (v === "trash" && rootParam) { st.root = rootParam; await openTrash(); }
+    else if (v === "search" && rootParam && q) { st.root = rootParam; await runSearch(q); }
     else await goHome();
+    resumePersistedUploads();
   } catch {
     $("#auth-wall").hidden = false;
   }

@@ -12,6 +12,19 @@ const SHARES_FILE: &str = "/etc/cero-ve/smb-shares.json";
 const SMB_USERS_FILE: &str = "/etc/cero-ve/smb-users.json";
 const SMB_CONF: &str = "/etc/samba/smb.conf";
 const TRASH_DIR_NAME: &str = ".cero-trash";
+const UPLOADS_META_DIR: &str = "/var/lib/cero-ve/nas-uploads";
+pub const UPLOAD_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NasUploadSession {
+    pub id: String,
+    pub dir: String,
+    pub name: String,
+    pub part_path: String,
+    pub dest_path: String,
+    pub size: u64,
+    pub created_at: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmbShare {
@@ -664,7 +677,7 @@ pub fn list_dir_entries(raw_path: &str) -> Result<Vec<FileEntry>, String> {
     let rd = fs::read_dir(&dir).map_err(|e| format!("Failed reading directory: {e}"))?;
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().to_string();
-        if name == TRASH_DIR_NAME {
+        if name == TRASH_DIR_NAME || (name.starts_with(".cero-up-") && name.ends_with(".part")) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(item.path()) else {
@@ -715,7 +728,7 @@ pub fn search_files(raw_root: &str, query: &str) -> Result<Vec<FileEntry>, Strin
             }
             scanned += 1;
             let name = item.file_name().to_string_lossy().to_string();
-            if name == TRASH_DIR_NAME || name == ".trash" {
+            if name == TRASH_DIR_NAME || name == ".trash" || (name.starts_with(".cero-up-") && name.ends_with(".part")) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(item.path()) else {
@@ -907,6 +920,84 @@ pub fn safe_inline_content_type(name: &str) -> Option<&'static str> {
         "json" => Some("application/json; charset=utf-8"),
         _ => None,
     }
+}
+
+fn upload_meta_path(id: &str) -> Result<PathBuf, String> {
+    let clean = sanitize_tag(id)?;
+    Ok(Path::new(UPLOADS_META_DIR).join(format!("{clean}.json")))
+}
+
+pub fn init_nas_upload(raw_dir: &str, raw_name: &str, size: u64, hint_id: Option<&str>) -> Result<(NasUploadSession, u64), String> {
+    let (dir, _) = resolve_jailed_existing(raw_dir)?;
+    if !dir.is_dir() {
+        return Err("Destination is not a directory".into());
+    }
+    let name = sanitize_nas_filename(raw_name)?;
+    let _ = fs::create_dir_all(UPLOADS_META_DIR);
+    if let Some(hid) = hint_id.filter(|s| !s.trim().is_empty()) {
+        if let Ok(sess) = load_nas_upload(hid) {
+            if sess.dir == dir.to_string_lossy() && sess.name == name && sess.size == size {
+                let offset = fs::metadata(&sess.part_path).map(|m| m.len()).unwrap_or(0);
+                return Ok((sess, offset));
+            }
+        }
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let id = format!("up_{ts}");
+    let part_path = dir.join(format!(".cero-up-{id}.part"));
+    let dest_path = dir.join(&name);
+    fs::File::create(&part_path).map_err(|e| format!("Failed creating temp upload file: {e}"))?;
+    let sess = NasUploadSession {
+        id: id.clone(),
+        dir: dir.to_string_lossy().to_string(),
+        name,
+        part_path: part_path.to_string_lossy().to_string(),
+        dest_path: dest_path.to_string_lossy().to_string(),
+        size,
+        created_at: now_secs(),
+    };
+    let json = serde_json::to_string(&sess).map_err(|e| e.to_string())?;
+    fs::write(upload_meta_path(&id)?, json).map_err(|e| e.to_string())?;
+    Ok((sess, 0))
+}
+
+pub fn load_nas_upload(id: &str) -> Result<NasUploadSession, String> {
+    let mp = upload_meta_path(id)?;
+    let raw = fs::read_to_string(&mp).map_err(|_| "Upload session not found".to_string())?;
+    let sess: NasUploadSession = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    // Re-validate jail in case storage config changed after init.
+    let _ = resolve_jailed_existing(&sess.dir)?;
+    Ok(sess)
+}
+
+pub fn nas_upload_offset(sess: &NasUploadSession) -> u64 {
+    fs::metadata(&sess.part_path).map(|m| m.len()).unwrap_or(0)
+}
+
+pub fn finish_nas_upload(id: &str) -> Result<String, String> {
+    let sess = load_nas_upload(id)?;
+    let actual = nas_upload_offset(&sess);
+    if actual != sess.size {
+        return Err(format!("Incomplete upload: got {actual} of {} bytes", sess.size));
+    }
+    fs::rename(&sess.part_path, &sess.dest_path)
+        .map_err(|e| format!("Failed finalizing upload: {e}"))?;
+    let _ = fs::remove_file(upload_meta_path(id)?);
+    Ok(sess.dest_path)
+}
+
+pub fn cancel_nas_upload(id: &str) -> Result<(), String> {
+    let mp = upload_meta_path(id)?;
+    if let Ok(raw) = fs::read_to_string(&mp) {
+        if let Ok(sess) = serde_json::from_str::<NasUploadSession>(&raw) {
+            let _ = fs::remove_file(&sess.part_path);
+        }
+    }
+    let _ = fs::remove_file(&mp);
+    Ok(())
 }
 
 #[cfg(test)]
