@@ -1140,7 +1140,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         state.openDrawer = ""; flash("SMB user saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "sdn-form") {
       e.preventDefault();

@@ -267,7 +267,7 @@ export function getContextTabs() {
           { key: "disks", label: "Mounted Pools", subKey: "diskSubTab", subVal: "mounted" },
         ],
       },
-      { key: "smb", label: "NAS / SMB Shares" },
+      { key: "smb", label: "NAS / SMB Shares", href: "/nas" },
       { key: "pci", label: "PCIe / GPU" },
       { key: "ceph", label: "Ceph" },
       { key: "replication", label: "Replication" },
@@ -399,6 +399,9 @@ export function renderContextNav() {
   $("#context-nav").innerHTML = tree
     .map((item) => {
       if (!item.children || !item.children.length) {
+        if (item.href) {
+          return `<a class="ctx-item" href="${esc(item.href)}" target="_blank" rel="noopener">${ico(item.icon || item.key)}<span>${item.label}</span></a>`;
+        }
         return `<button type="button" class="ctx-item ${isItemActive(item) ? "active" : ""}" data-tab="${item.key}"${dataSub(item)}>${ico(item.icon || item.key)}<span>${item.label}</span></button>`;
       }
       const gKey = `${state.scopeType}:${item.key}`;

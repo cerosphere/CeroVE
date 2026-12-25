@@ -301,6 +301,7 @@ export function renderNodeView(t, host, toolbar) {
           <h2>NAS / SMB Shares (Samba)</h2>
           <div class="action-row">
             <span class="status-tag status-${s.active ? "running" : "stopped"}">${s.installed ? (s.active ? "Samba Active" : "Samba Stopped") : "Not Installed"}</span>
+            <a class="btn-primary btn-sm" href="/nas" target="_blank" rel="noopener">Open Files &amp; NAS</a>
             ${s.installed ? "" : `<button type="button" class="btn-primary btn-sm" id="smb-install-btn">Install Samba</button>`}
             <button type="button" class="btn-primary btn-sm" data-toggle-drawer="smb-add">+ Add Share</button>
             <button type="button" class="btn-secondary btn-sm" data-toggle-drawer="smb-user">+ SMB User</button>

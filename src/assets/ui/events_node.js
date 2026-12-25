@@ -532,7 +532,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         state.openDrawer = ""; flash("SMB share created & Samba reloaded."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "snippet-form") {
       e.preventDefault();
