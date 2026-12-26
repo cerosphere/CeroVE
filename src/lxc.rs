@@ -451,6 +451,56 @@ pub fn parse_ct_net_mode_from_str(cfg: &str) -> String {
     explicit_comment.unwrap_or_else(|| "bridge".into())
 }
 
+/// Ensures every `lxc.net.<idx>.type` line appears before sibling keys for LXC 6 parser.
+pub fn normalize_lxc_net_order(cfg: &str) -> String {
+    let mut base = Vec::new();
+    let mut nets: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
+    for line in cfg.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("lxc.net.") {
+            if let Some((idx_s, key_rest)) = rest.split_once('.') {
+                if let Ok(idx) = idx_s.parse::<usize>() {
+                    if key_rest.contains('=') {
+                        nets.entry(idx).or_default().push(line.to_string());
+                        continue;
+                    }
+                }
+            }
+        }
+        base.push(line.to_string());
+    }
+    for (idx, entries) in nets {
+        let type_key = format!("lxc.net.{idx}.type");
+        let veth_key = format!("lxc.net.{idx}.veth.pair");
+        let type_line = entries.iter().find(|l| {
+            l.trim()
+                .split_once('=')
+                .map(|(k, _)| k.trim() == type_key)
+                .unwrap_or(false)
+        });
+        let Some(tl) = type_line else {
+            continue;
+        };
+        let type_val = tl
+            .split_once('=')
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        base.push(tl.clone());
+        for l in &entries {
+            let key = l
+                .trim()
+                .split_once('=')
+                .map(|(k, _)| k.trim())
+                .unwrap_or("");
+            if key == type_key || (key == veth_key && type_val != "veth") {
+                continue;
+            }
+            base.push(l.clone());
+        }
+    }
+    format!("{}\n", base.join("\n"))
+}
+
 pub fn read_ct_net_mode(name: &str) -> String {
     let Ok(cfg) = fs::read_to_string(format!("/var/lib/lxc/{name}/config")) else {
         return "bridge".into();
@@ -2174,7 +2224,7 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             lines.push(format!("# cero-hookscript: {valid_hs}"));
         }
     }
-    fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    fs::write(&cfg_path, normalize_lxc_net_order(&lines.join("\n"))).map_err(|e| e.to_string())?;
 
     // Live cgroup2 hot-apply when container is running (1:1 Proxmox online memory/cpu resize)
     if find_ct_pid(&clean).is_some() {
@@ -2637,7 +2687,7 @@ pub fn resize_ct_volume_opts(
             if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
                 lines.push(format!("lxc.rootfs.path = loop:{raw_str}"));
             }
-            fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+            fs::write(&cfg_path, normalize_lxc_net_order(&lines.join("\n"))).map_err(|e| e.to_string())?;
         }
         let _ = fs::remove_dir_all(&rootfs_path);
         return Ok(format!(
@@ -2977,7 +3027,7 @@ pub fn clone_container_opts(
         lines.push(format!("lxc.rootfs.path = loop:{dst_raw_str}"));
         lines.push(format!("# cero-ctid: {new_id}"));
         lines.push(format!("lxc.net.0.veth.pair = veth{new_id}i0"));
-        fs::write(format!("{dst_dir}/config"), format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+        fs::write(format!("{dst_dir}/config"), normalize_lxc_net_order(&lines.join("\n"))).map_err(|e| e.to_string())?;
         sync_ct_network_to_rootfs(&d);
         return Ok(format!("Cloned .raw CT '{s}' to '{d}' (ID {new_id})"));
     }
@@ -3014,7 +3064,7 @@ pub fn clone_container_opts(
                 cleaned.push(format!("lxc.net.{idx}.veth.pair = veth{new_id}i{idx}"));
             }
         }
-        let _ = fs::write(&cfg_path, format!("{}\n", cleaned.join("\n")));
+        let _ = fs::write(&cfg_path, normalize_lxc_net_order(&cleaned.join("\n")));
     }
     Ok(format!("Cloned CT '{s}' to '{d}' (ID {new_id})"))
 }
@@ -3134,7 +3184,7 @@ pub fn move_ct_volume_opts(
     if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
         lines.push(format!("lxc.rootfs.path = loop:{dst_str}"));
     }
-    fs::write(&cfg_path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    fs::write(&cfg_path, normalize_lxc_net_order(&lines.join("\n"))).map_err(|e| e.to_string())?;
 
     if delete_source {
         if src_rootfs.ends_with(".raw") {
@@ -3253,8 +3303,9 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
             } else if had_cpuset {
                 changed = true;
             }
-            if changed {
-                let _ = fs::write(&cfg_path, format!("{}\n", out_lines.join("\n")));
+            let out_cfg = normalize_lxc_net_order(&out_lines.join("\n"));
+            if changed || out_cfg.trim_end() != cfg.trim_end() {
+                let _ = fs::write(&cfg_path, out_cfg);
             }
         }
     }
@@ -3311,7 +3362,7 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
                 .lines()
                 .filter(|l| !l.trim().starts_with("lxc.cgroup2.cpuset.cpus"))
                 .collect();
-            let _ = fs::write(&cfg_path, format!("{}\n", cleaned.join("\n")));
+            let _ = fs::write(&cfg_path, normalize_lxc_net_order(&cleaned.join("\n")));
         }
         out = Command::new(bin)
             .args(&args)
@@ -4529,5 +4580,23 @@ ubuntu;noble;amd64;cloud;20261201_07:42;/images/ubuntu/noble/amd64/cloud/2026120
         assert_eq!(parse_ct_net_mode_from_str("lxc.net.0.type = veth\nlxc.net.0.link = ceronat0\n"), "nat");
         assert_eq!(parse_ct_net_mode_from_str("lxc.net.0.type = empty\n"), "none");
         assert_eq!(parse_ct_net_mode_from_str("# cero-net-mode: nat\nlxc.net.0.type = empty\n"), "none");
+    }
+
+    #[test]
+    fn normalizes_lxc_net_order_type_first_and_strips_orphan_veth_pair() {
+        let broken = "lxc.uts.name = aaPanel\n# cero-ctid: 100\nlxc.net.0.veth.pair = veth100i0\n# cero-net-mode: bridge\nlxc.net.0.type = veth\nlxc.net.0.name = eth0\n";
+        let fixed = normalize_lxc_net_order(broken);
+        let t_pos = fixed.find("lxc.net.0.type = veth").unwrap();
+        let v_pos = fixed.find("lxc.net.0.veth.pair = veth100i0").unwrap();
+        assert!(t_pos < v_pos, "type must precede veth.pair: {fixed}");
+        assert!(fixed.contains("# cero-ctid: 100"));
+
+        let empty_net = "lxc.net.0.veth.pair = veth100i0\nlxc.net.0.type = empty\n";
+        let fixed_empty = normalize_lxc_net_order(empty_net);
+        assert!(fixed_empty.contains("lxc.net.0.type = empty"));
+        assert!(!fixed_empty.contains("veth.pair"));
+
+        let orphan = "lxc.uts.name = test\nlxc.net.0.veth.pair = veth100i0\n";
+        assert!(!normalize_lxc_net_order(orphan).contains("veth.pair"));
     }
 }

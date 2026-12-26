@@ -1281,7 +1281,7 @@ async fn restore_backup_from_path(
         .lines()
         .find_map(|l| l.trim().strip_prefix("# cero-ctid:").and_then(|v| v.trim().parse::<u32>().ok()))
         .or(opts.target_id);
-    fs::write(ct_dir.join("config"), cfg).map_err(|e| format!("write lxc config failed: {e}"))?;
+    fs::write(ct_dir.join("config"), crate::lxc::normalize_lxc_net_order(&cfg)).map_err(|e| format!("write lxc config failed: {e}"))?;
 
     let disk_note = if used_raw {
         let gb = final_disk_gb
