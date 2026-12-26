@@ -655,6 +655,84 @@ pub fn ceph_crush_and_logs() -> serde_json::Value {
     serde_json::json!({ "installed": true, "crush": crush, "logs": logs, "message": "ok" })
 }
 
+pub fn validate_ceph_scrub_target(target: &str) -> Result<String, String> {
+    let t = target.trim();
+    if t.is_empty() || t == "all" || t == "*" {
+        return Ok("*".into());
+    }
+    if let Some(id_s) = t.strip_prefix("osd.") {
+        if !id_s.is_empty() && id_s.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(t.to_string());
+        }
+    }
+    if let Some((pool_s, pg_hex)) = t.split_once('.') {
+        if !pool_s.is_empty()
+            && !pg_hex.is_empty()
+            && pool_s.chars().all(|c| c.is_ascii_digit())
+            && pg_hex.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok(t.to_string());
+        }
+    }
+    Err("Invalid scrub target (use 'all', 'osd.<id>', or '<pool>.<pg>')".into())
+}
+
+pub fn ceph_scrub(target: &str, deep: bool) -> Result<String, String> {
+    let clean = validate_ceph_scrub_target(target)?;
+    let verb = if deep { "deep-scrub" } else { "scrub" };
+    let args: Vec<&str> = if clean == "*" {
+        vec!["osd", verb, "*"]
+    } else if clean.starts_with("osd.") {
+        vec!["osd", verb, &clean]
+    } else {
+        vec!["pg", verb, &clean]
+    };
+    let out = Command::new("ceph")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("ceph CLI unavailable: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("ceph {} failed", args.join(" ")) } else { err });
+    }
+    Ok(format!("Ceph {verb} requested for {clean}"))
+}
+
+pub fn ceph_rgw_status() -> serde_json::Value {
+    let rgw_installed = Command::new("which")
+        .arg("radosgw")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let rgw_active = Command::new("systemctl")
+        .args(["is-active", "ceph-radosgw.target"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false);
+    let status_json = Command::new("ceph")
+        .args(["status", "-f", "json"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+    let pgmap = status_json.as_ref().and_then(|v| v.get("pgmap")).cloned();
+    let monmap = status_json.as_ref().and_then(|v| v.get("monmap")).cloned();
+    let mgrmap = status_json.as_ref().and_then(|v| v.get("mgrmap")).cloned();
+    let health = status_json
+        .as_ref()
+        .and_then(|v| v.get("health").and_then(|h| h.get("status")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("UNAVAILABLE");
+    serde_json::json!({
+        "rgw_installed": rgw_installed,
+        "rgw_active": rgw_active,
+        "health": health,
+        "mon_count": monmap.as_ref().and_then(|m| m.get("num_mons")).and_then(|v| v.as_u64()).unwrap_or(0),
+        "mgr_active": mgrmap.as_ref().and_then(|m| m.get("available")).and_then(|v| v.as_bool()).unwrap_or(false),
+        "pg_summary": pgmap,
+    })
+}
+
 // --- External Auth Realms (LDAP / AD / OIDC) ---
 
 pub fn list_realms() -> Vec<AuthRealm> {
@@ -858,5 +936,14 @@ mod tests {
         assert_eq!(pick_ceph_mon_ip(&ips, "192.168.56.0/24"), "192.168.56.11");
         assert_eq!(pick_ceph_mon_ip(&ips, ""), "10.0.2.16");
         assert_eq!(pick_ceph_mon_ip(&["127.0.0.1".into()], ""), "127.0.0.1");
+    }
+
+    #[test]
+    fn validates_ceph_scrub_targets() {
+        assert_eq!(validate_ceph_scrub_target("all").unwrap(), "*");
+        assert_eq!(validate_ceph_scrub_target("osd.0").unwrap(), "osd.0");
+        assert_eq!(validate_ceph_scrub_target("2.1f").unwrap(), "2.1f");
+        assert!(validate_ceph_scrub_target("--force").is_err());
+        assert!(validate_ceph_scrub_target("osd.abc").is_err());
     }
 }

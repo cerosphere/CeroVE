@@ -210,25 +210,102 @@ pub async fn create_vm_backup_in(
     create_vm_backup_opts(id, target_storage, compression, "snapshot").await
 }
 
-async fn qmp_run_drive_backup(id: u32, dev_id: &str, dst_path: &Path) -> Result<(), String> {
+pub fn build_qmp_bitmap_cmd(action: &str, device: &str, bitmap: &str) -> Result<serde_json::Value, String> {
+    let dev = crate::kvm::sanitize_tag(device)?;
+    let bm = crate::kvm::sanitize_tag(bitmap)?;
+    let exec = match action.trim() {
+        "add" => "block-dirty-bitmap-add",
+        "clear" => "block-dirty-bitmap-clear",
+        "remove" => "block-dirty-bitmap-remove",
+        other => return Err(format!("Unsupported bitmap action '{other}' (use add, clear, or remove)")),
+    };
+    Ok(serde_json::json!({
+        "execute": exec,
+        "arguments": { "node": dev, "name": bm }
+    }))
+}
+
+pub fn build_qmp_drive_backup_cmd(
+    dev_id: &str,
+    dst_path: &Path,
+    sync_mode: &str,
+    bitmap: Option<&str>,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "device": dev_id,
+        "target": dst_path.to_string_lossy(),
+        "sync": sync_mode,
+        "format": "qcow2"
+    });
+    if sync_mode == "incremental" {
+        if let Some(bm) = bitmap {
+            args["bitmap"] = serde_json::Value::String(bm.to_string());
+        }
+    }
+    serde_json::json!({ "execute": "drive-backup", "arguments": args })
+}
+
+pub async fn vm_dirty_bitmap_op(id: u32, action: &str, device: &str, bitmap: &str) -> Result<String, String> {
+    let cmd = build_qmp_bitmap_cmd(action, device, bitmap)?;
     #[cfg(not(unix))]
     {
-        let _ = (id, dev_id, dst_path);
+        let _ = (id, cmd);
+        return Err("Live QMP bitmap ops require Linux".into());
+    }
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut reader = crate::kvm::qmp_connect_handshake(id).await?;
+        reader
+            .get_mut()
+            .write_all(format!("{cmd}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = reader.get_mut().flush().await;
+        let _ = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await?;
+        Ok(format!("QMP dirty-bitmap '{bitmap}' ({action}) applied on VM {id} ({device})"))
+    }
+}
+
+pub async fn create_vm_incremental_backup(
+    id: u32,
+    target_storage: Option<&str>,
+    device: &str,
+    bitmap: &str,
+) -> Result<String, String> {
+    let dev = crate::kvm::sanitize_tag(device)?;
+    let bm = crate::kvm::sanitize_tag(bitmap)?;
+    let _ = crate::kvm::get_vm_config(id)?;
+    let dir = backups_dir_for(target_storage);
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir backup dir failed: {e}"))?;
+    let ts = now_secs();
+    let fname = format!("vzdump-qemu-{id}-inc-{ts}.qcow2");
+    let dst = dir.join(&fname);
+    qmp_run_drive_backup_mode(id, &dev, &dst, "incremental", Some(&bm)).await?;
+    Ok(fname)
+}
+
+async fn qmp_run_drive_backup(id: u32, dev_id: &str, dst_path: &Path) -> Result<(), String> {
+    qmp_run_drive_backup_mode(id, dev_id, dst_path, "full", None).await
+}
+
+async fn qmp_run_drive_backup_mode(
+    id: u32,
+    dev_id: &str,
+    dst_path: &Path,
+    sync_mode: &str,
+    bitmap: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (id, dev_id, dst_path, sync_mode, bitmap);
         return Err("Live QMP backup requires Linux".into());
     }
     #[cfg(unix)]
     {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let mut reader = crate::kvm::qmp_connect_handshake(id).await?;
-    let qmp_cmd = serde_json::json!({
-        "execute": "drive-backup",
-        "arguments": {
-            "device": dev_id,
-            "target": dst_path.to_string_lossy(),
-            "sync": "full",
-            "format": "qcow2"
-        }
-    });
+    let qmp_cmd = build_qmp_drive_backup_cmd(dev_id, dst_path, sync_mode, bitmap);
     reader
         .get_mut()
         .write_all(format!("{qmp_cmd}\n").as_bytes())
@@ -3222,5 +3299,24 @@ mod tests {
         assert!(validate_archive_inner_path("/etc/passwd").is_err());
         assert!(validate_archive_inner_path("etc\\passwd").is_err());
         assert_eq!(validate_archive_inner_path("./etc/hostname").unwrap(), "./etc/hostname");
+    }
+
+    #[test]
+    fn builds_qmp_dirty_bitmap_and_incremental_backup_cmds() {
+        let add = build_qmp_bitmap_cmd("add", "drive0", "cbt0").unwrap();
+        assert_eq!(add["execute"], "block-dirty-bitmap-add");
+        assert_eq!(add["arguments"]["node"], "drive0");
+        assert_eq!(add["arguments"]["name"], "cbt0");
+        assert!(build_qmp_bitmap_cmd("drop", "drive0", "cbt0").is_err());
+        assert!(build_qmp_bitmap_cmd("add", "bad/node", "cbt0").is_err());
+
+        let inc = build_qmp_drive_backup_cmd("drive0", Path::new("/var/lib/cero-ve/backups/x.qcow2"), "incremental", Some("cbt0"));
+        assert_eq!(inc["execute"], "drive-backup");
+        assert_eq!(inc["arguments"]["sync"], "incremental");
+        assert_eq!(inc["arguments"]["bitmap"], "cbt0");
+
+        let full = build_qmp_drive_backup_cmd("drive0", Path::new("/var/lib/cero-ve/backups/f.qcow2"), "full", Some("cbt0"));
+        assert_eq!(full["arguments"]["sync"], "full");
+        assert!(full["arguments"].get("bitmap").is_none());
     }
 }

@@ -38,13 +38,13 @@ use cero_core::auth::{
 };
 use cero_core::backup::{
     add_pbs_job, add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts,
-    delete_backup_in, delete_pbs_job, delete_schedule, encrypt_backup_in, extract_backup_file,
-    get_remote_backup_config, inspect_backup_config, list_backup_files, list_backups_in,
-    list_pbs_jobs, list_pbs_snapshots, list_schedules, prune_backups_in,
-    restore_backup_opts_ext, run_pbs_job_now, run_schedule_now, save_remote_backup_config,
-    AddPbsJobRequest,
-    set_backup_protection_in, sync_backup_to_remote, verify_backup_in, AddScheduleRequest, RemoteBackupConfig,
-    RestoreOptions,
+    create_vm_incremental_backup, delete_backup_in, delete_pbs_job, delete_schedule,
+    encrypt_backup_in, extract_backup_file, get_remote_backup_config, inspect_backup_config,
+    list_backup_files, list_backups_in, list_pbs_jobs, list_pbs_snapshots, list_schedules,
+    prune_backups_in, restore_backup_opts_ext, run_pbs_job_now, run_schedule_now,
+    save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
+    verify_backup_in, vm_dirty_bitmap_op, AddPbsJobRequest, AddScheduleRequest,
+    RemoteBackupConfig, RestoreOptions,
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
@@ -61,10 +61,11 @@ use cero_core::esxi::{
     ImportEsxiVmRequest, UpsertEsxiSourceRequest,
 };
 use cero_core::enterprise::{
-    add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_osd_action, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
-    delete_ceph_pool, delete_realm, get_acme_config, init_corosync, install_ceph,
-    list_ceph_osds, list_ceph_pools, list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert,
-    save_acme_config, sync_ceph_to_cluster, update_ceph_pool, AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
+    add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_osd_action, ceph_rgw_status,
+    ceph_scrub, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs, delete_ceph_pool,
+    delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_osds, list_ceph_pools,
+    list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert, save_acme_config,
+    sync_ceph_to_cluster, update_ceph_pool, AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group_v2, apply_nftables, delete_alias,
@@ -604,6 +605,8 @@ async fn main() {
         .route("/api/v1/notifications/test", post(api_test_notifications))
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/diagnostics", get(api_ceph_diagnostics))
+        .route("/api/v1/ceph/rgw", get(api_ceph_rgw))
+        .route("/api/v1/ceph/scrub", post(api_ceph_scrub))
         .route("/api/v1/node/sriov", get(api_list_sriov).post(api_set_sriov))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
@@ -747,6 +750,8 @@ async fn main() {
         .route("/api/v1/vms/{id}/spice-ticket", post(api_vm_spice_ticket))
         .route("/api/v1/vms/{id}/rrd", get(api_vm_rrd))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
+        .route("/api/v1/vms/{id}/backup/bitmap", post(api_vm_backup_bitmap))
+        .route("/api/v1/vms/{id}/backup/incremental", post(api_vm_backup_incremental))
         .route("/api/v1/vms/{id}/{action}", post(api_vm_action))
         .route("/api/v1/vms/{id}/snapshots", get(api_list_snaps).post(api_create_snap))
         .route("/api/v1/vms/{id}/snapshots/{name}", delete(api_delete_snap))
@@ -6006,6 +6011,85 @@ async fn api_corosync_conf(State(state): State<AppState>, headers: HeaderMap) ->
 async fn api_ceph_diagnostics(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": ceph_crush_and_logs() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CephScrubRequest {
+    target: Option<String>,
+    deep: Option<bool>,
+}
+
+async fn api_ceph_rgw(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": ceph_rgw_status() })).into_response()
+}
+
+async fn api_ceph_scrub(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CephScrubRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match ceph_scrub(req.target.as_deref().unwrap_or("all"), req.deep.unwrap_or(false)) {
+        Ok(msg) => {
+            state.tasks.record_instant("ceph-scrub", req.target.as_deref().unwrap_or("all"), &Ok(())).await;
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct VmBitmapRequest {
+    action: String,
+    device: Option<String>,
+    bitmap: String,
+}
+
+#[derive(Deserialize)]
+struct VmIncBackupRequest {
+    device: Option<String>,
+    bitmap: String,
+    storage: Option<String>,
+}
+
+async fn api_vm_backup_bitmap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<VmBitmapRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Backup").await {
+        return e.into_response();
+    }
+    let dev = req.device.as_deref().unwrap_or("drive0");
+    match vm_dirty_bitmap_op(id, &req.action, dev, &req.bitmap).await {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_vm_backup_incremental(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<VmIncBackupRequest>,
+) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Backup").await {
+        Ok(i) => i,
+        Err(e) => return e.into_response(),
+    };
+    if !can_access_storage(&info, req.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Datastore permission denied" }))).into_response();
+    }
+    let dev = req.device.as_deref().unwrap_or("drive0");
+    match create_vm_incremental_backup(id, req.storage.as_deref(), dev, &req.bitmap).await {
+        Ok(name) => {
+            state.tasks.record_instant("vzdump-inc", &id.to_string(), &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "ok": true, "name": name }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
