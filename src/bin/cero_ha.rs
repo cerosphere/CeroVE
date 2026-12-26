@@ -2,21 +2,31 @@ use std::time::Duration;
 
 use cero_core::backup::{run_due_pbs_jobs, run_due_schedules};
 use cero_core::cluster::{load_cluster, run_ha_watchdog, sync_cluster_configs};
+use cero_core::enterprise::maybe_auto_renew_acme;
 use cero_core::sdn::run_due_replications;
 
 #[tokio::main]
 async fn main() {
     println!(
-        "cero-ha v{} started (HA Watchdog 15s + Backup, Replication & Cluster Auto-Sync 60s)",
+        "cero-ha v{} started (HA Watchdog 15s + Backup, Replication, ACME & Cluster Auto-Sync 60s)",
         env!("CARGO_PKG_VERSION")
     );
     tokio::spawn(async {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        let mut ticks = 0u64;
         loop {
             interval.tick().await;
             run_due_schedules().await;
             run_due_pbs_jobs().await;
             run_due_replications().await;
+            if ticks % 1440 == 0 {
+                match maybe_auto_renew_acme().await {
+                    Ok(Some(msg)) => println!("cero-ha ACME: {msg}"),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("cero-ha ACME error: {e}"),
+                }
+            }
+            ticks = ticks.wrapping_add(1);
             if let Some(cl) = load_cluster() {
                 if cl.nodes.len() > 1 {
                     let _ = sync_cluster_configs().await;

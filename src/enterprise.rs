@@ -814,6 +814,28 @@ pub async fn renew_acme_cert() -> Result<String, String> {
     Ok(format!("ACME ({}) certificate renewed for {}", cfg.challenge_type, cfg.domain))
 }
 
+/// Checks TLS cert expiry once daily; renews via ACME only when < 30 days remain.
+pub async fn maybe_auto_renew_acme() -> Result<Option<String>, String> {
+    let cfg = get_acme_config();
+    if cfg.domain.trim().is_empty() || cfg.email.trim().is_empty() {
+        return Ok(None);
+    }
+    let cert = "/etc/cero-ve/tls/cert.pem";
+    if !std::path::Path::new(cert).exists() {
+        return Ok(None);
+    }
+    let ok = tokio::process::Command::new("openssl")
+        .args(["x509", "-checkend", "2592000", "-noout", "-in", cert])
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(true);
+    if ok {
+        return Ok(None);
+    }
+    renew_acme_cert().await.map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

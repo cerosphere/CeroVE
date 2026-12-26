@@ -1,4 +1,4 @@
-import { $, api, applyDomI18n, applyUiLang, b64uToBytes, bumpAuthEpoch, bytesToB64u, enhanceDataTables, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
+import { $, api, applyDomI18n, applyUiLang, b64uToBytes, bumpAuthEpoch, bytesToB64u, enhanceDataTables, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncThemeBtnLabel, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
 import { appendShell, clearActiveRfb, closeActiveConsoles, connectInlineVnc, connectShell, getActiveRfb, getInlineRfb, getShellWs, hasActiveConsole, openVncConsole, renderShellPane, sendRfbCombo, setConsoleRenderMain } from "./ui/console.js";
 import { initSplitters, renderContextNav, renderSearchPopover, renderTasksDock, renderTree } from "./ui/tree.js";
 import { renderDatacenterView } from "./ui/views_dc.js";
@@ -1431,8 +1431,8 @@ function bindEvents() {
       document.documentElement.setAttribute("data-theme", th);
       try { localStorage.setItem("cero-native-theme", th); localStorage.setItem("cero-pref-console", pcon); } catch {}
       state.prefConsole = pcon;
-      if ($("#toggle-theme-btn")) $("#toggle-theme-btn").textContent = th === "dark" ? "Light" : "Dark";
       applyUiLang(lang);
+      syncThemeBtnLabel();
       $("#user-settings-modal")?.close();
       renderAll();
       flash("Settings saved.");
@@ -1855,7 +1855,7 @@ function maybeEnterPopoutMode() {
 async function boot() {
   const saved = localStorage.getItem("cero-native-theme") || "light";
   document.documentElement.setAttribute("data-theme", saved);
-  $("#toggle-theme-btn").textContent = saved === "dark" ? "Light" : "Dark";
+  syncThemeBtnLabel();
   const savedUser = localStorage.getItem("cero-saved-user");
   if (savedUser && $("#login-user")) $("#login-user").value = savedUser;
   try {

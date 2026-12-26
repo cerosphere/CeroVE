@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
@@ -22,6 +23,9 @@ const RPOOLS_FILE: &str = "/etc/cero-ve/resource-pools.json";
 const SECURITY_FILE: &str = "/etc/cero-ve/security.json";
 const WEBAUTHN_FILE: &str = "/etc/cero-ve/webauthn.json";
 const AUDIT_LOG_FILE: &str = "/var/log/cero-ve/audit.jsonl";
+const AUDIT_MAX_BYTES: u64 = 10 * 1024 * 1024;
+const AUDIT_KEEP_FILES: usize = 5;
+const SIEM_CONFIG_FILE: &str = "/etc/cero-ve/siem.conf";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecurityPolicy {
@@ -53,8 +57,41 @@ pub fn save_security_policy(p: SecurityPolicy) -> Result<SecurityPolicy, String>
     Ok(p)
 }
 
+fn rotate_audit_file(path: &Path, max_bytes: u64, keep: usize) {
+    if keep == 0 || !fs::metadata(path).map(|m| m.len() >= max_bytes).unwrap_or(false) {
+        return;
+    }
+    let base = path.to_string_lossy();
+    for i in (1..keep).rev() {
+        let src = format!("{base}.{i}");
+        if Path::new(&src).exists() {
+            let _ = fs::rename(&src, format!("{base}.{}", i + 1));
+        }
+    }
+    let _ = fs::rename(path, format!("{base}.1"));
+}
+
+fn parse_siem_target(raw: &str) -> Option<String> {
+    let t = raw.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?;
+    let (host, port_s) = t.rsplit_once(':')?;
+    if host.is_empty() || host.chars().any(char::is_whitespace) || port_s.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn forward_audit_siem(line: &str) {
+    let Ok(cfg) = fs::read_to_string(SIEM_CONFIG_FILE) else { return };
+    let Some(target) = parse_siem_target(&cfg) else { return };
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        let msg = format!("<134>1 - cero-ve audit - - - {line}");
+        let _ = sock.send_to(msg.as_bytes(), target);
+    }
+}
+
 pub fn record_audit(user: &str, action: &str, target: &str, ok: bool, detail: &str) {
     let _ = fs::create_dir_all("/var/log/cero-ve");
+    rotate_audit_file(Path::new(AUDIT_LOG_FILE), AUDIT_MAX_BYTES, AUDIT_KEEP_FILES);
     let ev = AuditEvent {
         ts: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         user: user.into(),
@@ -68,18 +105,23 @@ pub fn record_audit(user: &str, action: &str, target: &str, ok: bool, detail: &s
             use std::io::Write;
             let _ = writeln!(f, "{line}");
         }
+        forward_audit_siem(&line);
     }
 }
 
 pub fn list_audit_log(limit: usize) -> Vec<AuditEvent> {
-    let Ok(raw) = fs::read_to_string(AUDIT_LOG_FILE) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .rev()
-        .take(limit.clamp(1, 500))
-        .filter_map(|l| serde_json::from_str::<AuditEvent>(l).ok())
-        .collect()
+    let want = limit.clamp(1, 500);
+    let mut out = Vec::new();
+    for path in [AUDIT_LOG_FILE.to_string(), format!("{AUDIT_LOG_FILE}.1")] {
+        let Ok(raw) = fs::read_to_string(&path) else { continue };
+        for ev in raw.lines().rev().filter_map(|l| serde_json::from_str::<AuditEvent>(l).ok()) {
+            out.push(ev);
+            if out.len() >= want {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn url_encode(s: &str) -> String {
@@ -2279,6 +2321,26 @@ mod tests {
     #[test]
     fn encodes_oidc_url_params() {
         assert_eq!(url_encode("https://a.b/c?x=1"), "https%3A%2F%2Fa.b%2Fc%3Fx%3D1");
+    }
+
+    #[test]
+    fn rotates_audit_log_and_validates_siem_target() {
+        let dir = std::env::temp_dir().join(format!("cero-audit-rot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("audit.jsonl");
+        fs::write(&f, "x".repeat(120)).unwrap();
+        rotate_audit_file(&f, 80, 3);
+        assert!(!f.exists());
+        assert!(dir.join("audit.jsonl.1").exists());
+        fs::write(&f, "y".repeat(120)).unwrap();
+        rotate_audit_file(&f, 80, 3);
+        assert!(dir.join("audit.jsonl.2").exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(parse_siem_target("# comment\n172.16.1.10:514\n"), Some("172.16.1.10:514".into()));
+        assert_eq!(parse_siem_target("bad-host:0"), None);
+        assert_eq!(parse_siem_target("no-port"), None);
     }
 
     #[test]
