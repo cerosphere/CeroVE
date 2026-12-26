@@ -559,6 +559,21 @@ async fn main() {
         .route("/metrics", get(api_prometheus_metrics))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/version", get(api_version))
+        .route("/api/v1/openapi.json", get(api_openapi_json))
+        .route("/api2/json/version", get(api_version))
+        .route("/api2/json/nodes", get(api_list_nodes))
+        .route("/api2/json/cluster/status", get(api_cluster_status))
+        .route("/api2/json/cluster/resources", get(api_cluster_resources))
+        .route("/api2/json/pools", get(api_list_rpools))
+        .route("/api2/json/access/users", get(api_list_users))
+        .route("/api2/json/access/roles", get(api_list_roles))
+        .route("/api2/json/nodes/{node}/status", get(api_pve_node_status))
+        .route("/api2/json/nodes/{node}/qemu", get(api_pve_node_qemu))
+        .route("/api2/json/nodes/{node}/qemu/{id}/status/current", get(api_pve_node_vm_status))
+        .route("/api2/json/nodes/{node}/lxc", get(api_pve_node_lxc))
+        .route("/api2/json/nodes/{node}/lxc/{name}/status/current", get(api_pve_node_ct_status))
+        .route("/api2/json/nodes/{node}/storage", get(api_pve_node_storage))
+        .route("/api2/json/nodes/{node}/tasks", get(api_pve_node_tasks))
         .route("/api/v1/nodes", get(api_list_nodes))
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
@@ -1545,6 +1560,114 @@ async fn api_version(State(state): State<AppState>, headers: HeaderMap) -> impl 
             "repoid": "cerove",
         }
     })).into_response()
+}
+
+include!(concat!(env!("OUT_DIR"), "/openapi_routes.rs"));
+
+fn extract_path_params(path: &str) -> Vec<serde_json::Value> {
+    let mut params = Vec::new();
+    let mut rest = path;
+    while let Some(s) = rest.find('{') {
+        let after = &rest[s + 1..];
+        let Some(e) = after.find('}') else { break };
+        let name = &after[..e];
+        if !name.is_empty() {
+            params.push(json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" } }));
+        }
+        rest = &after[e + 1..];
+    }
+    params
+}
+
+fn build_openapi_spec() -> serde_json::Value {
+    let mut paths = serde_json::Map::new();
+    for (route, verbs) in OPENAPI_ROUTES {
+        let mut item = serde_json::Map::new();
+        let params = extract_path_params(route);
+        let tag = if route.starts_with("/api2/") { "proxmox-compat" } else { "v1" };
+        for v in verbs.split(',').filter(|s| !s.is_empty()) {
+            let mut op = json!({
+                "tags": [tag],
+                "responses": { "200": { "description": "OK" } }
+            });
+            if !params.is_empty() {
+                op["parameters"] = serde_json::Value::Array(params.clone());
+            }
+            item.insert(v.to_string(), op);
+        }
+        paths.insert((*route).to_string(), serde_json::Value::Object(item));
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Cero VE Native API", "version": env!("CARGO_PKG_VERSION") },
+        "paths": paths
+    })
+}
+
+async fn api_openapi_json() -> impl IntoResponse {
+    Json(build_openapi_spec())
+}
+
+fn is_local_node_param(node: &str) -> bool {
+    let n = node.trim();
+    n.eq_ignore_ascii_case("localhost") || n.eq_ignore_ascii_case(&local_hostname())
+}
+
+async fn api_pve_node_status(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    let telemetry = tokio::task::spawn_blocking(read_local_telemetry).await.unwrap_or_else(|_| collect_telemetry());
+    Json(json!({ "data": telemetry })).into_response()
+}
+
+async fn api_pve_node_qemu(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_vms(State(state), headers).await.into_response()
+}
+
+async fn api_pve_node_vm_status(State(state): State<AppState>, headers: HeaderMap, Path((node, id)): Path<(String, u32)>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_get_vm_status(State(state), headers, Path(id)).await.into_response()
+}
+
+async fn api_pve_node_lxc(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_cts(State(state), headers).await.into_response()
+}
+
+async fn api_pve_node_ct_status(State(state): State<AppState>, headers: HeaderMap, Path((node, name)): Path<(String, String)>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_get_ct_status(State(state), headers, Path(name)).await.into_response()
+}
+
+async fn api_pve_node_storage(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_pools(State(state), headers).await.into_response()
+}
+
+async fn api_pve_node_tasks(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>, q: Query<TasksQuery>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_tasks(State(state), headers, q).await.into_response()
 }
 
 async fn api_list_nodes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -6533,5 +6656,19 @@ mod tests {
         assert_eq!(by_act[0].action, "vm-delete");
         let lim = filter_audit(rows, &AuditQuery { limit: Some(2), ..Default::default() });
         assert_eq!(lim.len(), 2);
+    }
+
+    #[test]
+    fn test_openapi_spec_and_params() {
+        let spec = build_openapi_spec();
+        assert_eq!(spec["openapi"], "3.1.0");
+        let paths = spec["paths"].as_object().unwrap();
+        assert!(paths.contains_key("/api/v1/openapi.json"));
+        assert!(paths.contains_key("/api2/json/version"));
+        assert!(paths.contains_key("/api2/json/nodes/{node}/lxc/{name}/status/current"));
+        let p = extract_path_params("/api2/json/nodes/{node}/qemu/{id}/status/current");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0]["name"], "node");
+        assert_eq!(p[1]["name"], "id");
     }
 }
