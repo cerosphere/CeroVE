@@ -349,7 +349,7 @@ fn build_container_view(
     };
     let pid = pid_opt.or_else(|| find_ct_pid(&name));
     let (disk_gb, disk_used_bytes, disk_total_bytes) = read_ct_disk_usage_for(&rootfs_path, pid);
-    let memory_used_bytes = read_ct_cgroup_u64(&name, "memory.current");
+    let memory_used_bytes = read_ct_mem_used_bytes(&name);
     let swap_used_bytes = read_ct_cgroup_u64(&name, "memory.swap.current");
     let cpu_usage_usec = read_ct_cpu_usec(&name);
     let disk_io_bytes = read_ct_io_bytes(&name);
@@ -1109,6 +1109,36 @@ fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
         return (total_gb, used, total);
     }
     (0, 0, 0)
+}
+
+/// Matches `free`/Proxmox used RAM on cgroup v2 by excluding reclaimable cache (`file - shmem` and `slab_reclaimable`).
+fn calc_cgroup2_mem_used(current: u64, stat: &str) -> u64 {
+    let (mut file, mut shmem, mut slab_reclaim) = (0u64, 0u64, 0u64);
+    for line in stat.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+        let Ok(n) = v.parse::<u64>() else { continue };
+        match k {
+            "file" => file = n,
+            "shmem" => shmem = n,
+            "slab_reclaimable" => slab_reclaim = n,
+            _ => {}
+        }
+    }
+    current.saturating_sub(file.saturating_sub(shmem).saturating_add(slab_reclaim))
+}
+
+fn read_ct_mem_used_bytes(name: &str) -> u64 {
+    for base in [
+        format!("/sys/fs/cgroup/lxc.payload.{name}"),
+        format!("/sys/fs/cgroup/lxc/{name}"),
+    ] {
+        let Ok(raw) = fs::read_to_string(format!("{base}/memory.current")) else { continue };
+        let Ok(current) = raw.trim().parse::<u64>() else { continue };
+        let stat = fs::read_to_string(format!("{base}/memory.stat")).unwrap_or_default();
+        return calc_cgroup2_mem_used(current, &stat);
+    }
+    0
 }
 
 fn read_ct_cgroup_u64(name: &str, file: &str) -> u64 {
@@ -4598,5 +4628,12 @@ ubuntu;noble;amd64;cloud;20261201_07:42;/images/ubuntu/noble/amd64/cloud/2026120
 
         let orphan = "lxc.uts.name = test\nlxc.net.0.veth.pair = veth100i0\n";
         assert!(!normalize_lxc_net_order(orphan).contains("veth.pair"));
+    }
+
+    #[test]
+    fn computes_cgroup2_mem_used_without_reclaimable_cache() {
+        let stat = "anon 589467648\nfile 578408448\nshmem 27451392\nslab_reclaimable 55054600\n";
+        assert_eq!(calc_cgroup2_mem_used(1_251_979_264, stat), 645_967_608);
+        assert_eq!(calc_cgroup2_mem_used(100, "file 500\n"), 0);
     }
 }
