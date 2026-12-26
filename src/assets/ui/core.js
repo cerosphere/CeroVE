@@ -1438,7 +1438,8 @@ export function renderHelpContent(scopeType, tab) {
       <tr><td><code>Ctrl + Alt + Del</code></td><td>${isId ? "Kirim kombo reboot ke konsol noVNC aktif" : "Send reboot combo to active noVNC console"}</td></tr>
       <tr><td><code>Esc</code></td><td>${isId ? "Tutup modal dialog atau menu aktif" : "Close active modal dialog or menu"}</td></tr>
       <tr><td><code>Double-click row</code></td><td>${isId ? "Edit cepat properti Hardware / Options VM & CT" : "Quick-edit VM & CT Hardware / Options rows"}</td></tr>
-    </tbody></table></div>`;
+    </tbody></table></div>
+    <p class="helper-text" style="margin:10px 0 0;">API Spec: <a href="/api/v1/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1 JSON</a></p>`;
 }
 
 export function renderTaskFilterBar() {

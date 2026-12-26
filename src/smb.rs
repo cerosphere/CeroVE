@@ -772,6 +772,27 @@ pub fn create_nas_dir(raw_path: &str) -> Result<String, String> {
     Ok(target.to_string_lossy().to_string())
 }
 
+pub fn move_nas_entry(raw_path: &str, raw_dest_dir: &str) -> Result<String, String> {
+    let (src, src_root) = resolve_jailed_existing(raw_path)?;
+    if src == src_root {
+        return Err("Cannot move a volume root".into());
+    }
+    let (dest_dir, _) = resolve_jailed_existing(raw_dest_dir)?;
+    if !dest_dir.is_dir() {
+        return Err("Destination must be an existing folder".into());
+    }
+    if dest_dir == src || dest_dir.starts_with(&src) {
+        return Err("Cannot move a folder into itself".into());
+    }
+    let name = src.file_name().ok_or_else(|| "Invalid source name".to_string())?;
+    let dst = dest_dir.join(name);
+    if dst.exists() {
+        return Err("Destination already contains an item with that name".into());
+    }
+    fs::rename(&src, &dst).map_err(|e| format!("Move failed: {e}"))?;
+    Ok(dst.to_string_lossy().to_string())
+}
+
 pub fn rename_nas_entry(raw_path: &str, new_name: &str) -> Result<String, String> {
     let (src, root) = resolve_jailed_existing(raw_path)?;
     if src == root {
@@ -918,6 +939,15 @@ pub fn safe_inline_content_type(name: &str) -> Option<&'static str> {
         "pdf" => Some("application/pdf"),
         "txt" | "md" | "log" | "csv" | "conf" | "ini" | "toml" | "yaml" | "yml" => Some("text/plain; charset=utf-8"),
         "json" => Some("application/json; charset=utf-8"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "ogv" => Some("video/ogg"),
+        "mov" => Some("video/quicktime"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" => Some("audio/ogg"),
+        "m4a" => Some("audio/mp4"),
+        "flac" => Some("audio/flac"),
         _ => None,
     }
 }

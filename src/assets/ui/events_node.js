@@ -356,6 +356,14 @@ export async function handleNodeClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const scrubBtn = e.target.closest("[data-ceph-scrub]");
+    if (scrubBtn) {
+      const target = $("#ceph-scrub-target")?.value.trim() || "all";
+      const deep = scrubBtn.dataset.cephScrub === "1";
+      try { const r = await api("/ceph/scrub", "POST", { target, deep }); flash(r.message || "Ceph scrub requested."); }
+      catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (e.target.id === "ceph-boot-btn" && (await uiConfirm("Bootstrap Ceph", "Bootstrap Ceph MON + MGR on this node?"))) {
       const net = (await uiPrompt("Ceph Network", "Ceph public network CIDR (leave blank to auto-detect):", "")) || "";
       flash("Bootstrapping Ceph MON + MGR...");

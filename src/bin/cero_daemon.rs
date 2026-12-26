@@ -26,9 +26,9 @@ use tokio::net::TcpStream;
 use cero_core::auth::{
     add_acl, add_webauthn_cred, can_access_object, constant_time_eq, create_token, create_user,
     delete_acl, delete_group, delete_resource_pool, delete_token, delete_user,
-    delete_webauthn_cred, extract_cookie_token, get_security_policy, get_webauthn_cred,
+    delete_webauthn_cred, extract_cookie_token, get_security_policy, get_siem_target, get_webauthn_cred,
     has_privilege, list_acls, list_audit_log, list_groups, list_resource_pools, list_roles,
-    list_tokens, list_users, list_webauthn_creds, record_audit, save_security_policy,
+    list_tokens, list_users, list_webauthn_creds, record_audit, save_security_policy, save_siem_target,
     sync_realm, tfa_factors_for, update_user, update_webauthn_sign_count, upsert_group,
     upsert_resource_pool, user_totp_secret, verify_totp_or_recovery,
     verify_webauthn_assertion, verify_webauthn_registration, AddAclRequest, AuthStore,
@@ -113,7 +113,7 @@ use cero_core::sdn::{
 use cero_core::smb::{
     add_share, cancel_nas_upload, create_nas_dir, delete_nas_entry, delete_share, delete_smb_user,
     empty_trash, finish_nas_upload, init_nas_upload, install_samba, list_dir_entries,
-    list_file_volumes, list_trash, load_nas_upload, nas_upload_offset, rename_nas_entry,
+    list_file_volumes, list_trash, load_nas_upload, move_nas_entry, nas_upload_offset, rename_nas_entry,
     resolve_jailed_existing, restore_trash_item, safe_inline_content_type, sanitize_nas_filename,
     search_files, set_smb_user, smb_status, update_share, AddShareRequest, SetSmbUserRequest,
     UpdateShareRequest, UPLOAD_CHUNK_BYTES,
@@ -589,6 +589,7 @@ async fn main() {
         .route("/api/v1/auth/tfa/webauthn-start", post(api_tfa_webauthn_start))
         .route("/internal/spice-ticket/{token}", get(api_internal_consume_spice_ticket))
         .route("/api/v1/security/policy", get(api_get_sec_policy).put(api_save_sec_policy))
+        .route("/api/v1/security/siem", get(api_get_siem).put(api_save_siem))
         .route("/api/v1/audit", get(api_list_audit))
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
@@ -746,6 +747,7 @@ async fn main() {
         .route("/api/v1/files/search", get(api_files_search))
         .route("/api/v1/files/mkdir", post(api_files_mkdir))
         .route("/api/v1/files/rename", post(api_files_rename))
+        .route("/api/v1/files/move", post(api_files_move))
         .route("/api/v1/files/delete", post(api_files_delete))
         .route("/api/v1/files/trash", get(api_files_trash_list))
         .route("/api/v1/files/trash/restore", post(api_files_trash_restore))
@@ -4841,6 +4843,22 @@ async fn api_files_mkdir(State(state): State<AppState>, headers: HeaderMap, Json
     }
 }
 
+#[derive(Deserialize)]
+struct FilesMoveReq {
+    path: String,
+    dest_dir: String,
+}
+
+async fn api_files_move(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesMoveReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = move_nas_entry(&req.path, &req.dest_dir);
+    record_audit(&info.username, "nas-move", &req.path, res.is_ok(), &req.dest_dir);
+    match res {
+        Ok(p) => Json(json!({ "ok": true, "path": p })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_files_rename(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesRenameReq>) -> impl IntoResponse {
     let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let res = rename_nas_entry(&req.path, &req.new_name);
@@ -5784,6 +5802,26 @@ async fn api_oidc_callback(State(state): State<AppState>, headers: HeaderMap, Qu
 async fn api_get_sec_policy(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": get_security_policy() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SiemConfigReq {
+    target: String,
+}
+
+async fn api_get_siem(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": { "target": get_siem_target() } })).into_response()
+}
+
+async fn api_save_siem(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SiemConfigReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = save_siem_target(&req.target);
+    record_audit(&info.username, "security-siem", "udp", res.is_ok(), &req.target);
+    match res {
+        Ok(target) => Json(json!({ "ok": true, "data": { "target": target } })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_save_sec_policy(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SecurityPolicy>) -> impl IntoResponse {

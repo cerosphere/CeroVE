@@ -279,6 +279,30 @@ export async function handleGuestClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const vmCbt = e.target.closest("[data-vm-cbt]");
+    if (vmCbt) {
+      const [id, action] = vmCbt.dataset.vmCbt.split("|");
+      const device = $("#vm-cbt-dev")?.value.trim() || "drive0";
+      const bitmap = $("#vm-cbt-bm")?.value.trim() || "cbt0";
+      try {
+        const res = await api(`/vms/${id}/backup/bitmap`, "POST", { action, device, bitmap });
+        flash(res.message || `Bitmap ${action} done.`);
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const vmCbtInc = e.target.closest("[data-vm-cbt-inc]");
+    if (vmCbtInc) {
+      const id = vmCbtInc.dataset.vmCbtInc;
+      const device = $("#vm-cbt-dev")?.value.trim() || "drive0";
+      const bitmap = $("#vm-cbt-bm")?.value.trim() || "cbt0";
+      const storage = $("#vm-bak-storage")?.value || state.vmBakStorage || "local";
+      try {
+        const res = await api(`/vms/${id}/backup/incremental`, "POST", { device, bitmap, storage });
+        flash(`Incremental backup saved: ${res.name || "ok"}`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     const bakRes = e.target.closest("[data-bak-restore]");
     if (bakRes) {
       const archive = bakRes.dataset.bakRestore;

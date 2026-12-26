@@ -222,6 +222,7 @@ async function refreshAll(silent = false) {
       lazy.push(api("/acls").then((r) => { state.acls = r.data || []; }).catch(() => {}));
       lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
       lazy.push(api("/security/policy").then((r) => { state.secPolicy = r.data || { enforce_2fa: false }; }).catch(() => {}));
+      lazy.push(api("/security/siem").then((r) => { state.siemTarget = r.data?.target || ""; }).catch(() => {}));
       lazy.push(api("/audit").then((r) => { state.auditLog = r.data || []; }).catch(() => {}));
       lazy.push(api("/auth/webauthn/credentials").then((r) => { state.webauthnCreds = r.data || []; }).catch(() => {}));
     }
@@ -276,6 +277,7 @@ async function refreshAll(silent = false) {
     if (sc === "node" && tb === "smb") lazy.push(api("/smb").then((r) => { if (r.data) state.smb = r.data; }).catch(() => {}));
     if (sc === "node" && tb === "ceph") {
       lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
+      lazy.push(api("/ceph/rgw").then((r) => { state.cephRgw = r.data || null; }).catch(() => {}));
       lazy.push(api("/ceph/pools").then((r) => { state.cephPools = r.data || []; }).catch(() => {}));
       lazy.push(api("/ceph/osds").then((r) => { state.cephOsds = r.data || []; }).catch(() => {}));
       if (["log", "osds", "rgw"].includes(state.cephSubTab)) {

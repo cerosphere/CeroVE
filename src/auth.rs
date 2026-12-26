@@ -71,6 +71,26 @@ fn rotate_audit_file(path: &Path, max_bytes: u64, keep: usize) {
     let _ = fs::rename(path, format!("{base}.1"));
 }
 
+pub fn get_siem_target() -> String {
+    fs::read_to_string(SIEM_CONFIG_FILE)
+        .ok()
+        .and_then(|s| parse_siem_target(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_siem_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        let _ = fs::remove_file(SIEM_CONFIG_FILE);
+        return Ok(String::new());
+    }
+    let clean = parse_siem_target(trimmed)
+        .ok_or_else(|| "Invalid SIEM target (use host:port, e.g. 172.16.1.10:514)".to_string())?;
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    fs::write(SIEM_CONFIG_FILE, format!("{clean}\n")).map_err(|e| e.to_string())?;
+    Ok(clean)
+}
+
 fn parse_siem_target(raw: &str) -> Option<String> {
     let t = raw.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?;
     let (host, port_s) = t.rsplit_once(':')?;
