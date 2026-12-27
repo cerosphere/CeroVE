@@ -302,10 +302,11 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
 .tree-caret { width: 18px; min-height: 22px; padding: 0 3px; background: none; border: none; color: var(--text-muted); font-size: 0.72rem; line-height: 1; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; cursor: pointer; }
 .tree-item span, .tree-item-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-row.tree-indent-1 { padding-left: 16px; }
-.tree-row.tree-indent-2 { padding-left: 36px; }
+.tree-row.tree-indent-2 { padding-left: 52px; }
 .tree-item.tree-indent-1 { padding-left: 40px; }
 .tree-item.tree-indent-2 { padding-left: 56px; }
 .tree-kebab {
+  display: none;
   flex-shrink: 0;
   min-width: 24px;
   min-height: 24px;
@@ -317,9 +318,8 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
   font-size: 0.76rem;
   font-weight: 700;
   line-height: 1;
-  opacity: 0;
 }
-.tree-row:hover .tree-kebab, .tree-row:focus-within .tree-kebab { opacity: 1; }
+.tree-row:hover .tree-kebab, .tree-row:focus-within .tree-kebab { display: inline-flex; align-items: center; justify-content: center; }
 .tree-kebab:hover { background: var(--surface-alt); color: var(--text); }
 
 .ctx-row {
@@ -655,9 +655,10 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   .pane-header { height: auto; min-height: 48px; padding-block: 4px; }
   .tree-row, .tree-item, .tree-item-btn { min-height: 44px; }
   .tree-caret { min-width: 44px; min-height: 44px; }
-  .tree-kebab { opacity: 1; min-width: 44px; min-height: 44px; }
+  .tree-kebab { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; }
+  .tree-row.tree-indent-2 { padding-left: 69px; }
   .tree-item.tree-indent-1 { padding-left: 58px; }
-  .tree-item.tree-indent-2 { padding-left: 74px; }
+  .tree-item.tree-indent-2 { padding-left: 73px; }
   .btn, .btn-primary, .btn-secondary, .btn-danger, .btn-sm, .btn-xs, .ctx-menu-item, summary.btn-xs { min-height: 44px; padding: 0 12px; }
   .icon-btn { min-width: 44px; min-height: 44px; }
 }
