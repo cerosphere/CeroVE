@@ -769,9 +769,21 @@ function renderMain() {
   const { html, heading } = res;
 
   const mainEl = $("#main-content");
-  const viewKey = `${state.scopeType}:${state.scopeId}:${state.tab}`;
+  const viewKey = `${state.scopeType}:${state.scopeId}:${state.tab}:${state.uiLang || "en"}`;
   const sameView = state._lastViewKey === viewKey;
   const savedMainTop = sameView ? mainEl.scrollTop : 0;
+  const savedWinX = sameView ? window.scrollX : 0;
+  const savedWinY = sameView ? window.scrollY : 0;
+  const err = state.error ? `<div class="error-inline">${esc(state.error)}</div>` : "";
+  const fullHtml = `${err}${html}`;
+  state._lastViewKey = viewKey;
+  $("#main-heading").textContent = heading;
+
+  if (sameView && state._lastMainHtml === fullHtml) {
+    applyDomI18n(toolbar);
+    return;
+  }
+
   const savedBoxes = {};
   if (sameView) {
     mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
@@ -782,21 +794,10 @@ function renderMain() {
       };
     });
   }
-  state._lastViewKey = viewKey;
-  $("#main-heading").textContent = heading;
-  const err = state.error ? `<div class="error-inline">${esc(state.error)}</div>` : "";
-  mainEl.innerHTML = `${err}${html}`;
-  if (sameView) {
-    mainEl.scrollTop = savedMainTop;
-    mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
-      const s = savedBoxes[el.dataset.scrollKey];
-      if (!s) return;
-      el.scrollTop = el.dataset.autoFollow === "1" && s.atBottom ? el.scrollHeight : s.top;
-      el.scrollLeft = s.left;
-    });
-  } else {
-    mainEl.scrollTop = 0;
-  }
+  const prevMainH = sameView ? mainEl.offsetHeight : 0;
+  if (prevMainH > 0) mainEl.style.minHeight = `${prevMainH}px`;
+  state._lastMainHtml = fullHtml;
+  mainEl.innerHTML = fullHtml;
   syncVmNetModeFields($("#edit-vm-form"));
   syncCtNetModeFields($("#ct-edit-form"));
   enhanceDataTables(mainEl);
@@ -805,6 +806,22 @@ function renderMain() {
   applyDomI18n(toolbar);
   const dock = $("#pve-tasks-dock");
   if (dock) applyDomI18n(dock);
+  mainEl.style.minHeight = "";
+  if (sameView) {
+    mainEl.scrollTop = savedMainTop;
+    mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
+      const s = savedBoxes[el.dataset.scrollKey];
+      if (!s) return;
+      el.scrollTop = el.dataset.autoFollow === "1" && s.atBottom ? el.scrollHeight : s.top;
+      el.scrollLeft = s.left;
+    });
+    if (window.scrollY !== savedWinY || window.scrollX !== savedWinX) {
+      window.scrollTo(savedWinX, savedWinY);
+    }
+  } else {
+    mainEl.scrollTop = 0;
+    if (window.innerWidth <= 900) window.scrollTo(0, 0);
+  }
 }
 
 

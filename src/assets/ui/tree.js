@@ -1,5 +1,17 @@
 import { $, esc, formatTime, ico, pct, renderStorageBar, renderTagPills, state } from "./core.js";
 
+function setHtmlKeepScroll(el, html) {
+  if (!el) return;
+  const key = `${state.uiLang || "en"}:${html}`;
+  if (el._lastScrollKey === key) return;
+  const top = el.scrollTop;
+  const left = el.scrollLeft;
+  el._lastScrollKey = key;
+  el.innerHTML = html;
+  el.scrollTop = top;
+  el.scrollLeft = left;
+}
+
 export function renderTree() {
   const host = state.telemetry?.hostname || "cerove";
   const q = state.search.toLowerCase();
@@ -38,7 +50,7 @@ export function renderTree() {
   ];
 
   if (state.dcCollapsed) {
-    $("#server-tree").innerHTML = items.join("");
+    setHtmlKeepScroll($("#server-tree"), items.join(""));
     return;
   }
 
@@ -191,7 +203,7 @@ export function renderTree() {
       }
     }
   }
-  $("#server-tree").innerHTML = items.join("");
+  setHtmlKeepScroll($("#server-tree"), items.join(""));
 }
 
 export function getContextTabs() {
@@ -396,7 +408,7 @@ export function renderContextNav() {
     : state.tab === item.key);
   const dataSub = (item) => (item.subKey ? ` data-sub-key="${item.subKey}" data-sub-val="${esc(item.subVal)}"` : "");
   $("#context-header").textContent = labels[state.scopeType] || "Menu";
-  $("#context-nav").innerHTML = tree
+  setHtmlKeepScroll($("#context-nav"), tree
     .map((item) => {
       if (!item.children || !item.children.length) {
         if (item.href) {
@@ -417,7 +429,7 @@ export function renderContextNav() {
         <button type="button" class="tree-caret" data-ctx-toggle="${esc(gKey)}" aria-expanded="${expanded}" aria-label="Toggle ${esc(item.label)}">${ico(expanded ? "chevDown" : "chevRight", "ico-caret")}</button>
       </div>${childHtml}`;
     })
-    .join("");
+    .join(""));
 }
 
 export function renderTasksDock() {
@@ -434,11 +446,11 @@ export function renderTasksDock() {
     const logs = list.slice(0, 20).map(
       (t) => `<tr><td>${formatTime(t.started_at)}</td><td>${esc(t.node || localHost)}</td><td>cero-daemon</td><td><code>${esc(t.action)}</code> on <code>${esc(t.target)}</code> -> ${esc(t.status)} ${esc(t.output || "")}</td></tr>`
     );
-    $("#dock-tasks-body").innerHTML = `
+    setHtmlKeepScroll($("#dock-tasks-body"), `
       <table>
         <thead><tr><th>Time</th><th>Node</th><th>Service</th><th>Log Message</th></tr></thead>
         <tbody>${logs.join("") || `<tr><td colspan="4" style="color:var(--text-muted);">Cluster log is empty.</td></tr>`}</tbody>
-      </table>`;
+      </table>`);
     return;
   }
   const rows = list.slice(0, 15).map(
@@ -452,11 +464,11 @@ export function renderTasksDock() {
       <td>${esc(t.output || "-")}</td>
     </tr>`
   );
-  $("#dock-tasks-body").innerHTML = `
+  setHtmlKeepScroll($("#dock-tasks-body"), `
     <table>
       <thead><tr><th>Time</th><th>Node</th><th>Description</th><th>Target</th><th>Status</th><th>Message</th></tr></thead>
       <tbody>${rows.join("") || `<tr><td colspan="6" style="color:var(--text-muted);">No tasks recorded yet.</td></tr>`}</tbody>
-    </table>`;
+    </table>`);
 }
 
 export function initSplitters() {
