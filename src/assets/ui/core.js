@@ -192,7 +192,7 @@ export function filterTaskList(tasks = []) {
 }
 
 export function renderTableFilter(tbodyId, placeholder = "Filter...") {
-  return `<input type="search" data-table-filter="${esc(tbodyId)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" style="min-height:28px;padding:0 8px;width:185px;" />`;
+  return `<input type="search" class="in-search" data-table-filter="${esc(tbodyId)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" />`;
 }
 
 export function openQuickFormModal(title, html) {
@@ -1403,6 +1403,22 @@ export function enhanceDataTables(root) {
       });
     }
     applyHiddenCols(table, tblKey);
+    const colLabels = ths.map((th) => (th.textContent || "").replace(/[▲▼]/g, "").trim());
+    const hasInlineForm = Boolean(table.querySelector("tbody form"));
+    if (ths.length >= 4 && !hasInlineForm) {
+      table.classList.add("resp-cards");
+      tbody.querySelectorAll(":scope > tr").forEach((tr) => {
+        const cells = tr.children;
+        if (cells.length === 1 && cells[0].colSpan > 1) return;
+        for (let i = 0; i < cells.length && i < colLabels.length; i++) {
+          const lbl = colLabels[i];
+          cells[i].dataset.label = lbl;
+          if (skipLabels.has(lbl.toLowerCase()) && cells[i].querySelector("button,a")) {
+            cells[i].classList.add("col-act");
+          }
+        }
+      });
+    }
   });
 }
 
@@ -1451,7 +1467,7 @@ export function renderTaskFilterBar() {
       <option value="ok" ${st === "ok" ? "selected" : ""}>OK</option>
       <option value="error" ${st === "error" ? "selected" : ""}>Errors</option>
     </select>
-    <input id="task-filter-query" type="search" value="${esc(state.taskFilterQuery || "")}" placeholder="Filter action, target, message..." aria-label="Filter tasks" style="min-height:28px;padding:0 8px;width:210px;" />
+    <input id="task-filter-query" type="search" class="in-search" value="${esc(state.taskFilterQuery || "")}" placeholder="Filter action, target, message..." aria-label="Filter tasks" />
   </div>`;
 }
 

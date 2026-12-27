@@ -43,8 +43,8 @@ export function renderCtView(t, host, toolbar) {
           <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="128" step="128" value="${memMax}" /></div>
           <div class="field-group" style="margin:0;"><label>Swap (MiB)</label><input name="swap_mb" type="number" min="0" step="128" value="${swapMax}" /></div>
           <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="64" value="${cores}" /></div>
-          <div class="field-group" style="margin:0;"><label>CPU Limit (0=unlim)</label><input name="cpu_limit" type="number" min="0" max="64" step="0.5" value="${ct?.cpu_limit || 0}" style="width:90px;" /></div>
-          <div class="field-group" style="margin:0;"><label>CPU Units</label><input name="cpu_units" type="number" min="8" max="10000" value="${ct?.cpu_units || 1024}" style="width:90px;" /></div>
+          <div class="field-group" style="margin:0;"><label>CPU Limit (0=unlim)</label><input class="in-num" name="cpu_limit" type="number" min="0" max="64" step="0.5" value="${ct?.cpu_limit || 0}" /></div>
+          <div class="field-group" style="margin:0;"><label>CPU Units</label><input class="in-num" name="cpu_units" type="number" min="8" max="10000" value="${ct?.cpu_units || 1024}" /></div>
           <div class="field-group" style="margin:0;"><label>IO Limit (MB/s, 0=unlim)</label><input name="io_mbps" type="number" min="0" value="${ct?.io_mbps || 0}" /></div>
           <button type="submit" class="btn-primary">Save</button>
         </form>` : ""}
@@ -107,7 +107,7 @@ export function renderCtView(t, host, toolbar) {
           <div class="field-group" style="margin:0;"><label>IPv6 / CIDR (opt.)</label><input name="ipv6_cidr" value="${esc(ec[7] || "")}" placeholder="fd00::10/64" /></div>
           <div class="field-group" style="margin:0;"><label>Gateway IPv6</label><input name="ipv6_gateway" value="${esc(ec[8] || "")}" placeholder="fd00::1" /></div>
           <div class="field-group" style="margin:0;"><label>VLAN Tag</label><input name="vlan" type="number" min="1" max="4094" value="${esc(ec[5] || "")}" placeholder="none" /></div>
-          <div class="field-group" style="margin:0;"><label>Rate (MB/s)</label><input name="rate_mbps" type="number" min="0" value="${Number(ec[9] || 0)}" style="width:82px;" /></div>
+          <div class="field-group" style="margin:0;"><label>Rate (MB/s)</label><input class="in-num" name="rate_mbps" type="number" min="0" value="${Number(ec[9] || 0)}" /></div>
           <div class="field-group" style="margin:0;"><label>MAC Address</label><input name="mac_addr" value="${esc(ec[6] || "")}" placeholder="auto" /></div>
           <button type="submit" class="btn-primary">${state.editingCtNicIdx !== null ? "Save NIC" : "Add NIC"}</button>
         </form>`;
@@ -152,9 +152,9 @@ export function renderCtView(t, host, toolbar) {
           <div class="field-group" style="margin:0;"><label>Keyctl</label><select name="features_keyctl"><option value="1" ${ct?.features_keyctl ? "selected" : ""}>Enabled</option><option value="0" ${!ct?.features_keyctl ? "selected" : ""}>Disabled</option></select></div>
           <div class="field-group" style="margin:0;"><label>FUSE</label><select name="features_fuse"><option value="1" ${ct?.features_fuse ? "selected" : ""}>Enabled</option><option value="0" ${!ct?.features_fuse ? "selected" : ""}>Disabled</option></select></div>
           <div class="field-group" style="margin:0;"><label>mknod</label><select name="features_mknod"><option value="1" ${ct?.features_mknod ? "selected" : ""}>Enabled</option><option value="0" ${!ct?.features_mknod ? "selected" : ""}>Disabled</option></select></div>
-          <div class="field-group" style="margin:0;"><label>Mount FS</label><input name="features_mount" value="${esc(ct?.features_mount || "")}" placeholder="nfs;cifs" style="width:110px;" /></div>
+          <div class="field-group" style="margin:0;"><label>Mount FS</label><input class="in-compact" name="features_mount" value="${esc(ct?.features_mount || "")}" placeholder="nfs;cifs" /></div>
           <div class="field-group" style="margin:0;"><label>Console Mode</label><select name="console_mode"><option value="tty" ${(ct?.console_mode || "tty") === "tty" ? "selected" : ""}>/bin/login (TTY)</option><option value="shell" ${ct?.console_mode === "shell" ? "selected" : ""}>/bin/bash (Shell)</option></select></div>
-          <div class="field-group" style="margin:0;"><label>TTY Count</label><input name="tty" type="number" min="0" max="6" value="${ct?.tty ?? 2}" style="width:72px;" /></div>
+          <div class="field-group" style="margin:0;"><label>TTY Count</label><input class="in-num" name="tty" type="number" min="0" max="6" value="${ct?.tty ?? 2}" /></div>
           <div class="field-group" style="margin:0;"><label>Entrypoint</label><input name="entrypoint" value="${esc(ct?.entrypoint || "/sbin/init")}" placeholder="/sbin/init" /></div>
           <div class="field-group" style="margin:0;flex:1;"><label>Environment (KEY=VAL, comma)</label><input name="env_vars" value="${esc((ct?.env_vars || []).join(", "))}" placeholder="TZ=UTC,APP_ENV=prod" /></div>
             <div class="field-group" style="margin:0;"><label>Protection</label><select name="protection"><option value="0" ${!ct?.protection ? "selected" : ""}>No</option><option value="1" ${ct?.protection ? "selected" : ""}>Yes (Prevent Remove)</option></select></div>

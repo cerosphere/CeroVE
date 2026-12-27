@@ -15,9 +15,9 @@ export function renderDatacenterView(t, host, toolbar) {
           <div class="field-group" style="margin:0;"><label>Migration Mode</label><select name="migration_type"><option value="secure" ${o.migration_type !== "insecure" ? "selected" : ""}>secure (SSH/TLS)</option><option value="insecure" ${o.migration_type === "insecure" ? "selected" : ""}>insecure (fast LAN)</option></select></div>
           <div class="field-group" style="margin:0;"><label>Migration Network (CIDR)</label><input name="migration_network" value="${esc(o.migration_network || "")}" placeholder="10.10.0.0/24" /></div>
           <div class="field-group" style="margin:0;"><label>MAC Prefix (3 octets)</label><input name="mac_prefix" value="${esc(o.mac_prefix || "52:54:00")}" placeholder="52:54:00" /></div>
-          <div class="field-group" style="margin:0;"><label>Max Workers</label><input name="max_workers" type="number" min="1" max="32" value="${o.max_workers || 4}" style="width:82px;" /></div>
-          <div class="field-group" style="margin:0;"><label>Next-ID Min</label><input name="next_id_min" type="number" min="100" max="999999" value="${o.next_id_min || 100}" style="width:94px;" /></div>
-          <div class="field-group" style="margin:0;"><label>Next-ID Max</label><input name="next_id_max" type="number" min="100" max="999999" value="${o.next_id_max || 999999}" style="width:104px;" /></div>
+          <div class="field-group" style="margin:0;"><label>Max Workers</label><input class="in-num" name="max_workers" type="number" min="1" max="32" value="${o.max_workers || 4}" /></div>
+          <div class="field-group" style="margin:0;"><label>Next-ID Min</label><input class="in-num" name="next_id_min" type="number" min="100" max="999999" value="${o.next_id_min || 100}" /></div>
+          <div class="field-group" style="margin:0;"><label>Next-ID Max</label><input class="in-num" name="next_id_max" type="number" min="100" max="999999" value="${o.next_id_max || 999999}" /></div>
           <button type="submit" class="btn-primary">Save Options</button>
         </form>
         <div class="table-wrap" style="margin-top:12px;"><table class="kv-table"><tbody>
@@ -215,7 +215,7 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Desired State</label>
               <select name="desired_state"><option value="started">started (Auto-failover)</option><option value="stopped">stopped</option><option value="disabled">disabled</option><option value="ignored">ignored</option></select>
             </div>
-            <div class="field-group" style="margin:0;"><label>Max Relocate</label><input name="max_relocate" type="number" min="0" max="10" value="1" style="width:76px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Max Relocate</label><input class="in-num" name="max_relocate" type="number" min="0" max="10" value="1" /></div>
             <button type="submit" class="btn-primary">Add HA Resource</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Owner Node</th><th>Group</th><th>Desired State</th><th>Max Restart / Relocate</th><th>Action</th></tr></thead>
@@ -349,13 +349,13 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Target Pool</label><select name="target_storage">${state.pools.map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Compression</label><select name="compression"><option value="zstd">zstd</option><option value="gzip">gzip</option></select></div>
             <div class="field-group" style="margin:0;"><label>Mode</label><select name="mode"><option value="snapshot">Snapshot</option><option value="suspend">Suspend</option><option value="stop">Stop</option></select></div>
-            <div class="field-group" style="margin:0;"><label>Start Time</label><input name="start_time" placeholder="02:00" style="width:76px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Start Time</label><input class="in-num" name="start_time" placeholder="02:00" /></div>
             <div class="field-group" style="margin:0;"><label>Interval</label><select name="interval_hours"><option value="1">Hourly (1h)</option><option value="6">Every 6h</option><option value="24" selected>Daily (24h)</option><option value="168">Weekly (7d)</option></select></div>
-            <div class="field-group" style="margin:0;"><label>Keep Last</label><input name="keep_last" type="number" min="1" max="100" value="5" style="width:72px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Daily</label><input name="keep_daily" type="number" min="0" max="365" value="0" style="width:68px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Weekly</label><input name="keep_weekly" type="number" min="0" max="52" value="0" style="width:68px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Monthly</label><input name="keep_monthly" type="number" min="0" max="24" value="0" style="width:68px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Yearly</label><input name="keep_yearly" type="number" min="0" max="10" value="0" style="width:68px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Last</label><input class="in-num" name="keep_last" type="number" min="1" max="100" value="5" /></div>
+            <div class="field-group" style="margin:0;"><label>Daily</label><input class="in-num" name="keep_daily" type="number" min="0" max="365" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Weekly</label><input class="in-num" name="keep_weekly" type="number" min="0" max="52" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Monthly</label><input class="in-num" name="keep_monthly" type="number" min="0" max="24" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Yearly</label><input class="in-num" name="keep_yearly" type="number" min="0" max="10" value="0" /></div>
             <button type="submit" class="btn-primary">Add Schedule</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Node / Target</th><th>Pool / Comp / Mode</th><th>Schedule</th><th>Retention (GFS)</th><th>Last Run</th><th>Actions</th></tr></thead>
@@ -364,10 +364,10 @@ export function renderDatacenterView(t, host, toolbar) {
         <section class="panel">
           <div class="panel-head"><h2>GFS Prune Simulator</h2><span class="helper-text" style="margin:0;">Preview which backups are kept vs pruned</span></div>
           <form id="prune-sim-form" class="field-row" style="margin-bottom:10px;align-items:end;">
-            <div class="field-group" style="margin:0;"><label>Keep Last</label><input name="keep_last" type="number" min="0" max="100" value="${state.pruneSim?.keep_last ?? 5}" style="width:76px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Keep Daily</label><input name="keep_daily" type="number" min="0" max="365" value="${state.pruneSim?.keep_daily ?? 0}" style="width:76px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Keep Weekly</label><input name="keep_weekly" type="number" min="0" max="52" value="${state.pruneSim?.keep_weekly ?? 0}" style="width:76px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Keep Monthly</label><input name="keep_monthly" type="number" min="0" max="24" value="${state.pruneSim?.keep_monthly ?? 0}" style="width:76px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Last</label><input class="in-num" name="keep_last" type="number" min="0" max="100" value="${state.pruneSim?.keep_last ?? 5}" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Daily</label><input class="in-num" name="keep_daily" type="number" min="0" max="365" value="${state.pruneSim?.keep_daily ?? 0}" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Weekly</label><input class="in-num" name="keep_weekly" type="number" min="0" max="52" value="${state.pruneSim?.keep_weekly ?? 0}" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Monthly</label><input class="in-num" name="keep_monthly" type="number" min="0" max="24" value="${state.pruneSim?.keep_monthly ?? 0}" /></div>
             <button type="submit" class="btn-secondary">Simulate</button>
           </form>
           <div class="table-wrap" style="max-height:190px;overflow-y:auto;"><table><thead><tr><th>Archive</th><th>Date</th><th>GFS Decision</th></tr></thead>
@@ -377,11 +377,11 @@ export function renderDatacenterView(t, host, toolbar) {
           <div class="panel-head"><h2>Prune Job (Manual / Dry-Run)</h2><span class="helper-text" style="margin:0;">Applies GFS retention directly on selected storage pool</span></div>
           <form id="prune-run-form" class="field-row" style="margin-bottom:8px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Storage</label><select name="storage">${(state.pools.length ? state.pools : [{ id: "local" }]).map((p) => `<option value="${esc(p.id)}">${esc(p.id)}</option>`).join("")}</select></div>
-            <div class="field-group" style="margin:0;"><label>Keep Last</label><input name="keep_last" type="number" min="0" max="100" value="5" style="width:68px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Daily</label><input name="keep_daily" type="number" min="0" max="365" value="0" style="width:64px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Weekly</label><input name="keep_weekly" type="number" min="0" max="52" value="0" style="width:64px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Monthly</label><input name="keep_monthly" type="number" min="0" max="24" value="0" style="width:64px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Yearly</label><input name="keep_yearly" type="number" min="0" max="10" value="0" style="width:64px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Last</label><input class="in-num" name="keep_last" type="number" min="0" max="100" value="5" /></div>
+            <div class="field-group" style="margin:0;"><label>Daily</label><input class="in-num" name="keep_daily" type="number" min="0" max="365" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Weekly</label><input class="in-num" name="keep_weekly" type="number" min="0" max="52" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Monthly</label><input class="in-num" name="keep_monthly" type="number" min="0" max="24" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Yearly</label><input class="in-num" name="keep_yearly" type="number" min="0" max="10" value="0" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="dry_run" value="1" checked /> Dry-Run (no delete)</label>
             <button type="submit" class="btn-secondary">Run Prune</button>
           </form>
@@ -406,7 +406,7 @@ export function renderDatacenterView(t, host, toolbar) {
         <section class="panel">
           <div class="panel-head"><h2>PBS Datastore &amp; Namespace Browser</h2>
             <div class="action-row">
-              <input id="pbs-ns-filter" type="search" value="${esc(state.pbsFilterNs || "")}" placeholder="Filter namespace..." aria-label="Filter namespace..." style="min-height:26px;padding:0 8px;width:160px;" />
+              <input id="pbs-ns-filter" class="in-search" type="search" value="${esc(state.pbsFilterNs || "")}" placeholder="Filter namespace..." aria-label="Filter namespace..." />
               <button type="button" class="btn-secondary btn-sm" id="pbs-list-btn">Load Snapshots</button>
             </div>
           </div>
@@ -432,11 +432,11 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;flex:1;"><label>Repository (opt., uses Remote Target)</label><input name="repository" value="${esc(state.remoteBackup?.kind === "pbs" ? (state.remoteBackup?.bucket_or_path || "") : "")}" placeholder="user@pbs!tok@host:datastore" /></div>
             <div class="field-group" style="margin:0;"><label>Namespace (opt.)</label><input name="namespace" placeholder="prod" /></div>
             <div class="field-group" style="margin:0;"><label>Source Remote (for sync)</label><input name="source_repo" placeholder="remote-id" /></div>
-            <div class="field-group" style="margin:0;"><label>Interval (h)</label><input name="interval_hours" type="number" min="1" value="24" style="width:76px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Keep Last</label><input name="keep_last" type="number" min="0" value="5" style="width:68px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Daily</label><input name="keep_daily" type="number" min="0" value="0" style="width:64px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Weekly</label><input name="keep_weekly" type="number" min="0" value="0" style="width:64px;" /></div>
-            <div class="field-group" style="margin:0;"><label>Monthly</label><input name="keep_monthly" type="number" min="0" value="0" style="width:64px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Interval (h)</label><input class="in-num" name="interval_hours" type="number" min="1" value="24" /></div>
+            <div class="field-group" style="margin:0;"><label>Keep Last</label><input class="in-num" name="keep_last" type="number" min="0" value="5" /></div>
+            <div class="field-group" style="margin:0;"><label>Daily</label><input class="in-num" name="keep_daily" type="number" min="0" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Weekly</label><input class="in-num" name="keep_weekly" type="number" min="0" value="0" /></div>
+            <div class="field-group" style="margin:0;"><label>Monthly</label><input class="in-num" name="keep_monthly" type="number" min="0" value="0" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" checked /> Enabled</label>
             <button type="submit" class="btn-primary">Add PBS Job</button>
           </form></template>
@@ -714,7 +714,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <div class="field-group" style="margin:0;"><label>Model ID</label><input name="id" required placeholder="custom-aes" /></div>
           <div class="field-group" style="margin:0;"><label>Reported Model</label><input name="reported_model" value="host" placeholder="host or x86-64-v3" /></div>
           <div class="field-group" style="margin:0;flex:1;"><label>CPU Flags (comma)</label><input name="flags" placeholder="+aes,+avx2,-svm" /></div>
-          <div class="field-group" style="margin:0;"><label>Phys Bits</label><input name="phys_bits" placeholder="host or 40" style="width:92px;" /></div>
+          <div class="field-group" style="margin:0;"><label>Phys Bits</label><input class="in-num" name="phys_bits" placeholder="host or 40" /></div>
           <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional note" /></div>
           <button type="submit" class="btn-primary">Save Model</button>
         </form>
@@ -785,7 +785,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <template data-modal-tpl="dc-esxi-src"><form id="esxi-src-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Name</label><input name="name" required placeholder="esxi-lab01" /></div>
             <div class="field-group" style="margin:0;"><label>Host / IP</label><input name="host" placeholder="192.168.1.40 (or leave blank for local)" /></div>
-            <div class="field-group" style="margin:0;"><label>Port</label><input name="port" type="number" min="1" max="65535" value="443" style="width:82px;" /></div>
+            <div class="field-group" style="margin:0;"><label>Port</label><input class="in-num" name="port" type="number" min="1" max="65535" value="443" /></div>
             <div class="field-group" style="margin:0;"><label>Username</label><input name="username" placeholder="root" /></div>
             <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" placeholder="Optional for local path" /></div>
             <div class="field-group" style="margin:0;flex:1;"><label>Local Datastore Path (opt., NFS/SMB mount)</label><input name="datastore_path" placeholder="/mnt/esxi-ds" /></div>

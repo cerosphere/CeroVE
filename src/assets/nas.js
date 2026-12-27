@@ -714,6 +714,22 @@ async function runItemMenuAct(act, path) {
   }
 }
 
+function setNasDrawer(open) {
+  const side = $("#fm-side");
+  const bd = $("#nas-backdrop");
+  if (!side) return;
+  if (open) {
+    side.innerHTML = renderSidebar();
+    side.hidden = false;
+    requestAnimationFrame(() => side.classList.add("open"));
+  } else {
+    side.classList.remove("open");
+    if (st.view === "volumes") side.hidden = true;
+  }
+  if (bd) bd.hidden = !open;
+  $("#menu-btn")?.setAttribute("aria-expanded", String(open));
+}
+
 function render() {
   closeItemMenu();
   const shell = $("#fm-shell");
@@ -721,8 +737,8 @@ function render() {
   const main = $("#fm-main");
   const landing = st.view === "volumes";
   shell.classList.toggle("solo", landing);
-  side.hidden = landing;
-  if (!landing) side.innerHTML = renderSidebar();
+  side.innerHTML = renderSidebar();
+  side.hidden = landing && !side.classList.contains("open");
   if (landing) main.innerHTML = renderLanding();
   else if (st.view === "shares") main.innerHTML = renderShares();
   else main.innerHTML = renderBrowser();
@@ -1342,14 +1358,13 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (e.target.closest("#menu-btn")) {
-    const side = $("#fm-side");
-    const open = side.classList.toggle("open");
-    $("#menu-btn").setAttribute("aria-expanded", String(open));
+    setNasDrawer(!$("#fm-side")?.classList.contains("open"));
     return;
   }
-  if (e.target.closest("#nav-home")) return goHome();
-  if (e.target.closest("#nav-shares") || e.target.closest("#landing-manage-btn")) return openShares();
-  if (e.target.closest("#nav-trash")) return openTrash();
+  if (e.target.closest("#nas-backdrop")) { setNasDrawer(false); return; }
+  if (e.target.closest("#nav-home")) { setNasDrawer(false); return goHome(); }
+  if (e.target.closest("#nav-shares") || e.target.closest("#landing-manage-btn")) { setNasDrawer(false); return openShares(); }
+  if (e.target.closest("#nav-trash")) { setNasDrawer(false); return openTrash(); }
   if (e.target.closest("#fm-search-btn")) return runSearch();
   if (e.target.closest("#fm-back") && st.hi > 0) {
     st.hi -= 1;
@@ -1397,7 +1412,7 @@ document.addEventListener("click", async (e) => {
   const openDirEl = e.target.closest("[data-open-dir]");
   if (openDirEl) {
     e.preventDefault();
-    $("#fm-side").classList.remove("open");
+    setNasDrawer(false);
     return openDir(openDirEl.dataset.openDir);
   }
   const entryBtn = e.target.closest("[data-entry-open]");
@@ -1527,6 +1542,9 @@ document.addEventListener("input", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("#fm-side")?.classList.contains("open")) {
+    setNasDrawer(false);
+  }
   if (e.key === "Enter" && e.target.id === "fm-q") {
     e.preventDefault();
     runSearch();

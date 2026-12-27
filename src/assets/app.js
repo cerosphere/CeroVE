@@ -22,6 +22,8 @@ async function refreshAll(silent = false) {
   const reqEpoch = getAuthEpoch();
   state.refreshing = true;
   try {
+    const nowMs = Date.now();
+    const doSlow = !silent || !state.lastSlowPollMs || (nowMs - state.lastSlowPollMs >= SLOW_POLL_MS);
     // Fast core endpoints only (~10ms) so login and 2.5s polling stay instant & ultra-low CPU
     const node = await api("/node/telemetry");
     if (reqEpoch !== getAuthEpoch()) return;
@@ -37,20 +39,28 @@ async function refreshAll(silent = false) {
     state.telemetry = node.telemetry;
     state.disks = node.disks || [];
 
-    const [vms, cts, tasks, pools, hist, cpeers] = await Promise.all([
-      api("/vms"),
-      api("/containers"),
-      api("/tasks"),
-      api("/storage/pools").catch(() => ({ data: [] })),
-      api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
-      api("/cluster/peers").catch(() => null),
-    ]);
-    if (reqEpoch !== getAuthEpoch()) return;
-    if (cpeers) {
-      state.clusterPeers = cpeers.data || [];
-      try { sessionStorage.setItem("cero-cluster-peers", JSON.stringify(state.clusterPeers)); } catch {}
+    const coreCalls = [api("/vms"), api("/containers")];
+    if (doSlow) {
+      coreCalls.push(
+        api("/tasks"),
+        api("/storage/pools").catch(() => ({ data: [] })),
+        api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
+        api("/cluster/peers").catch(() => null),
+      );
     }
-    const nowMs = Date.now();
+    const coreRes = await Promise.all(coreCalls);
+    const [vms, cts, tasks, pools, hist, cpeers] = coreRes;
+    if (reqEpoch !== getAuthEpoch()) return;
+    if (doSlow) {
+      state.lastSlowPollMs = nowMs;
+      if (cpeers) {
+        state.clusterPeers = cpeers.data || [];
+        try { sessionStorage.setItem("cero-cluster-peers", JSON.stringify(state.clusterPeers)); } catch {}
+      }
+      state.tasks = tasks?.data || [];
+      state.pools = pools?.data || [];
+      state.history = hist?.data || [];
+    }
     state.vms = vms.data || [];
     for (const v of state.vms) {
       const h = (state.vmHistory[v.id] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
@@ -111,10 +121,7 @@ async function refreshAll(silent = false) {
       h.io.push(ioKbps);
       if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.net.shift(); h.io.shift(); }
     }
-    state.tasks = tasks.data || [];
-    state.pools = pools.data || [];
-    state.history = hist.data || [];
-    if ((state.clusterPeers || []).length && (Date.now() - (state.lastClusterTasksMs || 0) > 10000 || !silent)) {
+    if ((state.clusterPeers || []).length && (Date.now() - (state.lastClusterTasksMs || 0) > SLOW_POLL_MS || !silent)) {
       state.lastClusterTasksMs = Date.now();
       api("/cluster/tasks").then((r) => {
         state.clusterTasks = r.data || [];
@@ -124,10 +131,60 @@ async function refreshAll(silent = false) {
       state.clusterTasks = [];
     }
 
-    // Lazy-load tab-specific endpoints only when that tab is active (avoids 14x systemctl spawns every 2.5s)
-    const sc = state.scopeType;
-    const tb = state.tab;
-    const lazy = [];
+    const tabKey = currentTabKey();
+    const tabChanged = tabKey !== state.lastTabFetchKey;
+    const volatileDue = VOLATILE_TABS.has(state.tab) && (nowMs - (state.lastTabFetchMs || 0) >= (state.tab === "updates" && state.upgrading ? 3000 : SLOW_POLL_MS));
+    if (!silent || tabChanged || volatileDue) {
+      const lazy = collectLazyFetches(state.scopeType, state.tab);
+      state.lastTabFetchKey = tabKey;
+      state.lastTabFetchMs = nowMs;
+      if (lazy.length) await Promise.all(lazy);
+      if (reqEpoch !== getAuthEpoch()) return;
+    }
+
+    if (!silent) state.error = "";
+    renderAuth();
+    renderAll(silent);
+  } catch (err) {
+    if (reqEpoch === getAuthEpoch() && err.message !== "AUTH_REQUIRED" && !silent) {
+      state.error = err.message;
+      renderMain();
+    }
+  } finally {
+    if (reqEpoch === getAuthEpoch()) state.refreshing = false;
+  }
+}
+
+async function refreshLazyTabs(force = false) {
+  if (!state.authed) return;
+  const tabKey = currentTabKey();
+  if (!force && tabKey === state.lastTabFetchKey) return;
+  const reqEpoch = getAuthEpoch();
+  const lazy = collectLazyFetches(state.scopeType, state.tab);
+  state.lastTabFetchKey = tabKey;
+  state.lastTabFetchMs = Date.now();
+  if (lazy.length) await Promise.all(lazy);
+  if (reqEpoch !== getAuthEpoch() || currentTabKey() !== tabKey) return;
+  renderMain();
+}
+
+const SLOW_POLL_MS = 10000;
+const VOLATILE_TABS = new Set(["summary", "syslog", "accesslog", "updates", "ceph", "services"]);
+
+function currentTabKey() {
+  const extra = state.tab === "sdn"
+    ? (state.sdnSubTab || "")
+    : state.tab === "ceph"
+      ? (state.cephSubTab || "")
+      : state.tab === "backup"
+        ? (state.scopeType === "vm" ? (state.vmBakStorage || "local") : state.scopeType === "ct" ? (state.ctBakStorage || "local") : "")
+        : "";
+  return `${state.scopeType}:${state.scopeId}:${state.tab}:${extra}`;
+}
+
+function collectLazyFetches(sc, tb) {
+  // Lazy-load tab-specific endpoints only when that tab is active (avoids 14x systemctl spawns every 2.5s)
+  const lazy = [];
     if (tb === "summary") lazy.push(api("/notes").then((r) => { state.notes = r.data || {}; }).catch(() => {}));
     if ((sc === "vm" || sc === "ct") && tb === "summary") {
       lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
@@ -370,20 +427,7 @@ async function refreshAll(silent = false) {
     if (sc === "storage" && tb === "cttemplates") {
       lazy.push(api(`/storage/lxc-templates${storageQS()}`).then((r) => { state.lxcTemplates = r.data || []; state.localTemplates = r.local || []; }).catch(() => {}));
     }
-    if (lazy.length) await Promise.all(lazy);
-    if (reqEpoch !== getAuthEpoch()) return;
-
-    if (!silent) state.error = "";
-    renderAuth();
-    renderAll(silent);
-  } catch (err) {
-    if (reqEpoch === getAuthEpoch() && err.message !== "AUTH_REQUIRED" && !silent) {
-      state.error = err.message;
-      renderMain();
-    }
-  } finally {
-    if (reqEpoch === getAuthEpoch()) state.refreshing = false;
-  }
+    return lazy;
 }
 
 function syncLoginRealmUi() {
@@ -1641,7 +1685,7 @@ function bindEvents() {
       state.backupFileArchive = "";
       closeTree();
       renderAll();
-      await refreshAll(true);
+      await refreshLazyTabs(false);
       return;
     }
     const tabBtn = e.target.closest("[data-tab]");
@@ -1664,7 +1708,7 @@ function bindEvents() {
         const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
         if (vm && vm.status === "running") connectInlineVnc(vm.id);
       } else {
-        await refreshAll(true);
+        await refreshLazyTabs(false);
       }
       return;
     }
@@ -1690,7 +1734,7 @@ function bindEvents() {
       state.peerDetailStatus = "loading";
       state.peerDetailError = "";
       renderMain();
-      await refreshAll(true);
+      await refreshLazyTabs(true);
       return;
     }
     if (e.target.closest("[data-open-bulk]")) {
@@ -1842,14 +1886,14 @@ function maybeEnterPopoutMode() {
   $("#main-toolbar")?.setAttribute("hidden", "");
   if (popVnc) {
     document.title = `Cero VE noVNC VM ${popVnc}${popNode ? ` @ ${popNode}` : ""}`;
-    $("#main-content").innerHTML = `<section class="panel" style="padding:10px 12px;"><div class="panel-head" style="margin-bottom:8px;"><h2>VM ${esc(popVnc)} noVNC Console${popNode ? ` (${esc(popNode)})` : ""}</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" id="inline-vnc-cad">Ctrl+Alt+Del</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-clip">Clipboard</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-scale">Scale</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-fs">Fullscreen</button></div></div><div id="inline-vnc-screen" class="vnc-screen" style="height:calc(100vh - 140px);"></div><p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">Connecting to noVNC...</p></section>`;
+    $("#main-content").innerHTML = `<section class="panel" style="padding:10px 12px;"><div class="panel-head" style="margin-bottom:8px;"><h2>VM ${esc(popVnc)} noVNC Console${popNode ? ` (${esc(popNode)})` : ""}</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" id="inline-vnc-cad">Ctrl+Alt+Del</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-clip">Clipboard</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-scale">Scale</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-fs">Fullscreen</button></div></div><div id="inline-vnc-screen" class="vnc-screen" style="height:calc(100dvh - 140px);"></div><p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">Connecting to noVNC...</p></section>`;
     connectInlineVnc(Number(popVnc), popNode);
     return true;
   }
   document.title = `Cero VE Console (${popTarget})`;
   $("#main-content").innerHTML = renderShellPane(popTarget);
   const box = $("#shell-output-box");
-  if (box) box.style.height = "calc(100vh - 130px)";
+  if (box) box.style.height = "calc(100dvh - 130px)";
   connectShell(popTarget);
   return true;
 }
@@ -1870,6 +1914,10 @@ async function boot() {
   bindEvents();
   initSplitters();
   loadUiPrefs();
+  if (window.innerWidth <= 900 && localStorage.getItem("cero-dock-collapsed") === null) {
+    state.dockCollapsed = true;
+    $("#app-shell")?.classList.add("dock-collapsed");
+  }
   renderAll();
   const loginHostEl = $("#login-host");
   if (loginHostEl) loginHostEl.textContent = window.location.hostname || "";
