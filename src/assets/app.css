@@ -194,6 +194,12 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
 .brand-name span { font-weight: 500; color: var(--accent); margin-left: 2px; }
 .version-tag { font-size: 0.74rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text-muted); padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; white-space: nowrap; flex-shrink: 0; }
 .user-pill { font-size: 0.8rem; font-weight: 500; color: var(--text-muted); padding: 0 6px; }
+.user-menu { min-width: 0; flex-shrink: 1; }
+.user-menu-btn { gap: 6px; max-width: 260px; white-space: nowrap; }
+.user-menu-btn .user-pill { padding: 0; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-menu-btn svg { flex-shrink: 0; }
+.btn-menu-pop.user-menu-pop { min-width: max(100%, 160px); }
+.user-menu-pop .ctx-menu-item { justify-content: flex-start; }
 
 .pve-search input {
   height: 30px;
@@ -603,7 +609,7 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   .pve-topbar { padding: 0 8px; gap: 6px; }
   .pve-topbar-left, .pve-topbar-right { gap: 5px; }
   .pve-topbar-right .btn-sm { padding: 0 8px; font-size: 0.78rem; }
-  .user-pill { display: none; }
+  .user-menu-btn { max-width: 210px; }
   .gauge-grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
 }
 
@@ -611,12 +617,12 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   body { overflow: auto; }
   .pve-topbar { flex-wrap: wrap; height: auto; padding: max(6px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) 6px max(10px, env(safe-area-inset-left)); gap: 6px; max-width: 100%; }
   .pve-topbar-left { flex-wrap: nowrap; width: 100%; min-width: 0; gap: 8px; }
-  .pve-topbar-right { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; width: 100%; min-width: 0; gap: 6px; padding-bottom: 2px; }
-  .pve-topbar-right::-webkit-scrollbar { display: none; }
+  .pve-topbar-right { flex-wrap: nowrap; overflow: visible; width: 100%; min-width: 0; gap: 6px; padding-bottom: 2px; }
   .brand { flex-shrink: 0; }
   .brand-name { white-space: nowrap; }
   .pve-topbar-right .btn-sm, .pve-topbar-right button { white-space: nowrap; flex-shrink: 0; }
-  .user-pill { display: none; }
+  .user-menu { margin-left: auto; }
+  .user-menu-btn { max-width: 170px; }
   .pve-shell { height: auto; min-height: 100dvh; grid-template-rows: auto 1fr auto; }
   .pve-shell.dock-collapsed { grid-template-rows: auto 1fr auto; }
   .pve-shell.dock-collapsed .dock-body { display: none; }

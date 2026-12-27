@@ -725,6 +725,8 @@ function renderAuth() {
     });
   }
   if ($("#logout-btn")) $("#logout-btn").hidden = !state.authed;
+  const umSep = $("#user-menu .ctx-menu-sep");
+  if (umSep) umSep.hidden = !state.authed;
   const pill = $("#user-pill");
   if (pill) {
     const host = state.telemetry?.hostname || "cerove";
@@ -1101,6 +1103,8 @@ function bindEvents() {
     if (e.key === "Escape") {
       if ($("#vnc-modal")?.open && getActiveRfb()) return;
       clearActiveRfb();
+      const um = $("#user-menu");
+      if (um?.open) { um.open = false; $("#user-menu-btn")?.focus(); }
       const pop = $("#global-search-popover");
       if (pop) pop.hidden = true;
       const menu = $("#tree-ctx-menu");
@@ -1485,6 +1489,10 @@ function bindEvents() {
     }
     const ctxMenu = $("#tree-ctx-menu");
     if (ctxMenu && !ctxMenu.hidden) ctxMenu.hidden = true;
+    const um = $("#user-menu");
+    if (um?.open && (!e.target.closest("#user-menu") || e.target.closest("#user-menu .ctx-menu-item"))) {
+      um.open = false;
+    }
     const searchPop = $("#global-search-popover");
     if (searchPop && !searchPop.hidden && !e.target.closest(".pve-search")) {
       searchPop.hidden = true;

@@ -138,11 +138,19 @@
         <div class="pve-topbar-right">
           <button type="button" class="btn-primary btn-sm" id="open-vm-modal-btn">Create VM</button>
           <button type="button" class="btn-secondary btn-sm" id="open-ct-modal-btn">Create CT</button>
-          <button type="button" class="btn-secondary btn-sm" id="toggle-theme-btn">Dark</button>
-          <button type="button" class="btn-secondary btn-sm" id="open-help-btn">Help</button>
-          <button type="button" class="btn-secondary btn-sm" id="open-settings-btn">Settings</button>
-          <span class="user-pill" id="user-pill">root@cerove</span>
-          <button type="button" class="btn-secondary btn-sm" id="logout-btn">Logout</button>
+          <details class="btn-menu user-menu" id="user-menu">
+            <summary class="btn-secondary btn-sm user-menu-btn" id="user-menu-btn" aria-haspopup="menu">
+              <span class="user-pill" id="user-pill">root@cerove</span>
+              <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
+            </summary>
+            <div class="btn-menu-pop user-menu-pop" role="menu">
+              <button type="button" class="ctx-menu-item" id="toggle-theme-btn" role="menuitem">Dark</button>
+              <button type="button" class="ctx-menu-item" id="open-help-btn" role="menuitem">Help</button>
+              <button type="button" class="ctx-menu-item" id="open-settings-btn" role="menuitem">Settings</button>
+              <div class="ctx-menu-sep" role="separator"></div>
+              <button type="button" class="ctx-menu-item danger" id="logout-btn" role="menuitem">Logout</button>
+            </div>
+          </details>
         </div>
       </header>
 
