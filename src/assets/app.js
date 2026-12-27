@@ -725,6 +725,7 @@ function renderAuth() {
     });
   }
   if ($("#logout-btn")) $("#logout-btn").hidden = !state.authed;
+  if ($("#open-password-btn")) $("#open-password-btn").hidden = !state.authed || state.currentRole === "PVEAuditor";
   const umSep = $("#user-menu .ctx-menu-sep");
   if (umSep) umSep.hidden = !state.authed;
   const pill = $("#user-pill");
@@ -997,6 +998,7 @@ function bindEvents() {
       return;
     }
     $("#login-error").hidden = true;
+    if ($("#login-notice")) { $("#login-notice").textContent = ""; $("#login-notice").hidden = true; }
     clearLoginInvalid();
     const uname = String(fd.get("username") || "root").trim();
     setLoginBusy(true);
@@ -1029,7 +1031,7 @@ function bindEvents() {
     }
   });
 
-  $("#logout-btn").addEventListener("click", async () => {
+  const resetClientSession = (notice = "") => {
     bumpAuthEpoch();
     state.refreshing = false;
     state.authChecked = true;
@@ -1042,9 +1044,48 @@ function bindEvents() {
     state.lastRecoveryCodes = [];
     state.clusterPeers = [];
     try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
+    const nEl = $("#login-notice");
+    if (nEl) { nEl.textContent = notice; nEl.hidden = !notice; }
     closeActiveConsoles();
     renderAuth();
+  };
+
+  $("#logout-btn").addEventListener("click", async () => {
+    resetClientSession();
     await api("/auth/logout", "POST").catch(() => {});
+  });
+
+  $("#change-password-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const isId = state.uiLang === "id";
+    const errEl = $("#cpm-error");
+    const saveBtn = $("#cpm-save-btn");
+    const cur = $("#cpm-cur")?.value || "";
+    const next = $("#cpm-new")?.value || "";
+    const conf = $("#cpm-confirm")?.value || "";
+    const showErr = (msg) => { if (errEl) { errEl.textContent = msg; errEl.hidden = !msg; } };
+    showErr("");
+    if (next.length < 4) {
+      showErr(isId ? "Kata sandi minimal 4 karakter." : "Password must be at least 4 characters.");
+      return;
+    }
+    if (next !== conf) {
+      showErr(isId ? "Konfirmasi kata sandi tidak cocok." : "New passwords do not match.");
+      return;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const uname = state.currentUser || "root";
+      await api(`/users/${encodeURIComponent(uname)}`, "PUT", { current_password: cur, password: next });
+      e.target.reset();
+      $("#change-password-modal")?.close();
+      resetClientSession(isId ? "Kata sandi diperbarui. Silakan masuk kembali." : "Password updated. Please sign in again.");
+      await api("/auth/logout", "POST").catch(() => {});
+    } catch (err) {
+      showErr(err.message || (isId ? "Gagal mengubah kata sandi." : "Failed to change password."));
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
   });
 
   document.addEventListener("keydown", (e) => {
@@ -1510,6 +1551,15 @@ function bindEvents() {
       if ($("#usm-console")) $("#usm-console").value = state.prefConsole || "novnc";
       if ($("#usm-lang")) $("#usm-lang").value = state.uiLang || "en";
       modal?.showModal();
+      return;
+    }
+    if (e.target.id === "open-password-btn") {
+      const form = $("#change-password-form");
+      form?.reset();
+      const errEl = $("#cpm-error");
+      if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+      $("#change-password-modal")?.showModal();
+      $("#cpm-cur")?.focus();
       return;
     }
     if (e.target.id === "usm-save-btn") {

@@ -3318,7 +3318,9 @@ async fn api_update_user(
     if !info.is_admin() && !is_self_update {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))).into_response();
     }
-    if !info.is_admin() && (req.password.as_deref().is_some_and(|p| !p.is_empty()) || req.enable_totp.is_some()) {
+    let need_cur = req.current_password.is_some()
+        || (!info.is_admin() && (req.password.as_deref().is_some_and(|p| !p.is_empty()) || req.enable_totp.is_some()));
+    if need_cur {
         let cur = req.current_password.as_deref().unwrap_or("");
         if cur.is_empty() || !cero_core::auth::verify_local_user_password(&username, cur) {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "Current password verification required for self-update" }))).into_response();

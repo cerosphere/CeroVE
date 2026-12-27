@@ -71,6 +71,7 @@
               <option value="id">Bahasa Indonesia</option>
             </select>
           </div>
+          <p class="notice" id="login-notice" role="status" hidden></p>
           <p class="error-inline" id="login-error" role="alert" aria-live="assertive" hidden></p>
         </div>
         <div class="login-footer">
@@ -147,6 +148,7 @@
               <button type="button" class="ctx-menu-item" id="toggle-theme-btn" role="menuitem">Dark</button>
               <button type="button" class="ctx-menu-item" id="open-help-btn" role="menuitem">Help</button>
               <button type="button" class="ctx-menu-item" id="open-settings-btn" role="menuitem">Settings</button>
+              <button type="button" class="ctx-menu-item" id="open-password-btn" role="menuitem">Change Password</button>
               <div class="ctx-menu-sep" role="separator"></div>
               <button type="button" class="ctx-menu-item danger" id="logout-btn" role="menuitem">Logout</button>
             </div>
@@ -749,6 +751,35 @@
         </div>
         <div id="qfm-body"></div>
       </div>
+    </dialog>
+
+    <!-- Change Own Password Modal -->
+    <dialog class="modal" id="change-password-modal" aria-labelledby="cpm-title">
+      <form id="change-password-form" class="modal-card">
+        <div class="modal-header">
+          <h2 id="cpm-title">Change Password</h2>
+          <button type="button" class="icon-btn" data-close-modal="change-password-modal" aria-label="Close">&times;</button>
+        </div>
+        <p class="helper-text" id="cpm-hint" style="margin:0 0 10px;">Updates your Cero VE web login password. You will be asked to sign in again.</p>
+        <div class="field-group">
+          <label for="cpm-cur" id="cpm-cur-label">Current Password</label>
+          <input id="cpm-cur" name="current_password" type="password" autocomplete="current-password" required />
+        </div>
+        <div class="field-group">
+          <label for="cpm-new" id="cpm-new-label">New Password</label>
+          <input id="cpm-new" name="password" type="password" autocomplete="new-password" minlength="4" required />
+        </div>
+        <div class="field-group">
+          <label for="cpm-confirm" id="cpm-confirm-label">Confirm New Password</label>
+          <input id="cpm-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="4" required />
+        </div>
+        <p class="error-inline" id="cpm-error" role="alert" hidden></p>
+        <div class="modal-footer">
+          <button type="button" class="btn-secondary" id="cpm-cancel-btn" data-close-modal="change-password-modal">Cancel</button>
+          <div class="spacer"></div>
+          <button type="submit" class="btn-primary" id="cpm-save-btn">Save Password</button>
+        </div>
+      </form>
     </dialog>
 
     <!-- User Settings Modal (Theme, Default Console, Language, Reset Layout) -->
