@@ -349,7 +349,18 @@ export function renderVmView(t, host, toolbar) {
             <button type="button" class="btn-primary btn-sm" data-vm-backup="${vm.id}">Backup Now</button>
           </div></div>
           <div class="table-wrap"><table><thead><tr><th>Archive</th><th>Size</th><th>Notes</th><th>Actions</th></tr></thead>
-          <tbody>${vmBakList.map((b) => `<tr><td>${b.protected ? `${ico("lock", "ico-sm")} ` : ""}<code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td>${esc(b.notes || "-")}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-secondary btn-xs" data-bak-config="${esc(b.name)}">Show Config</button><a class="btn-secondary btn-xs" href="/api/v1/backups/${encodeURIComponent(b.name)}/download?storage=${encodeURIComponent(curSt)}" download>Download</a><button type="button" class="btn-secondary btn-xs" data-bak-lock="${esc(b.name)}|${b.protected ? "0" : "1"}">${b.protected ? "Unlock" : "Lock"}</button><button type="button" class="btn-secondary btn-xs" data-bak-note="${esc(b.name)}">Note</button></div></td></tr>`).join("") || `<tr><td colspan="4">No backups for VM ${vm.id} on '${esc(curSt)}'.</td></tr>`}</tbody></table></div></section>`;
+          <tbody>${vmBakList.map((b) => `<tr><td>${b.protected ? `${ico("lock", "ico-sm")} ` : ""}<code>${esc(b.name)}</code></td><td>${formatBytes(b.size_bytes)}</td><td>${esc(b.notes || "-")}</td><td><div class="action-row"><button type="button" class="btn-primary btn-xs" data-bak-restore="${esc(b.name)}">Restore</button><button type="button" class="btn-secondary btn-xs" data-bak-config="${esc(b.name)}">Show Config</button><a class="btn-secondary btn-xs" href="/api/v1/backups/${encodeURIComponent(b.name)}/download?storage=${encodeURIComponent(curSt)}" download>Download</a><button type="button" class="btn-secondary btn-xs" data-bak-lock="${esc(b.name)}|${b.protected ? "0" : "1"}">${b.protected ? "Unlock" : "Lock"}</button><button type="button" class="btn-secondary btn-xs" data-bak-note="${esc(b.name)}">Note</button></div></td></tr>`).join("") || `<tr><td colspan="4">No backups for VM ${vm.id} on '${esc(curSt)}'.</td></tr>`}</tbody></table></div>
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+            <div class="action-row" style="flex-wrap:wrap;gap:6px;">
+              <strong style="font-size:0.8rem;">Incremental (CBT / QMP Dirty Bitmap):</strong>
+              <input id="vm-cbt-dev" value="drive0" placeholder="drive0" aria-label="Block device" style="width:100px;min-height:28px;padding:0 6px;" />
+              <input id="vm-cbt-bm" value="cbt0" placeholder="cbt0" aria-label="Bitmap name" style="width:100px;min-height:28px;padding:0 6px;" />
+              <button type="button" class="btn-secondary btn-xs" data-vm-cbt="${vm.id}|add">Add Bitmap</button>
+              <button type="button" class="btn-secondary btn-xs" data-vm-cbt="${vm.id}|clear">Clear</button>
+              <button type="button" class="btn-secondary btn-xs" data-vm-cbt="${vm.id}|remove">Remove</button>
+              <button type="button" class="btn-primary btn-xs" data-vm-cbt-inc="${vm.id}">Incremental Backup</button>
+            </div>
+          </div></section>`;
       }
     }
 

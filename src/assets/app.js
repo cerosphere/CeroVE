@@ -1,4 +1,4 @@
-import { $, api, applyDomI18n, applyUiLang, b64uToBytes, bumpAuthEpoch, bytesToB64u, enhanceDataTables, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
+import { $, api, applyDomI18n, applyUiLang, b64uToBytes, bumpAuthEpoch, bytesToB64u, enhanceDataTables, esc, flash, formatBytes, getAuthEpoch, getNotesKey, hydrateGuestRrd, loadUiPrefs, openQuickFormModal, pct, renderHelpContent, saveUiPref, setAuthErrCallback, setRenderMainCallback, state, storageQS, syncCtNetModeFields, syncThemeBtnLabel, syncVmNetModeFields, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./ui/core.js";
 import { appendShell, clearActiveRfb, closeActiveConsoles, connectInlineVnc, connectShell, getActiveRfb, getInlineRfb, getShellWs, hasActiveConsole, openVncConsole, renderShellPane, sendRfbCombo, setConsoleRenderMain } from "./ui/console.js";
 import { initSplitters, renderContextNav, renderSearchPopover, renderTasksDock, renderTree } from "./ui/tree.js";
 import { renderDatacenterView } from "./ui/views_dc.js";
@@ -222,6 +222,7 @@ async function refreshAll(silent = false) {
       lazy.push(api("/acls").then((r) => { state.acls = r.data || []; }).catch(() => {}));
       lazy.push(api("/resource-pools").then((r) => { state.rpools = r.data || []; }).catch(() => {}));
       lazy.push(api("/security/policy").then((r) => { state.secPolicy = r.data || { enforce_2fa: false }; }).catch(() => {}));
+      lazy.push(api("/security/siem").then((r) => { state.siemTarget = r.data?.target || ""; }).catch(() => {}));
       lazy.push(api("/audit").then((r) => { state.auditLog = r.data || []; }).catch(() => {}));
       lazy.push(api("/auth/webauthn/credentials").then((r) => { state.webauthnCreds = r.data || []; }).catch(() => {}));
     }
@@ -276,6 +277,7 @@ async function refreshAll(silent = false) {
     if (sc === "node" && tb === "smb") lazy.push(api("/smb").then((r) => { if (r.data) state.smb = r.data; }).catch(() => {}));
     if (sc === "node" && tb === "ceph") {
       lazy.push(api("/ceph/status").then((r) => { state.ceph = r.data || null; }).catch(() => {}));
+      lazy.push(api("/ceph/rgw").then((r) => { state.cephRgw = r.data || null; }).catch(() => {}));
       lazy.push(api("/ceph/pools").then((r) => { state.cephPools = r.data || []; }).catch(() => {}));
       lazy.push(api("/ceph/osds").then((r) => { state.cephOsds = r.data || []; }).catch(() => {}));
       if (["log", "osds", "rgw"].includes(state.cephSubTab)) {
@@ -1431,8 +1433,8 @@ function bindEvents() {
       document.documentElement.setAttribute("data-theme", th);
       try { localStorage.setItem("cero-native-theme", th); localStorage.setItem("cero-pref-console", pcon); } catch {}
       state.prefConsole = pcon;
-      if ($("#toggle-theme-btn")) $("#toggle-theme-btn").textContent = th === "dark" ? "Light" : "Dark";
       applyUiLang(lang);
+      syncThemeBtnLabel();
       $("#user-settings-modal")?.close();
       renderAll();
       flash("Settings saved.");
@@ -1855,7 +1857,7 @@ function maybeEnterPopoutMode() {
 async function boot() {
   const saved = localStorage.getItem("cero-native-theme") || "light";
   document.documentElement.setAttribute("data-theme", saved);
-  $("#toggle-theme-btn").textContent = saved === "dark" ? "Light" : "Dark";
+  syncThemeBtnLabel();
   const savedUser = localStorage.getItem("cero-saved-user");
   if (savedUser && $("#login-user")) $("#login-user").value = savedUser;
   try {

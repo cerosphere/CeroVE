@@ -1,4 +1,4 @@
-import { $, api, esc, flash, formatBytes, state, syncCtNetModeFields, syncVmNetModeFields, uiPrompt } from "./core.js";
+import { $, api, esc, flash, formatBytes, state, syncCtNetModeFields, syncThemeBtnLabel, syncVmNetModeFields, uiPrompt } from "./core.js";
 import { clearActiveRfb, getActiveRfb, sendRfbCombo } from "./console.js";
 
 export function bindWizards(ctx) {
@@ -162,7 +162,7 @@ export function bindWizards(ctx) {
     const next = cur === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", next);
     localStorage.setItem("cero-native-theme", next);
-    $("#toggle-theme-btn").textContent = next === "dark" ? "Light" : "Dark";
+    syncThemeBtnLabel();
   });
 
   $("#open-tree-btn").addEventListener("click", () => { $("#pve-tree-pane").classList.add("open"); $("#tree-backdrop").hidden = false; });

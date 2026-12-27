@@ -26,9 +26,9 @@ use tokio::net::TcpStream;
 use cero_core::auth::{
     add_acl, add_webauthn_cred, can_access_object, constant_time_eq, create_token, create_user,
     delete_acl, delete_group, delete_resource_pool, delete_token, delete_user,
-    delete_webauthn_cred, extract_cookie_token, get_security_policy, get_webauthn_cred,
+    delete_webauthn_cred, extract_cookie_token, get_security_policy, get_siem_target, get_webauthn_cred,
     has_privilege, list_acls, list_audit_log, list_groups, list_resource_pools, list_roles,
-    list_tokens, list_users, list_webauthn_creds, record_audit, save_security_policy,
+    list_tokens, list_users, list_webauthn_creds, record_audit, save_security_policy, save_siem_target,
     sync_realm, tfa_factors_for, update_user, update_webauthn_sign_count, upsert_group,
     upsert_resource_pool, user_totp_secret, verify_totp_or_recovery,
     verify_webauthn_assertion, verify_webauthn_registration, AddAclRequest, AuthStore,
@@ -38,13 +38,13 @@ use cero_core::auth::{
 };
 use cero_core::backup::{
     add_pbs_job, add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts,
-    delete_backup_in, delete_pbs_job, delete_schedule, encrypt_backup_in, extract_backup_file,
-    get_remote_backup_config, inspect_backup_config, list_backup_files, list_backups_in,
-    list_pbs_jobs, list_pbs_snapshots, list_schedules, prune_backups_in,
-    restore_backup_opts_ext, run_pbs_job_now, run_schedule_now, save_remote_backup_config,
-    AddPbsJobRequest,
-    set_backup_protection_in, sync_backup_to_remote, verify_backup_in, AddScheduleRequest, RemoteBackupConfig,
-    RestoreOptions,
+    create_vm_incremental_backup, delete_backup_in, delete_pbs_job, delete_schedule,
+    encrypt_backup_in, extract_backup_file, get_remote_backup_config, inspect_backup_config,
+    list_backup_files, list_backups_in, list_pbs_jobs, list_pbs_snapshots, list_schedules,
+    prune_backups_in, restore_backup_opts_ext, run_pbs_job_now, run_schedule_now,
+    save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
+    verify_backup_in, vm_dirty_bitmap_op, AddPbsJobRequest, AddScheduleRequest,
+    RemoteBackupConfig, RestoreOptions,
 };
 use cero_core::cluster::{
     add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
@@ -61,10 +61,11 @@ use cero_core::esxi::{
     ImportEsxiVmRequest, UpsertEsxiSourceRequest,
 };
 use cero_core::enterprise::{
-    add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_osd_action, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs,
-    delete_ceph_pool, delete_realm, get_acme_config, init_corosync, install_ceph,
-    list_ceph_osds, list_ceph_pools, list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert,
-    save_acme_config, sync_ceph_to_cluster, update_ceph_pool, AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
+    add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_osd_action, ceph_rgw_status,
+    ceph_scrub, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs, delete_ceph_pool,
+    delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_osds, list_ceph_pools,
+    list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert, save_acme_config,
+    sync_ceph_to_cluster, update_ceph_pool, AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group_v2, apply_nftables, delete_alias,
@@ -112,7 +113,7 @@ use cero_core::sdn::{
 use cero_core::smb::{
     add_share, cancel_nas_upload, create_nas_dir, delete_nas_entry, delete_share, delete_smb_user,
     empty_trash, finish_nas_upload, init_nas_upload, install_samba, list_dir_entries,
-    list_file_volumes, list_trash, load_nas_upload, nas_upload_offset, rename_nas_entry,
+    list_file_volumes, list_trash, load_nas_upload, move_nas_entry, nas_upload_offset, rename_nas_entry,
     resolve_jailed_existing, restore_trash_item, safe_inline_content_type, sanitize_nas_filename,
     search_files, set_smb_user, smb_status, update_share, AddShareRequest, SetSmbUserRequest,
     UpdateShareRequest, UPLOAD_CHUNK_BYTES,
@@ -558,6 +559,21 @@ async fn main() {
         .route("/metrics", get(api_prometheus_metrics))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/version", get(api_version))
+        .route("/api/v1/openapi.json", get(api_openapi_json))
+        .route("/api2/json/version", get(api_version))
+        .route("/api2/json/nodes", get(api_list_nodes))
+        .route("/api2/json/cluster/status", get(api_cluster_status))
+        .route("/api2/json/cluster/resources", get(api_cluster_resources))
+        .route("/api2/json/pools", get(api_list_rpools))
+        .route("/api2/json/access/users", get(api_list_users))
+        .route("/api2/json/access/roles", get(api_list_roles))
+        .route("/api2/json/nodes/{node}/status", get(api_pve_node_status))
+        .route("/api2/json/nodes/{node}/qemu", get(api_pve_node_qemu))
+        .route("/api2/json/nodes/{node}/qemu/{id}/status/current", get(api_pve_node_vm_status))
+        .route("/api2/json/nodes/{node}/lxc", get(api_pve_node_lxc))
+        .route("/api2/json/nodes/{node}/lxc/{name}/status/current", get(api_pve_node_ct_status))
+        .route("/api2/json/nodes/{node}/storage", get(api_pve_node_storage))
+        .route("/api2/json/nodes/{node}/tasks", get(api_pve_node_tasks))
         .route("/api/v1/nodes", get(api_list_nodes))
         .route("/api/v1/auth/login", post(api_login))
         .route("/api/v1/auth/logout", post(api_logout))
@@ -573,6 +589,7 @@ async fn main() {
         .route("/api/v1/auth/tfa/webauthn-start", post(api_tfa_webauthn_start))
         .route("/internal/spice-ticket/{token}", get(api_internal_consume_spice_ticket))
         .route("/api/v1/security/policy", get(api_get_sec_policy).put(api_save_sec_policy))
+        .route("/api/v1/security/siem", get(api_get_siem).put(api_save_siem))
         .route("/api/v1/audit", get(api_list_audit))
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
@@ -604,6 +621,8 @@ async fn main() {
         .route("/api/v1/notifications/test", post(api_test_notifications))
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/diagnostics", get(api_ceph_diagnostics))
+        .route("/api/v1/ceph/rgw", get(api_ceph_rgw))
+        .route("/api/v1/ceph/scrub", post(api_ceph_scrub))
         .route("/api/v1/node/sriov", get(api_list_sriov).post(api_set_sriov))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
@@ -728,6 +747,7 @@ async fn main() {
         .route("/api/v1/files/search", get(api_files_search))
         .route("/api/v1/files/mkdir", post(api_files_mkdir))
         .route("/api/v1/files/rename", post(api_files_rename))
+        .route("/api/v1/files/move", post(api_files_move))
         .route("/api/v1/files/delete", post(api_files_delete))
         .route("/api/v1/files/trash", get(api_files_trash_list))
         .route("/api/v1/files/trash/restore", post(api_files_trash_restore))
@@ -747,6 +767,8 @@ async fn main() {
         .route("/api/v1/vms/{id}/spice-ticket", post(api_vm_spice_ticket))
         .route("/api/v1/vms/{id}/rrd", get(api_vm_rrd))
         .route("/api/v1/vms/{id}/backup", post(api_backup_vm))
+        .route("/api/v1/vms/{id}/backup/bitmap", post(api_vm_backup_bitmap))
+        .route("/api/v1/vms/{id}/backup/incremental", post(api_vm_backup_incremental))
         .route("/api/v1/vms/{id}/{action}", post(api_vm_action))
         .route("/api/v1/vms/{id}/snapshots", get(api_list_snaps).post(api_create_snap))
         .route("/api/v1/vms/{id}/snapshots/{name}", delete(api_delete_snap))
@@ -1540,6 +1562,114 @@ async fn api_version(State(state): State<AppState>, headers: HeaderMap) -> impl 
             "repoid": "cerove",
         }
     })).into_response()
+}
+
+include!(concat!(env!("OUT_DIR"), "/openapi_routes.rs"));
+
+fn extract_path_params(path: &str) -> Vec<serde_json::Value> {
+    let mut params = Vec::new();
+    let mut rest = path;
+    while let Some(s) = rest.find('{') {
+        let after = &rest[s + 1..];
+        let Some(e) = after.find('}') else { break };
+        let name = &after[..e];
+        if !name.is_empty() {
+            params.push(json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" } }));
+        }
+        rest = &after[e + 1..];
+    }
+    params
+}
+
+fn build_openapi_spec() -> serde_json::Value {
+    let mut paths = serde_json::Map::new();
+    for (route, verbs) in OPENAPI_ROUTES {
+        let mut item = serde_json::Map::new();
+        let params = extract_path_params(route);
+        let tag = if route.starts_with("/api2/") { "proxmox-compat" } else { "v1" };
+        for v in verbs.split(',').filter(|s| !s.is_empty()) {
+            let mut op = json!({
+                "tags": [tag],
+                "responses": { "200": { "description": "OK" } }
+            });
+            if !params.is_empty() {
+                op["parameters"] = serde_json::Value::Array(params.clone());
+            }
+            item.insert(v.to_string(), op);
+        }
+        paths.insert((*route).to_string(), serde_json::Value::Object(item));
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": "Cero VE Native API", "version": env!("CARGO_PKG_VERSION") },
+        "paths": paths
+    })
+}
+
+async fn api_openapi_json() -> impl IntoResponse {
+    Json(build_openapi_spec())
+}
+
+fn is_local_node_param(node: &str) -> bool {
+    let n = node.trim();
+    n.eq_ignore_ascii_case("localhost") || n.eq_ignore_ascii_case(&local_hostname())
+}
+
+async fn api_pve_node_status(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    let telemetry = tokio::task::spawn_blocking(read_local_telemetry).await.unwrap_or_else(|_| collect_telemetry());
+    Json(json!({ "data": telemetry })).into_response()
+}
+
+async fn api_pve_node_qemu(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_vms(State(state), headers).await.into_response()
+}
+
+async fn api_pve_node_vm_status(State(state): State<AppState>, headers: HeaderMap, Path((node, id)): Path<(String, u32)>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_get_vm_status(State(state), headers, Path(id)).await.into_response()
+}
+
+async fn api_pve_node_lxc(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_cts(State(state), headers).await.into_response()
+}
+
+async fn api_pve_node_ct_status(State(state): State<AppState>, headers: HeaderMap, Path((node, name)): Path<(String, String)>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_get_ct_status(State(state), headers, Path(name)).await.into_response()
+}
+
+async fn api_pve_node_storage(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_pools(State(state), headers).await.into_response()
+}
+
+async fn api_pve_node_tasks(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>, q: Query<TasksQuery>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if !is_local_node_param(&node) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Node '{node}' not found") }))).into_response();
+    }
+    api_list_tasks(State(state), headers, q).await.into_response()
 }
 
 async fn api_list_nodes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -4713,6 +4843,22 @@ async fn api_files_mkdir(State(state): State<AppState>, headers: HeaderMap, Json
     }
 }
 
+#[derive(Deserialize)]
+struct FilesMoveReq {
+    path: String,
+    dest_dir: String,
+}
+
+async fn api_files_move(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesMoveReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = move_nas_entry(&req.path, &req.dest_dir);
+    record_audit(&info.username, "nas-move", &req.path, res.is_ok(), &req.dest_dir);
+    match res {
+        Ok(p) => Json(json!({ "ok": true, "path": p })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_files_rename(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesRenameReq>) -> impl IntoResponse {
     let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let res = rename_nas_entry(&req.path, &req.new_name);
@@ -5658,6 +5804,26 @@ async fn api_get_sec_policy(State(state): State<AppState>, headers: HeaderMap) -
     Json(json!({ "data": get_security_policy() })).into_response()
 }
 
+#[derive(Deserialize)]
+struct SiemConfigReq {
+    target: String,
+}
+
+async fn api_get_siem(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": { "target": get_siem_target() } })).into_response()
+}
+
+async fn api_save_siem(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SiemConfigReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = save_siem_target(&req.target);
+    record_audit(&info.username, "security-siem", "udp", res.is_ok(), &req.target);
+    match res {
+        Ok(target) => Json(json!({ "ok": true, "data": { "target": target } })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_save_sec_policy(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<SecurityPolicy>) -> impl IntoResponse {
     let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let res = save_security_policy(req);
@@ -6006,6 +6172,85 @@ async fn api_corosync_conf(State(state): State<AppState>, headers: HeaderMap) ->
 async fn api_ceph_diagnostics(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": ceph_crush_and_logs() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CephScrubRequest {
+    target: Option<String>,
+    deep: Option<bool>,
+}
+
+async fn api_ceph_rgw(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": ceph_rgw_status() })).into_response()
+}
+
+async fn api_ceph_scrub(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CephScrubRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match ceph_scrub(req.target.as_deref().unwrap_or("all"), req.deep.unwrap_or(false)) {
+        Ok(msg) => {
+            state.tasks.record_instant("ceph-scrub", req.target.as_deref().unwrap_or("all"), &Ok(())).await;
+            Json(json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct VmBitmapRequest {
+    action: String,
+    device: Option<String>,
+    bitmap: String,
+}
+
+#[derive(Deserialize)]
+struct VmIncBackupRequest {
+    device: Option<String>,
+    bitmap: String,
+    storage: Option<String>,
+}
+
+async fn api_vm_backup_bitmap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<VmBitmapRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Backup").await {
+        return e.into_response();
+    }
+    let dev = req.device.as_deref().unwrap_or("drive0");
+    match vm_dirty_bitmap_op(id, &req.action, dev, &req.bitmap).await {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_vm_backup_incremental(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<u32>,
+    Json(req): Json<VmIncBackupRequest>,
+) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Backup").await {
+        Ok(i) => i,
+        Err(e) => return e.into_response(),
+    };
+    if !can_access_storage(&info, req.storage.as_deref(), true) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Datastore permission denied" }))).into_response();
+    }
+    let dev = req.device.as_deref().unwrap_or("drive0");
+    match create_vm_incremental_backup(id, req.storage.as_deref(), dev, &req.bitmap).await {
+        Ok(name) => {
+            state.tasks.record_instant("vzdump-inc", &id.to_string(), &Ok(())).await;
+            (StatusCode::CREATED, Json(json!({ "ok": true, "name": name }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -6449,5 +6694,19 @@ mod tests {
         assert_eq!(by_act[0].action, "vm-delete");
         let lim = filter_audit(rows, &AuditQuery { limit: Some(2), ..Default::default() });
         assert_eq!(lim.len(), 2);
+    }
+
+    #[test]
+    fn test_openapi_spec_and_params() {
+        let spec = build_openapi_spec();
+        assert_eq!(spec["openapi"], "3.1.0");
+        let paths = spec["paths"].as_object().unwrap();
+        assert!(paths.contains_key("/api/v1/openapi.json"));
+        assert!(paths.contains_key("/api2/json/version"));
+        assert!(paths.contains_key("/api2/json/nodes/{node}/lxc/{name}/status/current"));
+        let p = extract_path_params("/api2/json/nodes/{node}/qemu/{id}/status/current");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0]["name"], "node");
+        assert_eq!(p[1]["name"], "id");
     }
 }

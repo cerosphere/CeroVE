@@ -27,8 +27,11 @@ const ICO = {
 
 const PREVIEW_IMG = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
 const PREVIEW_TXT = new Set(["txt", "md", "log", "json", "csv", "yaml", "yml", "conf", "ini", "toml"]);
+const PREVIEW_VID = new Set(["mp4", "m4v", "webm", "ogv", "mov"]);
+const PREVIEW_AUD = new Set(["mp3", "wav", "ogg", "m4a", "flac"]);
 
 const st = {
+  lang: localStorage.getItem("cero-lang") === "id" ? "id" : "en",
   view: "volumes", // volumes | browse | search | trash | shares
   mode: localStorage.getItem("cero-nas-mode") === "list" ? "list" : "grid",
   path: "",
@@ -41,12 +44,25 @@ const st = {
   entries: [],
   trash: [],
   pins: loadPins(),
+  selected: new Set(),
   loading: false,
   err: "",
   editingShare: null,
   trashCount: null,
   menuPath: null,
 };
+
+const T = (en, id) => (st.lang === "id" ? id : en);
+function syncLangChrome() {
+  document.documentElement.lang = st.lang;
+  const lb = $("#lang-btn");
+  if (lb) lb.textContent = st.lang === "id" ? "EN" : "ID";
+  const tb = $("#theme-btn");
+  if (tb) {
+    const dark = document.documentElement.getAttribute("data-theme") === "dark";
+    tb.textContent = dark ? T("Light", "Terang") : T("Dark", "Gelap");
+  }
+}
 
 function loadPins() {
   try {
@@ -198,6 +214,7 @@ async function openDir(path, record = true) {
   st.path = clean;
   st.query = "";
   st.err = "";
+  st.selected.clear();
   syncUrl();
   st.loading = true;
   if (record) pushHist(clean);
@@ -207,7 +224,7 @@ async function openDir(path, record = true) {
     st.entries = r.data || [];
     refreshTrashCount().then(() => {
       const el = $("#side-trash-count");
-      if (el) el.textContent = st.trashCount ? `${st.trashCount}` : "empty";
+      if (el) el.textContent = st.trashCount ? `${st.trashCount}` : T("empty", "kosong");
     });
   } catch (e) {
     st.entries = [];
@@ -287,27 +304,27 @@ function renderSidebar() {
     })
     .join("");
   return `
-    <div class="fm-side-sec"><span>Shared folders</span></div>
+    <div class="fm-side-sec"><span>${T("Shared folders", "Folder bersama")}</span></div>
     <button type="button" class="fm-side-item ${st.view === "volumes" ? "on" : ""}" id="nav-home">
       <span class="fm-side-ic">${ICO.home}</span>
-      <span class="fm-side-t">All storage</span>
+      <span class="fm-side-t">${T("All storage", "Semua storage")}</span>
     </button>
     <button type="button" class="fm-side-item ${st.view === "shares" ? "on" : ""}" id="nav-shares">
       <span class="fm-side-ic">${ICO.share}</span>
       <span class="fm-side-body">
-        <span class="fm-side-t"><b>Manage folders</b></span>
-        <span class="fm-side-m">${activeCount ? `${activeCount} sharing` : "No shares"}</span>
+        <span class="fm-side-t"><b>${T("Manage folders", "Kelola folder")}</b></span>
+        <span class="fm-side-m">${activeCount ? `${activeCount} ${T("sharing", "dibagikan")}` : T("No shares", "Belum ada share")}</span>
       </span>
     </button>
-    <div class="fm-side-sec"><span>Storage</span></div>
-    ${volItems || `<div class="fm-side-empty">No volumes</div>`}
-    <div class="fm-side-sec"><span>Pinned</span></div>
-    ${pinItems || `<div class="fm-side-empty">Nothing pinned</div>`}
-    <div class="fm-side-sec"><span>Recycle bin</span></div>
+    <div class="fm-side-sec"><span>${T("Storage", "Penyimpanan")}</span></div>
+    ${volItems || `<div class="fm-side-empty">${T("No volumes", "Tidak ada volume")}</div>`}
+    <div class="fm-side-sec"><span>${T("Pinned", "Disematkan")}</span></div>
+    ${pinItems || `<div class="fm-side-empty">${T("Nothing pinned", "Belum ada pin")}</div>`}
+    <div class="fm-side-sec"><span>${T("Recycle bin", "Tempat sampah")}</span></div>
     <button type="button" class="fm-side-item ${st.view === "trash" ? "on" : ""}" id="nav-trash">
       <span class="fm-side-ic">${ICO.trash}</span>
-      <span class="fm-side-t">Trash</span>
-      <span class="fm-side-m" id="side-trash-count">${st.trashCount ? `${st.trashCount}` : "empty"}</span>
+      <span class="fm-side-t">${T("Trash", "Sampah")}</span>
+      <span class="fm-side-m" id="side-trash-count">${st.trashCount ? `${st.trashCount}` : T("empty", "kosong")}</span>
     </button>`;
 }
 
@@ -378,31 +395,35 @@ function renderCrumbs() {
 }
 
 function renderEntries() {
-  if (st.loading) return `<div class="empty-state">Loading...</div>`;
+  if (st.loading) return `<div class="empty-state">${T("Loading...", "Memuat...")}</div>`;
   if (st.err) return `<div class="card-body"><div class="err-box">${esc(st.err)}</div></div>`;
   if (!st.entries.length) {
-    return `<div class="empty-state"><strong>${st.view === "search" ? "No matches" : "Empty folder"}</strong>${st.view === "search" ? "Try another keyword." : "Upload files or create a new folder."}</div>`;
+    return `<div class="empty-state"><strong>${st.view === "search" ? T("No matches", "Tidak ada hasil") : T("Empty folder", "Folder kosong")}</strong>${st.view === "search" ? T("Try another keyword.", "Coba kata kunci lain.") : T("Upload files or create a new folder.", "Unggah file atau buat folder baru.")}</div>`;
   }
   if (st.mode === "grid") {
     return `<div class="card-body"><div class="fm-grid">${st.entries
       .map((e) => {
         const pinned = st.pins.includes(e.path);
+        const sel = st.selected.has(e.path);
         const on = st.menuPath === e.path;
-        return `<div class="fm-tile" data-entry-path="${esc(e.path)}">
+        return `<div class="fm-tile ${sel ? "selected" : ""}" data-entry-path="${esc(e.path)}">
+          <input type="checkbox" class="fm-sel" data-sel="${esc(e.path)}" ${sel ? "checked" : ""} aria-label="Select ${esc(e.name)}" />
           <button type="button" class="fm-kebab ${on ? "on" : ""}" data-kebab="${esc(e.path)}" title="Actions" aria-label="Actions for ${esc(e.name)}" aria-haspopup="menu" aria-expanded="${on}">${ICO.more}</button>
           <button type="button" class="fm-tile-open" data-entry-open="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}" data-ext="${esc(e.ext)}" title="${esc(e.name)}">
             <span class="fm-tile-icw">${e.is_dir ? SVG_FOLDER(52) : SVG_FILE(52)}${pinned ? `<span class="fm-pin-dot" title="Pinned">*</span>` : ""}</span>
             <span class="fm-tile-name">${esc(e.name)}</span>
-            <span class="fm-tile-meta mono">${e.is_dir ? "Folder" : fmtBytes(e.size)}</span>
+            <span class="fm-tile-meta mono">${e.is_dir ? T("Folder", "Folder") : fmtBytes(e.size)}</span>
           </button>
         </div>`;
       })
       .join("")}</div></div>`;
   }
-  return `<div class="tbl-wrap"><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th><th style="width:52px;text-align:right"></th></tr></thead><tbody>${st.entries
+  return `<div class="tbl-wrap"><table><thead><tr><th style="width:36px"><input type="checkbox" id="fm-sel-all" aria-label="Select all" ${st.entries.length && st.selected.size === st.entries.length ? "checked" : ""} /></th><th>${T("Name", "Nama")}</th><th>${T("Size", "Ukuran")}</th><th>${T("Modified", "Diubah")}</th><th style="width:52px;text-align:right"></th></tr></thead><tbody>${st.entries
     .map((e) => {
+      const sel = st.selected.has(e.path);
       const on = st.menuPath === e.path;
-      return `<tr class="fm-row" data-entry-path="${esc(e.path)}">
+      return `<tr class="fm-row ${sel ? "selected" : ""}" data-entry-path="${esc(e.path)}">
+        <td><input type="checkbox" data-sel="${esc(e.path)}" ${sel ? "checked" : ""} aria-label="Select ${esc(e.name)}" /></td>
         <td><button type="button" class="row-name-btn" data-entry-open="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}" data-ext="${esc(e.ext)}">${e.is_dir ? SVG_FOLDER(22) : SVG_FILE(22)}<span>${esc(e.name)}</span></button></td>
         <td class="mono">${e.is_dir ? "-" : fmtBytes(e.size)}</td>
         <td class="dim">${esc(fmtDate(e.modified))}</td>
@@ -440,25 +461,32 @@ function renderBrowser() {
   return `
     <div class="fm-search">
       <span class="fm-search-ic">${ICO.search}</span>
-      <input id="fm-q" placeholder="Search in ${esc(v?.name || "storage")}" value="${esc(st.query)}" aria-label="Search files" />
-      <button type="button" class="btn ghost sm" id="fm-search-btn">Search</button>
+      <input id="fm-q" placeholder="${T("Search in", "Cari di")} ${esc(v?.name || "storage")}" value="${esc(st.query)}" aria-label="${T("Search files", "Cari file")}" />
+      <button type="button" class="btn ghost sm" id="fm-search-btn">${T("Search", "Cari")}</button>
     </div>
     <div class="fm-bar">
       <div class="fm-nav" role="group" aria-label="History">
-        <button type="button" class="icon-btn sm" id="fm-back" ${st.hi <= 0 ? "disabled" : ""} aria-label="Back">${ICO.back}</button>
-        <button type="button" class="icon-btn sm" id="fm-fwd" ${st.hi >= st.hist.length - 1 ? "disabled" : ""} aria-label="Forward">${ICO.fwd}</button>
+        <button type="button" class="icon-btn sm" id="fm-back" ${st.hi <= 0 ? "disabled" : ""} aria-label="${T("Back", "Kembali")}">${ICO.back}</button>
+        <button type="button" class="icon-btn sm" id="fm-fwd" ${st.hi >= st.hist.length - 1 ? "disabled" : ""} aria-label="${T("Forward", "Maju")}">${ICO.fwd}</button>
       </div>
       <div class="fm-crumbs mono">${renderCrumbs()}</div>
       <span class="sp"></span>
-      ${canWrite ? `<button type="button" class="btn ghost sm" id="fm-mkdir-btn">New folder</button>
-        <button type="button" class="btn primary sm" id="fm-upload-btn">Upload</button>
+      ${canWrite ? `<button type="button" class="btn ghost sm" id="fm-mkdir-btn">${T("New folder", "Folder baru")}</button>
+        <button type="button" class="btn primary sm" id="fm-upload-btn">${T("Upload", "Unggah")}</button>
         <input type="file" id="fm-upload-input" hidden multiple />` : ""}
-      ${st.view === "trash" && st.trash.length ? `<button type="button" class="btn danger sm" id="fm-empty-trash-btn">Empty trash</button>` : ""}
+      ${st.view === "trash" && st.trash.length ? `<button type="button" class="btn danger sm" id="fm-empty-trash-btn">${T("Empty trash", "Kosongkan sampah")}</button>` : ""}
       ${st.view === "browse" ? `<div class="fm-viewtoggle" role="group" aria-label="View mode">
         <button type="button" class="icon-btn sm ${st.mode === "grid" ? "on" : ""}" data-mode="grid" aria-label="Grid view" aria-pressed="${st.mode === "grid"}">${ICO.grid}</button>
         <button type="button" class="icon-btn sm ${st.mode === "list" ? "on" : ""}" data-mode="list" aria-label="List view" aria-pressed="${st.mode === "list"}">${ICO.list}</button>
       </div>` : ""}
     </div>
+    ${st.view !== "trash" && st.selected.size ? `<div class="fm-selbar" id="fm-selbar">
+      <span>${st.selected.size} ${T("selected", "dipilih")}</span>
+      <span class="sp"></span>
+      <button type="button" class="btn ghost sm" id="fm-sel-move">${T("Move to...", "Pindah ke...")}</button>
+      <button type="button" class="btn danger sm" id="fm-sel-trash">${T("Move to Trash", "Ke Sampah")}</button>
+      <button type="button" class="btn ghost sm" id="fm-sel-clear">${T("Clear", "Batal")}</button>
+    </div>` : ""}
     <section class="card" id="fm-dropzone">
       ${st.view === "trash" ? renderTrash() : renderEntries()}
     </section>`;
@@ -570,12 +598,13 @@ function openItemMenu(path, rect = null, pt = null, triggerBtn = null) {
     e.is_dir ? "" : `<a class="fm-mi" role="menuitem" href="${dlUrl}">Download</a>`,
     mi("Copy path", "copypath"),
     sep,
-    e.is_dir ? mi(pinned ? "Unpin from sidebar" : "Pin to sidebar", "pin", pinned ? "on" : "") : "",
-    mi("Rename", "rename"),
-    e.is_dir ? mi("Share via SMB", "share") : "",
+    e.is_dir ? mi(pinned ? T("Unpin from sidebar", "Lepas pin") : T("Pin to sidebar", "Sematkan"), "pin", pinned ? "on" : "") : "",
+    mi(T("Rename", "Ubah nama"), "rename"),
+    mi(T("Move to...", "Pindah ke..."), "move"),
+    e.is_dir ? mi(T("Share via SMB", "Bagikan via SMB"), "share") : "",
     sep,
-    mi("Move to Trash", "trash"),
-    mi("Delete permanently", "purge", "danger"),
+    mi(T("Move to Trash", "Pindah ke Sampah"), "trash"),
+    mi(T("Delete permanently", "Hapus permanen"), "purge", "danger"),
   ].filter(Boolean);
   const host = document.createElement("div");
   host.id = "fm-menu";
@@ -629,6 +658,20 @@ async function runItemMenuAct(act, path) {
   }
   if (act === "share") {
     openShareDlg(null, e.path, basename(e.path).replace(/[^A-Za-z0-9._-]+/g, "_"));
+    return;
+  }
+  if (act === "move") {
+    const dest = await askPrompt(T("Move item", "Pindah item"), T("Destination folder path", "Path folder tujuan"), st.path, T("Move", "Pindah"));
+    if (!dest) return;
+    try {
+      await api("/files/move", "POST", { path: e.path, dest_dir: dest });
+      st.selected.delete(e.path);
+      toast(T(`Moved '${e.name}'.`, `'${e.name}' dipindahkan.`));
+      if (st.view === "search") await runSearch();
+      else await openDir(st.path, false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
     return;
   }
   if (act === "rename") {
@@ -778,6 +821,10 @@ async function openPreview(path, ext) {
   const body = $("#preview-body");
   if (PREVIEW_IMG.has(ext)) {
     body.innerHTML = `<img src="${inUrl}" alt="${esc(name)}" />`;
+  } else if (PREVIEW_VID.has(ext)) {
+    body.innerHTML = `<video controls preload="metadata" src="${inUrl}"></video>`;
+  } else if (PREVIEW_AUD.has(ext)) {
+    body.innerHTML = `<audio controls preload="metadata" src="${inUrl}"></audio>`;
   } else if (ext === "pdf") {
     body.innerHTML = `<iframe src="${inUrl}" title="${esc(name)}"></iframe>`;
   } else if (PREVIEW_TXT.has(ext)) {
@@ -1129,12 +1176,13 @@ function openFolderMenu(pt) {
   host.className = "fm-menu";
   host.setAttribute("role", "menu");
   host.innerHTML = [
-    mi("New folder", "mkdir"),
-    mi("Upload files", "upload-files"),
-    mi("Upload folder", "upload-folder"),
+    mi(T("New folder", "Folder baru"), "mkdir"),
+    mi(T("Upload files", "Unggah file"), "upload-files"),
+    mi(T("Upload folder", "Unggah folder"), "upload-folder"),
+    mi(T("Select all", "Pilih semua"), "select-all"),
     sep,
-    mi("Refresh", "refresh"),
-    mi("Manage folders", "shares"),
+    mi(T("Refresh", "Muat ulang"), "refresh"),
+    mi(T("Manage folders", "Kelola folder"), "shares"),
   ].join("");
   document.body.appendChild(host);
   const w = 210;
@@ -1203,6 +1251,9 @@ document.addEventListener("click", async (e) => {
       $("#fm-upload-input")?.click();
     } else if (act === "upload-folder") {
       $("#fm-upload-folder-input")?.click();
+    } else if (act === "select-all") {
+      st.entries.forEach((item) => st.selected.add(item.path));
+      render();
     } else if (act === "refresh") {
       await openDir(st.path, false);
     } else if (act === "shares") {
@@ -1251,9 +1302,43 @@ document.addEventListener("click", async (e) => {
     document.getElementById(closeBtn.dataset.closeDlg)?.close();
     return;
   }
+  if (e.target.id === "lang-btn") {
+    st.lang = st.lang === "id" ? "en" : "id";
+    localStorage.setItem("cero-lang", st.lang);
+    syncLangChrome();
+    render();
+    return;
+  }
+  if (e.target.id === "fm-sel-clear") {
+    st.selected.clear();
+    return render();
+  }
+  if (e.target.id === "fm-sel-move") {
+    const dest = await askPrompt(T("Move selected", "Pindah pilihan"), T("Destination folder path", "Path folder tujuan"), st.path, T("Move", "Pindah"));
+    if (!dest) return;
+    let moved = 0;
+    for (const p of Array.from(st.selected)) {
+      try { await api("/files/move", "POST", { path: p, dest_dir: dest }); moved += 1; } catch (err) { toast(err.message, "err"); }
+    }
+    st.selected.clear();
+    if (moved) toast(T(`Moved ${moved} item(s).`, `${moved} item dipindahkan.`));
+    return st.view === "search" ? runSearch() : openDir(st.path, false);
+  }
+  if (e.target.id === "fm-sel-trash") {
+    const ok = await askConfirm(T("Move to Trash", "Pindah ke Sampah"), T(`Move ${st.selected.size} item(s) to Trash?`, `Pindahkan ${st.selected.size} item ke Sampah?`), T("Move to Trash", "Pindah ke Sampah"));
+    if (!ok) return;
+    let deleted = 0;
+    for (const p of Array.from(st.selected)) {
+      try { await api("/files/delete", "POST", { path: p, permanent: false }); deleted += 1; } catch (err) { toast(err.message, "err"); }
+    }
+    st.selected.clear();
+    if (deleted) toast(T(`Moved ${deleted} item(s) to Trash.`, `${deleted} item dipindahkan ke Sampah.`));
+    return st.view === "search" ? runSearch() : openDir(st.path, false);
+  }
   if (e.target.id === "theme-btn") {
     const cur = document.documentElement.getAttribute("data-theme");
     applyTheme(cur === "dark" ? "light" : "dark");
+    syncLangChrome();
     return;
   }
   if (e.target.closest("#menu-btn")) {
@@ -1418,6 +1503,18 @@ document.addEventListener("contextmenu", (e) => {
 });
 
 document.addEventListener("change", (e) => {
+  if (e.target.id === "fm-sel-all") {
+    if (e.target.checked) st.entries.forEach((item) => st.selected.add(item.path));
+    else st.selected.clear();
+    render();
+    return;
+  }
+  if (e.target.dataset?.sel) {
+    if (e.target.checked) st.selected.add(e.target.dataset.sel);
+    else st.selected.delete(e.target.dataset.sel);
+    render();
+    return;
+  }
   if (e.target.id === "fm-upload-input" || e.target.id === "fm-upload-folder-input") {
     uploadFiles(e.target.files);
     e.target.value = "";
@@ -1484,6 +1581,7 @@ $("#user-form").addEventListener("submit", async (e) => {
 (async () => {
   const saved = localStorage.getItem("cero-nas-theme") || localStorage.getItem("cero-theme") || "light";
   applyTheme(saved);
+  syncLangChrome();
   $("#nas-host").textContent = window.location.hostname || "cerove";
   try {
     const me = await api("/auth/me");

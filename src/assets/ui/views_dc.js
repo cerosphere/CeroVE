@@ -623,6 +623,10 @@ export function renderDatacenterView(t, host, toolbar) {
             <label class="check-row"><input type="checkbox" name="enforce_2fa" value="1" ${state.secPolicy?.enforce_2fa ? "checked" : ""} /> Enforce 2FA (TOTP) for all non-root users</label>
             <button type="submit" class="btn-secondary btn-sm">Save Policy</button>
           </form>
+          <form id="siem-form" class="field-row" style="margin-bottom:12px;align-items:end;">
+            <div class="field-group" style="margin:0;"><label for="siem-target-input">SIEM / Syslog UDP Target (RFC 5424, blank = disabled)</label><input id="siem-target-input" name="target" value="${esc(state.siemTarget || "")}" placeholder="172.16.1.10:514" /></div>
+            <button type="submit" class="btn-secondary btn-sm">Save SIEM</button>
+          </form>
           <div class="table-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Target</th><th>Result</th><th>Detail</th></tr></thead>
           <tbody>${(state.auditLog || []).slice(0, 40).map((ev) => `<tr><td>${formatTime(ev.ts)}</td><td><strong>${esc(ev.user)}</strong></td><td><code>${esc(ev.action)}</code></td><td><code>${esc(ev.target)}</code></td><td><span class="status-tag status-${ev.ok ? "running" : "stopped"}">${ev.ok ? "ok" : "denied"}</span></td><td>${esc(ev.detail || "-")}</td></tr>`).join("") || `<tr><td colspan="6">No audit events recorded yet.</td></tr>`}</tbody></table></div>
         </section>` : ""}`;

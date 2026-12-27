@@ -89,7 +89,7 @@ export const state = {
   fwSubTab: "rules",
   lastPower: {},
   activeTaskId: "",
-  version: "1.0.1",
+  version: "",
   authChecked: false,
   currentUser: "root",
   currentRole: "Administrator",
@@ -215,6 +215,13 @@ export function getCpuModelOptions(current = "") {
   return merged;
 }
 
+export function syncThemeBtnLabel() {
+  const btn = document.getElementById("toggle-theme-btn");
+  if (!btn) return;
+  const dark = document.documentElement.getAttribute("data-theme") === "dark";
+  btn.textContent = state.uiLang === "id" ? (dark ? "Terang" : "Gelap") : (dark ? "Light" : "Dark");
+}
+
 export function applyUiLang(lang) {
   state.uiLang = lang === "id" ? "id" : "en";
   document.documentElement.lang = state.uiLang;
@@ -275,6 +282,7 @@ export function applyUiLang(lang) {
     const el = document.getElementById(id);
     if (el) el.textContent = txt;
   }
+  syncThemeBtnLabel();
   const loginLang = document.getElementById("login-lang");
   if (loginLang) loginLang.value = state.uiLang;
   const loginSubmit = document.getElementById("login-submit-btn");
@@ -865,6 +873,7 @@ const I18N_ID = {
   "Custom Snippet (cicustom)": "Cuplikan Kustom (cicustom)",
   "Custom User-Data YAML Snippet (opt.)": "Cuplikan YAML User-Data Kustom (ops.)",
   "Dark": "Gelap",
+  "Light": "Terang",
   "Day (24h)": "Harian (24j)",
   "Delay (s)": "Jeda (dtk)",
   "Dest": "Tujuan",
@@ -1429,7 +1438,8 @@ export function renderHelpContent(scopeType, tab) {
       <tr><td><code>Ctrl + Alt + Del</code></td><td>${isId ? "Kirim kombo reboot ke konsol noVNC aktif" : "Send reboot combo to active noVNC console"}</td></tr>
       <tr><td><code>Esc</code></td><td>${isId ? "Tutup modal dialog atau menu aktif" : "Close active modal dialog or menu"}</td></tr>
       <tr><td><code>Double-click row</code></td><td>${isId ? "Edit cepat properti Hardware / Options VM & CT" : "Quick-edit VM & CT Hardware / Options rows"}</td></tr>
-    </tbody></table></div>`;
+    </tbody></table></div>
+    <p class="helper-text" style="margin:10px 0 0;">API Spec: <a href="/api/v1/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1 JSON</a></p>`;
 }
 
 export function renderTaskFilterBar() {

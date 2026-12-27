@@ -1037,6 +1037,16 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash("Global 2FA security policy updated."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
+    }
+    if (formId === "siem-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api("/security/siem", "PUT", { target: String(fd.get("target") || "").trim() });
+        state.siemTarget = res.data?.target || "";
+        flash(state.siemTarget ? `SIEM forwarding enabled: ${state.siemTarget}` : "SIEM forwarding disabled.");
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
     if (formId === "remote-bak-form") {
