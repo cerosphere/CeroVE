@@ -1319,16 +1319,12 @@ function bindEvents() {
     }
   });
 
-  document.addEventListener("contextmenu", (e) => {
-    const item = e.target.closest(".tree-item[data-scope], .tree-item-btn[data-scope]");
+  function openTreeCtxMenu(sc, id, clientX, clientY) {
     const menu = $("#tree-ctx-menu");
-    if (!item || !["datacenter", "node", "peernode", "vm", "ct", "peervm", "peerct", "storage"].includes(item.dataset.scope)) {
-      menu.hidden = true;
+    if (!menu || !["datacenter", "node", "peernode", "vm", "ct", "peervm", "peerct", "storage"].includes(sc)) {
+      if (menu) menu.hidden = true;
       return;
     }
-    e.preventDefault();
-    const sc = item.dataset.scope;
-    const id = item.dataset.id;
     const role = state.currentRole || "Administrator";
     const isAuditor = role === "PVEAuditor";
     const isAdmin = role === "Administrator" || role === "PVEAdmin";
@@ -1426,10 +1422,21 @@ function bindEvents() {
              ${ct.protection ? "" : `<div class="ctx-menu-sep"></div><button type="button" class="ctx-menu-item danger" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`}` : ""}`;
       }
     }
-    menu.style.left = `${Math.min(e.clientX, window.innerWidth - 190)}px`;
-    menu.style.top = `${Math.min(e.clientY, window.innerHeight - 240)}px`;
+    menu.style.left = `${Math.max(8, Math.min(clientX, window.innerWidth - 190))}px`;
+    menu.style.top = `${Math.max(8, Math.min(clientY, window.innerHeight - 240))}px`;
     menu.hidden = false;
     menu.querySelector("button.ctx-menu-item")?.focus();
+  }
+
+  document.addEventListener("contextmenu", (e) => {
+    const item = e.target.closest(".tree-item[data-scope], .tree-item-btn[data-scope]");
+    const menu = $("#tree-ctx-menu");
+    if (!item || !["datacenter", "node", "peernode", "vm", "ct", "peervm", "peerct", "storage"].includes(item.dataset.scope)) {
+      if (menu) menu.hidden = true;
+      return;
+    }
+    e.preventDefault();
+    openTreeCtxMenu(item.dataset.scope, item.dataset.id, e.clientX, e.clientY);
   });
 
   document.addEventListener("input", (e) => {
@@ -1466,6 +1473,16 @@ function bindEvents() {
   });
 
   document.addEventListener("click", async (e) => {
+    const kb = e.target.closest("[data-tree-menu]");
+    if (kb) {
+      const raw = kb.dataset.treeMenu || "";
+      const sep = raw.indexOf("|");
+      if (sep >= 0) {
+        const r = kb.getBoundingClientRect();
+        openTreeCtxMenu(raw.slice(0, sep), raw.slice(sep + 1), r.left, r.bottom + 4);
+      }
+      return;
+    }
     const ctxMenu = $("#tree-ctx-menu");
     if (ctxMenu && !ctxMenu.hidden) ctxMenu.hidden = true;
     const searchPop = $("#global-search-popover");

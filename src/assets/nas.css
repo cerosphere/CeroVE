@@ -558,6 +558,8 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 }
 
 .drop-over { outline: 2px dashed var(--accent); outline-offset: -4px; background: color-mix(in srgb, var(--accent) 8%, var(--bg-2)); }
+.dragging { opacity: 0.45; }
+.drop-target { outline: 2px dashed var(--accent); outline-offset: -2px; background: color-mix(in srgb, var(--accent) 14%, var(--bg-2)) !important; }
 
 /* Tables */
 .tbl-wrap { overflow-x: auto; }

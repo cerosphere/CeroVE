@@ -793,6 +793,78 @@ pub fn move_nas_entry(raw_path: &str, raw_dest_dir: &str) -> Result<String, Stri
     Ok(dst.to_string_lossy().to_string())
 }
 
+fn unique_copy_path(dest_dir: &Path, src: &Path) -> Result<PathBuf, String> {
+    let name = src.file_name().and_then(|s| s.to_str()).ok_or_else(|| "Invalid source name".to_string())?;
+    let candidate = dest_dir.join(name);
+    if !candidate.exists() {
+        return Ok(candidate);
+    }
+    let is_dir = src.is_dir();
+    let (stem, ext) = if !is_dir {
+        match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+            _ => (name.to_string(), String::new()),
+        }
+    } else {
+        (name.to_string(), String::new())
+    };
+    for i in 1..=99 {
+        let next = if i == 1 {
+            format!("{stem} (copy){ext}")
+        } else {
+            format!("{stem} (copy {i}){ext}")
+        };
+        let p = dest_dir.join(next);
+        if !p.exists() {
+            return Ok(p);
+        }
+    }
+    Err("Too many copies with the same name".into())
+}
+
+fn copy_entry_no_symlink(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("Stat failed: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Refusing to copy symbolic link".into());
+    }
+    if meta.is_file() {
+        fs::copy(src, dst).map_err(|e| format!("Copy failed: {e}"))?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir(dst).map_err(|e| format!("mkdir failed: {e}"))?;
+        for ent in fs::read_dir(src).map_err(|e| format!("readdir failed: {e}"))? {
+            let ent = ent.map_err(|e| e.to_string())?;
+            copy_entry_no_symlink(&ent.path(), &dst.join(ent.file_name()))?;
+        }
+        return Ok(());
+    }
+    Err("Unsupported file type".into())
+}
+
+pub fn copy_nas_entry(raw_path: &str, raw_dest_dir: Option<&str>) -> Result<String, String> {
+    let (src, src_root) = resolve_jailed_existing(raw_path)?;
+    if src == src_root {
+        return Err("Cannot copy a volume root".into());
+    }
+    let dest_dir = match raw_dest_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            let (p, _) = resolve_jailed_existing(d)?;
+            p
+        }
+        None => src.parent().ok_or_else(|| "Invalid parent".to_string())?.to_path_buf(),
+    };
+    if !dest_dir.is_dir() {
+        return Err("Destination must be an existing folder".into());
+    }
+    if src.is_dir() && (dest_dir == src || dest_dir.starts_with(&src)) {
+        return Err("Cannot copy a folder into itself".into());
+    }
+    let dst = unique_copy_path(&dest_dir, &src)?;
+    copy_entry_no_symlink(&src, &dst)?;
+    Ok(dst.to_string_lossy().to_string())
+}
+
 pub fn rename_nas_entry(raw_path: &str, new_name: &str) -> Result<String, String> {
     let (src, root) = resolve_jailed_existing(raw_path)?;
     if src == root {
@@ -1085,5 +1157,31 @@ mod tests {
         assert!(safe_inline_content_type("evil.html").is_none());
         assert!(safe_inline_content_type("xss.svg").is_none());
         assert_eq!(safe_inline_content_type("photo.JPG"), Some("image/jpeg"));
+    }
+
+    #[test]
+    fn copies_files_and_dirs_with_dedup_and_blocks_symlinks() {
+        let base = std::env::temp_dir().join(format!("cero-smb-cp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        let f = base.join("clip.mp4");
+        fs::write(&f, b"hello").unwrap();
+        let d1 = unique_copy_path(&base, &f).unwrap();
+        assert_eq!(d1.file_name().unwrap().to_str().unwrap(), "clip (copy).mp4");
+        copy_entry_no_symlink(&f, &d1).unwrap();
+        assert_eq!(fs::read(&d1).unwrap(), b"hello");
+        let d2 = unique_copy_path(&base, &f).unwrap();
+        assert_eq!(d2.file_name().unwrap().to_str().unwrap(), "clip (copy 2).mp4");
+        let sub_dst = base.join("sub-copy");
+        fs::write(base.join("sub/a.txt"), b"ok").unwrap();
+        copy_entry_no_symlink(&base.join("sub"), &sub_dst).unwrap();
+        assert_eq!(fs::read(sub_dst.join("a.txt")).unwrap(), b"ok");
+        #[cfg(unix)]
+        {
+            let link = base.join("escape");
+            std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
+            assert!(copy_entry_no_symlink(&link, &base.join("escape-copy")).is_err());
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

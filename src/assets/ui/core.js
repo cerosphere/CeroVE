@@ -417,6 +417,17 @@ const I18N_ID = {
   "Controllers / FRR": "Kontroler / FRR",
   "CephFS / MDS": "CephFS / MDS",
   "Object / RGW": "Objek / RGW",
+  "Add Bitmap": "Tambah Bitmap",
+  "Incremental Backup": "Backup Inkremental",
+  "Incremental (CBT / QMP Dirty Bitmap):": "Inkremental (CBT / Dirty Bitmap QMP):",
+  "Deep Scrub": "Scrub Mendalam",
+  "Scrub": "Scrub",
+  "Save SIEM": "Simpan SIEM",
+  "SIEM / Syslog UDP Target (RFC 5424, blank = disabled)": "Target SIEM / Syslog UDP (RFC 5424, kosong = nonaktif)",
+  "Set VFs": "Atur VF",
+  "API Spec:": "Spek API:",
+  "OpenAPI 3.1 JSON": "JSON OpenAPI 3.1",
+  "Clear": "Bersihkan",
   "Two-Factor (TFA)": "Dua Faktor (TFA)",
   "API Tokens": "Token API",
   "Realms": "Realm",
@@ -1404,8 +1415,7 @@ export function enhanceDataTables(root) {
     }
     applyHiddenCols(table, tblKey);
     const colLabels = ths.map((th) => (th.textContent || "").replace(/[▲▼]/g, "").trim());
-    const hasInlineForm = Boolean(table.querySelector("tbody form"));
-    if (ths.length >= 4 && !hasInlineForm) {
+    if (ths.length >= 4) {
       table.classList.add("resp-cards");
       tbody.querySelectorAll(":scope > tr").forEach((tr) => {
         const cells = tr.children;
@@ -1413,7 +1423,7 @@ export function enhanceDataTables(root) {
         for (let i = 0; i < cells.length && i < colLabels.length; i++) {
           const lbl = colLabels[i];
           cells[i].dataset.label = lbl;
-          if (skipLabels.has(lbl.toLowerCase()) && cells[i].querySelector("button,a")) {
+          if ((skipLabels.has(lbl.toLowerCase()) || cells[i].querySelector("form")) && cells[i].querySelector("button,a")) {
             cells[i].classList.add("col-act");
           }
         }
