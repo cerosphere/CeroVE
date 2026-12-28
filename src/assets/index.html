@@ -775,6 +775,10 @@
           <label for="cpm-confirm" id="cpm-confirm-label">Confirm New Password</label>
           <input id="cpm-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="4" required />
         </div>
+        <label class="check-row" style="margin:4px 0 8px;">
+          <input type="checkbox" id="cpm-sync-pam" name="sync_linux_pam" />
+          <span id="cpm-sync-pam-label">Also update Linux system / SSH password (PAM)</span>
+        </label>
         <p class="error-inline" id="cpm-error" role="alert" hidden></p>
         <div class="modal-footer">
           <button type="button" class="btn-secondary" id="cpm-cancel-btn" data-close-modal="change-password-modal">Cancel</button>

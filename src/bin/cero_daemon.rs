@@ -3473,6 +3473,7 @@ async fn api_update_user(
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))).into_response();
     }
     let need_cur = req.current_password.is_some()
+        || req.sync_linux_pam
         || (!info.is_admin() && (req.password.as_deref().is_some_and(|p| !p.is_empty()) || req.enable_totp.is_some()));
     if need_cur {
         let cur = req.current_password.as_deref().unwrap_or("");
@@ -3480,6 +3481,7 @@ async fn api_update_user(
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "Current password verification required for self-update" }))).into_response();
         }
     }
+    let linux_pam_synced = req.sync_linux_pam && req.password.as_deref().is_some_and(|p| !p.is_empty());
     let revoke_target = req.enabled == Some(false) || req.password.as_deref().map(|p| !p.is_empty()).unwrap_or(false) || req.role.is_some();
     match update_user(&username, req) {
         Ok((user, totp_secret, recovery_codes)) => {
@@ -3487,7 +3489,7 @@ async fn api_update_user(
                 state.auth.revoke_user_sessions(&username).await;
             }
             state.tasks.record_instant("user-update", &user.username, &Ok(())).await;
-            Json(json!({ "data": user, "totp_secret": totp_secret, "recovery_codes": recovery_codes })).into_response()
+            Json(json!({ "data": user, "totp_secret": totp_secret, "recovery_codes": recovery_codes, "linux_pam_synced": linux_pam_synced })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }

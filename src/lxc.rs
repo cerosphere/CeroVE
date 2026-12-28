@@ -3956,6 +3956,50 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         let _ = crate::kvm::run_guest_hookscript(&hook, &clean, "pre-stop");
     }
 
+    if action == "destroy" {
+        if let Some(ref rbd) = destroy_rbd {
+            // Stop and unmap shared RBD rootfs before purging/removing, and surface RBD errors instead of leaving orphaned state.
+            if find_ct_pid(&clean).is_some() {
+                let _ = Command::new("lxc-stop").args(["-n", &clean, "-k"]).status();
+                for _ in 0..20 {
+                    if find_ct_pid(&clean).is_none() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+            rbd_unmap_if_mapped(&rbd.pool, &rbd.image);
+            let spec = format!("{}/{}", rbd.pool, rbd.image);
+            let _ = Command::new("rbd").args(["snap", "purge", &spec]).status();
+            let rm_out = Command::new("rbd")
+                .args(["rm", "--no-progress", &spec])
+                .output()
+                .map_err(|e| format!("rbd rm {spec} failed: {e}"))?;
+            if !rm_out.status.success() {
+                let err_txt = String::from_utf8_lossy(&rm_out.stderr).trim().to_string();
+                let still_exists = Command::new("rbd")
+                    .args(["info", &spec])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if still_exists {
+                    return Err(format!("Failed removing RBD image {spec}: {err_txt}"));
+                }
+            }
+            let _ = fs::remove_dir_all(format!("/var/lib/lxc/{clean}"));
+            let _ = fs::remove_dir_all(ct_snaps_dir(&clean));
+            for img in destroy_files {
+                let _ = fs::remove_file(img);
+            }
+            if let Some(cid) = destroy_ctid {
+                crate::cluster::unregister_cluster_guest_id(cid);
+            }
+            return Ok(());
+        }
+    }
+
     let mut out = Command::new(bin)
         .args(&args)
         .output()
@@ -4056,12 +4100,6 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         let _ = Command::new("zfs").args(["destroy", "-r", &ds]).status();
     }
     if action == "destroy" {
-        if let Some(rbd) = destroy_rbd {
-            rbd_unmap_if_mapped(&rbd.pool, &rbd.image);
-            let spec = format!("{}/{}", rbd.pool, rbd.image);
-            let _ = Command::new("rbd").args(["snap", "purge", &spec]).status();
-            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
-        }
         if let Some(lvm) = destroy_lvm {
             let snap_prefix = format!("{}_snap_", lvm.lv);
             if let Ok(ls) = Command::new("lvs").args(["--noheadings", "-o", "lv_name", &lvm.vg]).output() {

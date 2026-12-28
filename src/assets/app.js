@@ -1228,10 +1228,15 @@ function bindEvents() {
     if (saveBtn) saveBtn.disabled = true;
     try {
       const uname = state.currentUser || "root";
-      await api(`/users/${encodeURIComponent(uname)}`, "PUT", { current_password: cur, password: next });
+      const syncPam = Boolean($("#cpm-sync-pam")?.checked);
+      await api(`/users/${encodeURIComponent(uname)}`, "PUT", { current_password: cur, password: next, sync_linux_pam: syncPam });
       e.target.reset();
       $("#change-password-modal")?.close();
-      resetClientSession(isId ? "Kata sandi diperbarui. Silakan masuk kembali." : "Password updated. Please sign in again.");
+      resetClientSession(
+        syncPam
+          ? (isId ? "Kata sandi Web & SSH/PAM diperbarui. Silakan masuk kembali." : "Web & Linux SSH/PAM password updated. Please sign in again.")
+          : (isId ? "Kata sandi diperbarui. Silakan masuk kembali." : "Password updated. Please sign in again.")
+      );
       await api("/auth/logout", "POST").catch(() => {});
     } catch (err) {
       showErr(err.message || (isId ? "Gagal mengubah kata sandi." : "Failed to change password."));
@@ -1711,6 +1716,12 @@ function bindEvents() {
     if (e.target.id === "open-password-btn") {
       const form = $("#change-password-form");
       form?.reset();
+      const pamLbl = $("#cpm-sync-pam-label");
+      if (pamLbl) {
+        pamLbl.textContent = state.uiLang === "id"
+          ? "Ikut ubah kata sandi sistem Linux / SSH (PAM)"
+          : "Also update Linux system / SSH password (PAM)";
+      }
       const errEl = $("#cpm-error");
       if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
       $("#change-password-modal")?.showModal();
