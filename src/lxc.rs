@@ -1142,7 +1142,80 @@ impl Drop for UmountGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CtRbdRef {
+    pub(crate) pool: String,
+    pub(crate) image: String,
+}
+
+fn parse_ct_rbd_marker(raw_cfg: &str) -> Option<CtRbdRef> {
+    for line in raw_cfg.lines() {
+        if let Some(rest) = line.trim().strip_prefix("# cero-rbd:") {
+            let (raw_pool, raw_img) = rest.trim().split_once('/')?;
+            let pool = sanitize_tag(raw_pool.trim()).ok()?;
+            let image = sanitize_tag(raw_img.trim()).ok()?;
+            if !image.starts_with("ct-") {
+                return None;
+            }
+            return Some(CtRbdRef { pool, image });
+        }
+    }
+    None
+}
+
+pub(crate) fn read_ct_rbd_marker(name: &str) -> Option<CtRbdRef> {
+    let cfg = fs::read_to_string(format!("/var/lib/lxc/{name}/config")).ok()?;
+    parse_ct_rbd_marker(&cfg)
+}
+
+pub(crate) fn rbd_dev_path(pool: &str, image: &str) -> String {
+    format!("/dev/rbd/{pool}/{image}")
+}
+
+pub(crate) fn rbd_ensure_mapped(pool: &str, image: &str) -> Result<String, String> {
+    let dev = rbd_dev_path(pool, image);
+    if Path::new(&dev).exists() {
+        return Ok(dev);
+    }
+    let spec = format!("{pool}/{image}");
+    let out = Command::new("rbd")
+        .args(["map", &spec])
+        .output()
+        .map_err(|e| format!("rbd map {spec} failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("rbd map {spec} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let mapped = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(if Path::new(&dev).exists() { dev } else if !mapped.is_empty() { mapped } else { dev })
+}
+
+pub(crate) fn rbd_unmap_if_mapped(pool: &str, image: &str) {
+    let dev = rbd_dev_path(pool, image);
+    if Path::new(&dev).exists() {
+        let _ = Command::new("rbd").args(["unmap", &dev]).status();
+    }
+}
+
+fn query_rbd_size_bytes(pool: &str, image: &str) -> Option<u64> {
+    let out = Command::new("rbd")
+        .args(["info", "--format", "json", &format!("{pool}/{image}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    val.get("size").and_then(|v| v.as_u64())
+}
+
 fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
+    if let Some(rest) = rootfs_path.strip_prefix("/dev/rbd/") {
+        if let Some((pool, image)) = rest.split_once('/') {
+            if let Some(total) = query_rbd_size_bytes(pool, image) {
+                return ((total / (1024 * 1024 * 1024)).max(1), 0, total);
+            }
+        }
+    }
     if rootfs_path.starts_with("/dev/") {
         if let Some((total, pct)) = query_lvm_lv_bytes_pct(rootfs_path) {
             let used = ((total as f64) * pct / 100.0) as u64;
@@ -1266,7 +1339,7 @@ fn read_ct_io_bytes(name: &str) -> u64 {
     0
 }
 
-fn find_ct_pid(name: &str) -> Option<u32> {
+pub(crate) fn find_ct_pid(name: &str) -> Option<u32> {
     for p in [
         format!("/sys/fs/cgroup/lxc.payload.{name}/init.scope/cgroup.procs"),
         format!("/sys/fs/cgroup/lxc.payload.{name}/cgroup.procs"),
@@ -1373,9 +1446,9 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         .as_deref()
         .and_then(|sid| crate::storage_pools::list_pools().into_iter().find(|p| p.id == sid));
     if let Some(ref pool_rec) = target_pool {
-        if pool_rec.kind == "rbd" {
+        if pool_rec.kind == "rbd" && pool_rec.target.trim().is_empty() {
             return Err(format!(
-                "Storage pool '{}' (kind 'rbd') does not support LXC containers yet; choose a dir, zfs, lvmthin, nfs, or cifs pool",
+                "Storage pool '{}' (kind 'rbd') is missing a Ceph pool target",
                 pool_rec.id
             ));
         }
@@ -1555,6 +1628,11 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
     let mut rootfs_path = orig_rootfs.clone();
     let mut rootfs_spec = format!("dir:{orig_rootfs}");
     let mut lvmthin_marker: Option<String> = None;
+    let mut rbd_marker: Option<String> = None;
+    let rbd_pool_target = target_pool
+        .as_ref()
+        .filter(|p| p.kind == "rbd")
+        .map(|p| p.target.trim().to_string());
     let lvm_pool_target = target_pool
         .as_ref()
         .filter(|p| p.kind == "lvmthin")
@@ -1563,7 +1641,57 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         .as_ref()
         .filter(|p| p.kind == "zfs" && !p.target.trim_matches('/').is_empty())
         .map(|p| p.target.trim_matches('/').to_string());
-    if let Some(lvm_tgt) = lvm_pool_target {
+    if let Some(rbd_tgt) = rbd_pool_target {
+        let rbd_pool = sanitize_tag(&rbd_tgt)?;
+        let img_name = format!("ct-{assigned_id}-disk-0");
+        let spec = format!("{rbd_pool}/{img_name}");
+        let sz_mb = disk_gb.max(1).saturating_mul(1024);
+        let cr = Command::new("rbd")
+            .args(["create", "--size", &sz_mb.to_string(), "--image-feature", "layering", &spec])
+            .output()
+            .map_err(|e| format!("rbd create failed: {e}"))?;
+        if !cr.status.success() {
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!("rbd create failed: {}", String::from_utf8_lossy(&cr.stderr).trim()));
+        }
+        let dev = match rbd_ensure_mapped(&rbd_pool, &img_name) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
+                let _ = fs::remove_dir_all(&ct_dir);
+                return Err(e);
+            }
+        };
+        let mkfs = Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-m", "1", &dev])
+            .output()
+            .map_err(|e| format!("mkfs.ext4 on RBD failed: {e}"))?;
+        if !mkfs.status.success() {
+            rbd_unmap_if_mapped(&rbd_pool, &img_name);
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!("mkfs.ext4 on RBD failed: {}", String::from_utf8_lossy(&mkfs.stderr).trim()));
+        }
+        let _ = fs::create_dir_all(&tmp_mnt);
+        let mnt = Command::new("mount").arg(&dev).arg(&tmp_mnt).output();
+        let copy_res = if matches!(mnt, Ok(ref o) if o.status.success()) {
+            let _guard = UmountGuard(PathBuf::from(&tmp_mnt));
+            copy_rootfs_tree(&orig_rootfs, &tmp_mnt)
+        } else {
+            let _ = fs::remove_dir(&tmp_mnt);
+            Err("mount RBD CT volume failed".into())
+        };
+        if let Err(e) = copy_res {
+            rbd_unmap_if_mapped(&rbd_pool, &img_name);
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!("Failed populating RBD CT volume {spec}: {e}"));
+        }
+        let _ = fs::remove_dir_all(&orig_rootfs);
+        rootfs_path = dev.clone();
+        rootfs_spec = dev;
+        rbd_marker = Some(format!("# cero-rbd: {spec}\n"));
+    } else if let Some(lvm_tgt) = lvm_pool_target {
         let (vg, thin) = parse_lvm_pool_target(&lvm_tgt)?;
         check_lvm_thin_pool_headroom(&vg, &thin)?;
         let lv_name = format!("ct-{assigned_id}-disk-0");
@@ -1779,6 +1907,9 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         }
         cfg.push_str(&format!("# cero-ctid: {assigned_id}\n"));
         if let Some(ref mk) = lvmthin_marker {
+            cfg.push_str(mk);
+        }
+        if let Some(ref mk) = rbd_marker {
             cfg.push_str(mk);
         }
         cfg.push_str(&format!("lxc.net.0.veth.pair = veth{assigned_id}i0\n"));
@@ -2743,6 +2874,44 @@ pub fn resize_ct_volume_opts(
 
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
 
+    if let Some(rbd) = read_ct_rbd_marker(&clean) {
+        let cur_bytes = query_rbd_size_bytes(&rbd.pool, &rbd.image)
+            .ok_or_else(|| format!("RBD image '{}/{}' not found", rbd.pool, rbd.image))?;
+        let cur_gb = (cur_bytes / (1024 * 1024 * 1024)).max(1);
+        let target_gb = compute_ct_target_gb(cur_gb, 1, size_gb, exact, false)?;
+        if target_gb < cur_gb {
+            return Err("Shrinking Ceph RBD CT volumes is not supported safely; grow only".into());
+        }
+        let spec = format!("{}/{}", rbd.pool, rbd.image);
+        let sz_mb = target_gb.saturating_mul(1024).to_string();
+        let out = Command::new("rbd")
+            .args(["resize", "--size", &sz_mb, "--no-progress", &spec])
+            .output()
+            .map_err(|e| format!("rbd resize failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let dev = rbd_ensure_mapped(&rbd.pool, &rbd.image)?;
+        if find_ct_pid(&clean).is_none() {
+            let ck = Command::new("e2fsck").args(["-f", "-y", &dev]).status();
+            if let Ok(st) = ck {
+                if !matches!(st.code(), Some(0 | 1)) {
+                    return Err(format!("e2fsck failed on {dev} (exit {:?})", st.code()));
+                }
+            }
+        }
+        let rs = Command::new("resize2fs")
+            .arg(&dev)
+            .output()
+            .map_err(|e| format!("resize2fs on RBD failed: {e}"))?;
+        if !rs.status.success() {
+            return Err(String::from_utf8_lossy(&rs.stderr).trim().to_string());
+        }
+        return Ok(format!(
+            "Resized Ceph RBD CT '{clean}' ({spec}) from {cur_gb} GiB to {target_gb} GiB"
+        ));
+    }
+
     if let Some(lvm) = read_ct_lvm_marker(&clean) {
         let lv_dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
         let (cur_bytes, data_pct) = query_lvm_lv_bytes_pct(&lv_dev)
@@ -3130,13 +3299,13 @@ fn resize_raw_loop_image(clean: &str, label: &str, img_path: &str, size_gb: u64,
     Ok(format!("Resized CT '{clean}' {label} from {cur_gb} GiB to {target_gb} GiB"))
 }
 
-struct CtFreezeGuard {
+pub(crate) struct CtFreezeGuard {
     name: String,
     active: bool,
 }
 
 impl CtFreezeGuard {
-    fn freeze(name: &str) -> Result<Self, String> {
+    pub(crate) fn freeze(name: &str) -> Result<Self, String> {
         let out = Command::new("lxc-freeze")
             .args(["-n", name])
             .output()
@@ -3164,7 +3333,7 @@ fn validate_ct_clone_mode(raw_cfg: &str, linked: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn rewrite_cloned_ct_config(
+pub(crate) fn rewrite_cloned_ct_config(
     raw_cfg: &str,
     dst: &str,
     new_id: u32,
@@ -3185,6 +3354,7 @@ fn rewrite_cloned_ct_config(
                 && t != "# cero-protection: 1"
                 && !t.starts_with("# cero-ctid:")
                 && !t.starts_with("# cero-lvmthin:")
+                && !t.starts_with("# cero-rbd:")
                 && !is_net_reset
                 && !drop_root
         })
@@ -3251,6 +3421,67 @@ pub fn clone_container_full_opts(
     };
     let is_running = find_ct_pid(&s).is_some();
     let (_, _, _, _, _, _, _, _, _, src_mounts, _, _, _, src_rootfs) = read_ct_config_meta(&s);
+    if let Some(src_rbd) = parse_ct_rbd_marker(&raw_cfg) {
+        let new_img = format!("ct-{new_id}-disk-0");
+        let src_spec = format!("{}/{}", src_rbd.pool, src_rbd.image);
+        let dst_spec = format!("{}/{}", src_rbd.pool, new_img);
+        if linked {
+            let snap_ref = format!("{src_spec}@cln_{new_id}");
+            let s_out = Command::new("rbd").args(["snap", "create", &snap_ref]).output().map_err(|e| e.to_string())?;
+            if !s_out.status.success() {
+                return Err(String::from_utf8_lossy(&s_out.stderr).trim().to_string());
+            }
+            let p_out = Command::new("rbd").args(["snap", "protect", &snap_ref]).output().map_err(|e| e.to_string())?;
+            if !p_out.status.success() {
+                let _ = Command::new("rbd").args(["snap", "rm", &snap_ref]).status();
+                return Err(String::from_utf8_lossy(&p_out.stderr).trim().to_string());
+            }
+            let c_out = Command::new("rbd").args(["clone", &snap_ref, &dst_spec]).output().map_err(|e| e.to_string())?;
+            if !c_out.status.success() {
+                let _ = Command::new("rbd").args(["snap", "unprotect", &snap_ref]).status();
+                let _ = Command::new("rbd").args(["snap", "rm", &snap_ref]).status();
+                return Err(String::from_utf8_lossy(&c_out.stderr).trim().to_string());
+            }
+        } else {
+            let snap_ref = format!("{src_spec}@clntmp_{new_id}");
+            let s_out = {
+                let _freeze = if is_running { Some(CtFreezeGuard::freeze(&s)?) } else { None };
+                Command::new("rbd").args(["snap", "create", &snap_ref]).output().map_err(|e| e.to_string())
+            }?;
+            if !s_out.status.success() {
+                return Err(String::from_utf8_lossy(&s_out.stderr).trim().to_string());
+            }
+            let cp = Command::new("rbd").args(["cp", "--no-progress", &snap_ref, &dst_spec]).output().map_err(|e| e.to_string());
+            let _ = Command::new("rbd").args(["snap", "rm", &snap_ref]).status();
+            let cp_out = cp?;
+            if !cp_out.status.success() {
+                let _ = Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+                return Err(String::from_utf8_lossy(&cp_out.stderr).trim().to_string());
+            }
+        }
+        let dev = match rbd_ensure_mapped(&src_rbd.pool, &new_img) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+                return Err(e);
+            }
+        };
+        if let Err(e) = fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir dst ct failed: {e}")) {
+            rbd_unmap_if_mapped(&src_rbd.pool, &new_img);
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+            return Err(e);
+        }
+        let mut cfg_text = rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = {dev}")), &[]);
+        cfg_text.push_str(&format!("\n# cero-rbd: {dst_spec}\n"));
+        if let Err(e) = fs::write(format!("{dst_dir}/config"), cfg_text).map_err(|e| e.to_string()) {
+            let _ = fs::remove_dir_all(&dst_dir);
+            rbd_unmap_if_mapped(&src_rbd.pool, &new_img);
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+            return Err(e);
+        }
+        let mode_lbl = if linked { "Linked-cloned" } else if is_running { "Online-cloned" } else { "Cloned" };
+        return Ok(format!("{mode_lbl} RBD CT '{s}' to '{d}' (ID {new_id}, {dst_spec})"));
+    }
     if let Some(src_lvm) = parse_ct_lvm_marker(&raw_cfg) {
         let new_lv = format!("ct-{new_id}-disk-0");
         let src_dev = format!("/dev/{}/{}", src_lvm.vg, src_lvm.lv);
@@ -3679,6 +3910,9 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
     }
     if action == "start" {
         ensure_root_subids();
+        if let Some(rbd) = read_ct_rbd_marker(&clean) {
+            rbd_ensure_mapped(&rbd.pool, &rbd.image)?;
+        }
     }
     let (bin, args): (&str, Vec<&str>) = match action {
         "start" => ("lxc-start", vec!["-n", &clean, "-d"]),
@@ -3689,14 +3923,15 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         _ => return Err("Unsupported container action".into()),
     };
 
-    let (destroy_ctid, destroy_files, destroy_zfs, destroy_lvm): (Option<u32>, Vec<String>, Vec<String>, Option<CtLvmRef>) = if action == "destroy" {
+    let (destroy_ctid, destroy_files, destroy_zfs, destroy_lvm, destroy_rbd): (Option<u32>, Vec<String>, Vec<String>, Option<CtLvmRef>, Option<CtRbdRef>) = if action == "destroy" {
         let (cid_opt, _, _, _, _, _, _, _, _, mounts, _, _, _, rpath) = read_ct_config_meta(&clean);
         let lvm_ref = read_ct_lvm_marker(&clean);
+        let rbd_ref = read_ct_rbd_marker(&clean);
         let mut files = Vec::new();
         let mut zfs_datasets = Vec::new();
         if rpath.ends_with(".raw") {
             files.push(rpath);
-        } else if lvm_ref.is_none() {
+        } else if lvm_ref.is_none() && rbd_ref.is_none() {
             if let Some(ds) = zfs_dataset_for_mountpoint(&rpath) {
                 zfs_datasets.push(ds);
             }
@@ -3705,16 +3940,16 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
             if let Some(src) = m.split_whitespace().next() {
                 if src.starts_with('/') && src.ends_with(".raw") && src.contains("-mp") {
                     files.push(src.to_string());
-                } else if src.starts_with('/') {
+                } else if src.starts_with('/') && !src.starts_with("/dev/rbd/") {
                     if let Some(ds) = zfs_dataset_for_mountpoint(src) {
                         zfs_datasets.push(ds);
                     }
                 }
             }
         }
-        (cid_opt, files, zfs_datasets, lvm_ref)
+        (cid_opt, files, zfs_datasets, lvm_ref, rbd_ref)
     } else {
-        (None, Vec::new(), Vec::new(), None)
+        (None, Vec::new(), Vec::new(), None, None)
     };
 
     if action == "stop" || action == "kill" {
@@ -3821,6 +4056,12 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         let _ = Command::new("zfs").args(["destroy", "-r", &ds]).status();
     }
     if action == "destroy" {
+        if let Some(rbd) = destroy_rbd {
+            rbd_unmap_if_mapped(&rbd.pool, &rbd.image);
+            let spec = format!("{}/{}", rbd.pool, rbd.image);
+            let _ = Command::new("rbd").args(["snap", "purge", &spec]).status();
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
+        }
         if let Some(lvm) = destroy_lvm {
             let snap_prefix = format!("{}_snap_", lvm.lv);
             if let Ok(ls) = Command::new("lvs").args(["--noheadings", "-o", "lv_name", &lvm.vg]).output() {
@@ -4534,6 +4775,22 @@ pub fn list_ct_snapshots(name: &str) -> Vec<String> {
     };
     let mut snaps = Vec::new();
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if let Some(rbd) = read_ct_rbd_marker(&clean) {
+        let spec = format!("{}/{}", rbd.pool, rbd.image);
+        if let Ok(out) = Command::new("rbd").args(["snap", "ls", "--format", "json", &spec]).output() {
+            if out.status.success() {
+                if let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout) {
+                    for s in arr {
+                        let sname = s.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        if !sname.is_empty() && !sname.starts_with("clntmp_") {
+                            let sz = s.get("size").and_then(|v| v.as_u64()).unwrap_or(0) / (1024 * 1024);
+                            snaps.push(format!("{sname} (RBD {sz} MiB)"));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(lvm) = read_ct_lvm_marker(&clean) {
         let prefix = format!("{}_snap_", lvm.lv);
         if let Ok(out) = Command::new("lvs")
@@ -4610,6 +4867,21 @@ pub fn create_ct_snapshot(name: &str) -> Result<(), String> {
 pub fn create_ct_snapshot_named(name: &str, snap_name: Option<&str>) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if let Some(rbd) = read_ct_rbd_marker(&clean) {
+        let sid = match snap_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => sanitize_tag(raw)?,
+            None => format!("snap{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+        };
+        let snap_ref = format!("{}/{}@{sid}", rbd.pool, rbd.image);
+        let out = {
+            let _freeze = if find_ct_pid(&clean).is_some() { Some(CtFreezeGuard::freeze(&clean)?) } else { None };
+            Command::new("rbd").args(["snap", "create", &snap_ref]).output().map_err(|e| format!("rbd snapshot failed: {e}"))
+        }?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
     if let Some(lvm) = read_ct_lvm_marker(&clean) {
         let sid = match snap_name.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => sanitize_tag(raw)?,
@@ -4728,6 +5000,14 @@ pub fn delete_ct_snapshot(name: &str, snap_id: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     let sid = sanitize_tag(snap_id)?;
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if let Some(rbd) = read_ct_rbd_marker(&clean) {
+        let snap_ref = format!("{}/{}@{sid}", rbd.pool, rbd.image);
+        let out = Command::new("rbd").args(["snap", "rm", &snap_ref]).output().map_err(|e| format!("rbd snapshot delete failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
     if let Some(lvm) = read_ct_lvm_marker(&clean) {
         let snap_dev = format!("/dev/{}/{}_snap_{sid}", lvm.vg, lvm.lv);
         let out = Command::new("lvremove")
@@ -4773,6 +5053,16 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
     }
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, cur_rootfs_path) = read_ct_config_meta(&clean);
     wait_loop_detached(&cur_rootfs_path);
+    if let Some(rbd) = read_ct_rbd_marker(&clean) {
+        rbd_unmap_if_mapped(&rbd.pool, &rbd.image);
+        let snap_ref = format!("{}/{}@{sid}", rbd.pool, rbd.image);
+        let out = Command::new("rbd").args(["snap", "rollback", "--no-progress", &snap_ref]).output().map_err(|e| format!("rbd rollback failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let _ = rbd_ensure_mapped(&rbd.pool, &rbd.image);
+        return Ok(format!("Rolled back CT '{clean}' to RBD snapshot '{sid}'"));
+    }
     if let Some(lvm) = read_ct_lvm_marker(&clean) {
         let snap_spec = format!("{}/{}_snap_{sid}", lvm.vg, lvm.lv);
         let out = Command::new("lvconvert")
@@ -4906,6 +5196,13 @@ mod tests {
         );
         assert!(parse_ct_lvm_marker("# cero-lvmthin: cerove/data:vm-100-disk-0\n").is_none());
         assert!(parse_ct_lvm_marker("# cero-lvmthin: cerove/data:../root\n").is_none());
+        assert_eq!(
+            parse_ct_rbd_marker("lxc.uts.name = web\n# cero-rbd: labpool/ct-501-disk-0\n"),
+            Some(CtRbdRef { pool: "labpool".into(), image: "ct-501-disk-0".into() })
+        );
+        assert!(parse_ct_rbd_marker("# cero-rbd: labpool/vm-100-disk-0\n").is_none());
+        let cleaned = rewrite_cloned_ct_config("# cero-rbd: labpool/ct-501-disk-0\nlxc.uts.name = web\n", "web2", 502, Some("lxc.rootfs.path = /dev/rbd/labpool/ct-502-disk-0"), &[]);
+        assert!(!cleaned.contains("# cero-rbd:"));
     }
 
     #[test]

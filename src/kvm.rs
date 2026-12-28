@@ -2053,7 +2053,7 @@ pub fn next_vm_id(existing: &[VmView]) -> u32 {
         .unwrap_or_else(|| max_id.max(99) + 1)
 }
 
-fn allocate_vnc_port(id: u32) -> u16 {
+pub(crate) fn allocate_vnc_port(id: u32) -> u16 {
     let used: std::collections::HashSet<u16> = list_vms()
         .unwrap_or_default()
         .into_iter()

@@ -1678,6 +1678,69 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             }
         }
     }
+    let rbd_ref = crate::lxc::read_ct_rbd_marker(&clean);
+    if let Some(ref rbd) = rbd_ref {
+        let spec = format!("{}/{}", rbd.pool, rbd.image);
+        let chk = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("rbd info '{spec}' >/dev/null"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote RBD check failed: {e}"))?;
+        if !chk.status.success() {
+            return Err(format!("Target node '{target_node}' cannot access shared RBD image '{spec}'"));
+        }
+        let _ = tokio::process::Command::new("lxc-stop").args(["-n", &clean, "-t", "10"]).status().await;
+        crate::lxc::rbd_unmap_if_mapped(&rbd.pool, &rbd.image);
+        let sync = tokio::process::Command::new("rsync")
+            .args([
+                "-aHAX", "--numeric-ids",
+                "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                &ct_dir, &format!("root@{host}:/var/lib/lxc/{clean}/"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("rsync config failed: {e}"))?;
+        if !sync.status.success() {
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(String::from_utf8_lossy(&sync.stderr).trim().to_string());
+        }
+        if restart_on_target && was_running {
+            let st_out = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("(test -e '/dev/rbd/{spec}' || rbd map '{spec}') && lxc-start -n '{clean}' -d"),
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("ssh rbd map/lxc-start on {target_node} failed: {e}"))?;
+            if !st_out.status.success() {
+                let _ = crate::lxc::container_action(&clean, "start");
+                return Err(format!("Target RBD CT start failed on {target_node}: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
+            }
+        }
+        // Shared RBD image stays intact; delete only source node config dir.
+        let _ = fs::remove_dir_all(format!("/var/lib/lxc/{clean}"));
+        let _ = fs::remove_dir_all(format!("/var/lib/cero-ve/snapshots/ct-{clean}"));
+        if let Some(ref c) = ct_info {
+            let mut ha_list = list_ha_resources();
+            if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == c.ctid && r.resource_type == "ct") {
+                ent.owner_node = target_node.to_string();
+                let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+                push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
+            }
+        }
+        return Ok(format!("Shared RBD CT '{clean}' ({spec}) moved zero-copy to {target_node} ({host})"));
+    }
     let lvm_ref = crate::lxc::read_ct_lvm_marker(&clean);
     let zfs_ref: Option<(String, String)> = if lvm_ref.is_none() {
         ct_info.as_ref().and_then(|c| {
@@ -1959,6 +2022,330 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         }
     }
     Ok(format!("CT '{clean}' ({} volume(s)) migrated to {target_node} ({host})", raw_vols.len() + usize::from(lvm_ref.is_some() || zfs_ref.is_some()) + 1))
+}
+
+/// Stream a full cross-node CT clone directly to target peer without staging a second full local disk copy.
+/// Returns Ok(None) for dir/raw backends so caller can fall back to local clone + migrate.
+pub async fn stream_clone_ct_to_peer(
+    src_name: &str,
+    dst_name: &str,
+    target_id: Option<u32>,
+    target_node: &str,
+) -> Result<Option<String>, String> {
+    let s = sanitize_tag(src_name)?;
+    let d = sanitize_tag(dst_name)?;
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = state
+        .nodes
+        .iter()
+        .find(|n| n.name == target_node)
+        .ok_or_else(|| format!("Target node '{target_node}' not found in cluster"))?;
+    let host = extract_host(&peer.endpoint);
+    if host.is_empty() || is_loopback_host(&host) {
+        return Err(format!("Invalid remote endpoint '{host}' for '{target_node}'"));
+    }
+    let raw_cfg = fs::read_to_string(format!("/var/lib/lxc/{s}/config"))
+        .map_err(|e| format!("Source CT '{s}' config not readable: {e}"))?;
+    let new_id = if let Some(cid) = target_id {
+        if let Some(owner) = crate::kvm::guest_id_in_use(cid) {
+            return Err(format!("Guest ID {cid} is already used by {owner}"));
+        }
+        cid
+    } else {
+        crate::kvm::next_vm_id(&list_vms().unwrap_or_default())
+    };
+    let is_running = crate::lxc::find_ct_pid(&s).is_some();
+
+    if let Some(rbd) = crate::lxc::read_ct_rbd_marker(&s) {
+        let new_img = format!("ct-{new_id}-disk-0");
+        let src_spec = format!("{}/{}", rbd.pool, rbd.image);
+        let dst_spec = format!("{}/{}", rbd.pool, new_img);
+        let snap_ref = format!("{src_spec}@xcln_{new_id}");
+        let s_out = {
+            let _freeze = if is_running { Some(crate::lxc::CtFreezeGuard::freeze(&s)?) } else { None };
+            std::process::Command::new("rbd").args(["snap", "create", &snap_ref]).output().map_err(|e| e.to_string())
+        }?;
+        if !s_out.status.success() {
+            return Err(String::from_utf8_lossy(&s_out.stderr).trim().to_string());
+        }
+        let cp = std::process::Command::new("rbd").args(["cp", "--no-progress", &snap_ref, &dst_spec]).output().map_err(|e| e.to_string());
+        let _ = std::process::Command::new("rbd").args(["snap", "rm", &snap_ref]).status();
+        let cp_out = cp?;
+        if !cp_out.status.success() {
+            let _ = std::process::Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+            return Err(String::from_utf8_lossy(&cp_out.stderr).trim().to_string());
+        }
+        let dev = crate::lxc::rbd_dev_path(&rbd.pool, &new_img);
+        let mut cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = {dev}")), &[]);
+        cfg_text.push_str(&format!("\n# cero-rbd: {dst_spec}\n"));
+        let mut child = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config' && (test -e '{dev}' || rbd map '{dst_spec}')"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("ssh write remote RBD CT config failed: {e}"))?;
+        if let Some(mut sin) = child.stdin.take() {
+            sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
+        }
+        if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+            let _ = std::process::Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+            return Err(format!("Failed writing RBD CT config on '{target_node}'"));
+        }
+        return Ok(Some(format!("Direct-cloned RBD CT '{s}' -> '{d}' (ID {new_id}, {dst_spec}) on {target_node}")));
+    }
+
+    if let Some(lvm) = crate::lxc::read_ct_lvm_marker(&s) {
+        let src_dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let (sz_b, _) = crate::lxc::query_lvm_lv_bytes_pct(&src_dev)
+            .ok_or_else(|| format!("Source LVM volume '{src_dev}' not found"))?;
+        let sz_mb = sz_b.div_ceil(1024 * 1024).max(16);
+        let pool_spec = format!("{}/{}", lvm.vg, lvm.thin);
+        let new_lv = format!("ct-{new_id}-disk-0");
+        let dst_dev = format!("/dev/{}/{}", lvm.vg, new_lv);
+        let chk = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvs --noheadings --nosuffix -o data_percent '{pool_spec}'"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote lvmthin check failed: {e}"))?;
+        if !chk.status.success() {
+            return Err(format!("Target node '{target_node}' does not have LVM-Thin pool '{pool_spec}'"));
+        }
+        let pct = String::from_utf8_lossy(&chk.stdout).trim().parse::<f64>().unwrap_or(0.0);
+        if pct >= 98.0 {
+            return Err(format!("Target LVM-Thin pool '{pool_spec}' on '{target_node}' is {pct:.1}% full"));
+        }
+        let snap_lv = format!("{}_xcln_{new_id}", lvm.lv);
+        let snap_dev = format!("/dev/{}/{snap_lv}", lvm.vg);
+        let s_out = {
+            let _freeze = if is_running { Some(crate::lxc::CtFreezeGuard::freeze(&s)?) } else { None };
+            std::process::Command::new("lvcreate").args(["-s", "-n", &snap_lv, &src_dev]).output().map_err(|e| e.to_string())
+        }?;
+        if !s_out.status.success() {
+            return Err(String::from_utf8_lossy(&s_out.stderr).trim().to_string());
+        }
+        let _ = std::process::Command::new("lvchange").args(["-ay", "-K", &snap_dev]).status();
+        let cr = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvremove -f '{dst_dev}' >/dev/null 2>&1 || true; lvcreate -V {sz_mb}M -T '{pool_spec}' -n '{new_lv}'"),
+            ])
+            .output()
+            .await;
+        if !matches!(cr, Ok(ref o) if o.status.success()) {
+            let _ = std::process::Command::new("lvremove").args(["-f", &snap_dev]).status();
+            return Err(format!("Remote lvcreate failed on '{target_node}'"));
+        }
+        let stream_cmd = format!(
+            "set -o pipefail; dd if='{snap_dev}' bs=4M status=none | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | dd of='{dst_dev}' bs=4M conv=sparse status=none && sync\""
+        );
+        let st = tokio::process::Command::new("bash").args(["-c", &stream_cmd]).output().await;
+        let _ = std::process::Command::new("lvremove").args(["-f", &snap_dev]).status();
+        let st_out = st.map_err(|e| format!("lvmthin stream clone failed: {e}"))?;
+        if !st_out.status.success() {
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
+            return Err(format!("Direct lvmthin clone stream failed: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
+        }
+        let mut cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = {dst_dev}")), &[]);
+        cfg_text.push_str(&format!("\n# cero-lvmthin: {pool_spec}:{new_lv}\n"));
+        let mut child = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config'"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(mut sin) = child.stdin.take() {
+            sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
+        }
+        if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
+            return Err(format!("Failed writing lvmthin CT config on '{target_node}'"));
+        }
+        return Ok(Some(format!("Direct-streamed lvmthin CT '{s}' -> '{d}' (ID {new_id}, {dst_dev}) to {target_node}")));
+    }
+
+    let ct_info = crate::lxc::list_containers().unwrap_or_default().into_iter().find(|c| c.name == s);
+    if let Some(ref c) = ct_info {
+        if !c.rootfs_path.ends_with(".raw") {
+            if let Some(src_ds) = crate::lxc::zfs_dataset_for_mountpoint(&c.rootfs_path) {
+                if let Some(pool) = src_ds.split('/').next() {
+                    let chk = tokio::process::Command::new("ssh")
+                        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("zpool list -H -o name '{pool}'")])
+                        .output()
+                        .await
+                        .map_err(|e| format!("Remote ZFS pool check failed: {e}"))?;
+                    if !chk.status.success() {
+                        return Err(format!("Target node '{target_node}' does not have ZFS pool '{pool}'"));
+                    }
+                    let dst_ds = format!("{pool}/subvol-{new_id}-disk-0");
+                    let snap = format!("{src_ds}@cero-xcln-{new_id}");
+                    let mk = {
+                        let _freeze = if is_running { Some(crate::lxc::CtFreezeGuard::freeze(&s)?) } else { None };
+                        std::process::Command::new("zfs").args(["snapshot", &snap]).output().map_err(|e| e.to_string())
+                    }?;
+                    if !mk.status.success() {
+                        return Err(String::from_utf8_lossy(&mk.stderr).trim().to_string());
+                    }
+                    let send_cmd = format!(
+                        "set -o pipefail; zfs send '{snap}' | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | zfs receive -F '{dst_ds}' && zfs destroy '{dst_ds}@cero-xcln-{new_id}'\""
+                    );
+                    let st = tokio::process::Command::new("bash").args(["-c", &send_cmd]).output().await;
+                    let _ = std::process::Command::new("zfs").args(["destroy", &snap]).status();
+                    let st_out = st.map_err(|e| e.to_string())?;
+                    if !st_out.status.success() {
+                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
+                        return Err(format!("Direct ZFS clone stream failed: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
+                    }
+                    let cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = dir:/{dst_ds}")), &[]);
+                    let mut child = tokio::process::Command::new("ssh")
+                        .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config'")])
+                        .stdin(std::process::Stdio::piped())
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
+                    if let Some(mut sin) = child.stdin.take() {
+                        sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
+                    }
+                    if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
+                        return Err(format!("Failed writing ZFS CT config on '{target_node}'"));
+                    }
+                    return Ok(Some(format!("Direct-streamed ZFS CT '{s}' -> '{d}' (ID {new_id}, {dst_ds}) to {target_node}")));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Stream a stopped dir-backed qcow2 VM clone directly to target peer without local disk duplication.
+/// Returns Ok(None) for running VMs or block volumes so caller falls back to clone + migrate.
+pub async fn stream_clone_vm_to_peer(
+    source_id: u32,
+    new_name: &str,
+    target_id: Option<u32>,
+    target_storage: Option<&str>,
+    target_node: &str,
+) -> Result<Option<(crate::kvm::VmView, String)>, String> {
+    let src = crate::kvm::get_vm_config(source_id)?;
+    if crate::kvm::read_running_pid(source_id).is_some() || !src.volume_uri.is_empty() {
+        return Ok(None);
+    }
+    if src.extra_disk_meta.iter().any(|m| !m.volume_uri.is_empty()) {
+        return Ok(None);
+    }
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = state
+        .nodes
+        .iter()
+        .find(|n| n.name == target_node)
+        .ok_or_else(|| format!("Target node '{target_node}' not found in cluster"))?;
+    let host = extract_host(&peer.endpoint);
+    if host.is_empty() || is_loopback_host(&host) {
+        return Err(format!("Invalid remote endpoint '{host}' for '{target_node}'"));
+    }
+    let dst_storage = target_storage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_tag)
+        .transpose()?
+        .unwrap_or_else(|| src.storage.clone());
+    if crate::storage_pools::list_pools().iter().any(|p| p.id == dst_storage && matches!(p.kind.as_str(), "lvmthin" | "rbd")) {
+        return Ok(None);
+    }
+    let new_id = if let Some(cid) = target_id {
+        if let Some(owner) = crate::kvm::guest_id_in_use(cid) {
+            return Err(format!("Guest ID {cid} is already used by {owner}"));
+        }
+        cid
+    } else {
+        crate::kvm::next_vm_id(&list_vms().unwrap_or_default())
+    };
+    let src_disk = crate::kvm::vm_disk_path_for(source_id, &src.storage);
+    if !src_disk.exists() {
+        return Err(format!("Source disk for VM {source_id} not found"));
+    }
+    let dst_disk = crate::kvm::vm_disk_path_for(new_id, &dst_storage);
+    let mut remote_files: Vec<String> = Vec::new();
+    let mut stream_pairs = vec![(src_disk, dst_disk)];
+    let mut new_meta = Vec::new();
+    for (idx, _sz) in src.extra_disks.iter().enumerate() {
+        let (st_i, bus_i) = crate::kvm::extra_disk_storage_and_bus(&src, idx);
+        let ed_dst_st = target_storage.map(str::trim).filter(|s| !s.is_empty()).and_then(|s| sanitize_tag(s).ok()).unwrap_or(st_i.clone());
+        let src_e = crate::kvm::vm_extra_disk_path_for(source_id, idx + 1, &st_i);
+        if src_e.exists() {
+            stream_pairs.push((src_e, crate::kvm::vm_extra_disk_path_for(new_id, idx + 1, &ed_dst_st)));
+        }
+        let base_meta = src.extra_disk_meta.get(idx).cloned().unwrap_or_default();
+        new_meta.push(crate::kvm::ExtraDiskMeta { storage: ed_dst_st, bus: bus_i, volume_uri: String::new(), ..base_meta });
+    }
+    for (sp, dp) in &stream_pairs {
+        let dst_s = dp.to_string_lossy().to_string();
+        let parent = dp.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/var/lib/cero-ve/images".into());
+        let cmd = format!(
+            "set -o pipefail; zstd -1 -T0 -c '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"mkdir -p '{}' && zstd -dc > '{}'\"",
+            sp.to_string_lossy().replace('\'', "'\\''"),
+            parent.replace('\'', "'\\''"),
+            dst_s.replace('\'', "'\\''")
+        );
+        let out = tokio::process::Command::new("bash").args(["-c", &cmd]).output().await.map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            for rf in &remote_files {
+                let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
+            }
+            return Err(format!("Direct VM disk stream failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        remote_files.push(dst_s);
+    }
+    let mut cloned = src.clone();
+    cloned.id = new_id;
+    cloned.name = if new_name.trim().is_empty() { format!("{}-clone", src.name) } else { new_name.trim().to_string() };
+    cloned.storage = dst_storage;
+    cloned.volume_uri = String::new();
+    cloned.extra_disk_meta = new_meta;
+    cloned.is_template = false;
+    cloned.hibernated = false;
+    cloned.protection = false;
+    cloned.vnc_port = crate::kvm::allocate_vnc_port(new_id);
+    cloned.mac_addr = crate::kvm::default_mac_for_id(new_id, 0);
+    let json_txt = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
+    let mut child = tokio::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("mkdir -p /var/lib/cero-ve/vms && cat > /var/lib/cero-ve/vms/{new_id}.json")])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(json_txt.as_bytes()).await.map_err(|e| e.to_string())?;
+    }
+    if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+        for rf in &remote_files {
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
+        }
+        return Err(format!("Failed writing VM config on '{target_node}'"));
+    }
+    let msg = format!("Direct-streamed VM {source_id} -> {new_id} ({} disk(s)) to {target_node}", remote_files.len());
+    let view = crate::kvm::VmView {
+        config: cloned,
+        status: "stopped".into(),
+        pid: None,
+        mem_used_bytes: 0,
+        cpu_usage_usec: 0,
+        disk_io_bytes: 0,
+        net_bytes: 0,
+        disk_used_bytes: 0,
+        uptime_secs: 0,
+        guest_ips: Vec::new(),
+    };
+    Ok(Some((view, msg)))
 }
 
 fn extract_host(endpoint: &str) -> String {

@@ -56,7 +56,8 @@ use cero_core::cluster::{
     get_ha_maintenance, get_watchdog_cfg, is_quorum_gated_mutation, list_ha_affinity,
     list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer,
     proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload, remove_cluster_node,
-    save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance, sync_cluster_configs,
+    save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance, stream_clone_ct_to_peer,
+    stream_clone_vm_to_peer, sync_cluster_configs,
     upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, ClusterPeerOverview,
     CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest, UpsertHaAffinityRequest,
     UpsertHaGroupRequest, UpsertHaRequest,
@@ -2867,24 +2868,40 @@ async fn api_clone_ct(State(state): State<AppState>, headers: HeaderMap, Path(na
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Target node '{tgt}' not found in cluster") }))).into_response();
         }
     }
-    let src_c = name.clone();
-    let dst_c = req.name.clone();
-    let tid = req.target_id;
-    let tst = req.target_storage.clone();
-    let linked = req.linked;
-    // shortcut: cross-node clone stages a full local clone before migrate_ct_to_peer; stream directly if source disk exceeds local headroom.
-    let res = tokio::task::spawn_blocking(move || clone_container_full_opts(&src_c, &dst_c, tid, tst.as_deref(), linked))
-        .await
-        .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")));
-    let final_res = match (res, remote_target) {
-        (Ok(local_msg), Some(tgt)) => match migrate_ct_to_peer(&req.name, &tgt, false).await {
-            Ok(mig_msg) => Ok(format!("{local_msg}; {mig_msg}")),
-            Err(e) => {
-                let _ = container_action(&req.name, "destroy");
-                Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+    let final_res = if let Some(ref tgt) = remote_target {
+        match stream_clone_ct_to_peer(&name, &req.name, req.target_id, tgt).await {
+            Ok(Some(msg)) => Ok(msg),
+            Err(e) => Err(e),
+            Ok(None) => {
+                let src_c = name.clone();
+                let dst_c = req.name.clone();
+                let tid = req.target_id;
+                let tst = req.target_storage.clone();
+                let linked = req.linked;
+                match tokio::task::spawn_blocking(move || clone_container_full_opts(&src_c, &dst_c, tid, tst.as_deref(), linked))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")))
+                {
+                    Ok(local_msg) => match migrate_ct_to_peer(&req.name, tgt, false).await {
+                        Ok(mig_msg) => Ok(format!("{local_msg}; {mig_msg}")),
+                        Err(e) => {
+                            let _ = container_action(&req.name, "destroy");
+                            Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
             }
-        },
-        (other, _) => other,
+        }
+    } else {
+        let src_c = name.clone();
+        let dst_c = req.name.clone();
+        let tid = req.target_id;
+        let tst = req.target_storage.clone();
+        let linked = req.linked;
+        tokio::task::spawn_blocking(move || clone_container_full_opts(&src_c, &dst_c, tid, tst.as_deref(), linked))
+            .await
+            .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")))
     };
     state.tasks.record_instant("ct-clone", &format!("{name}->{}", req.name), &final_res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     match final_res {
@@ -3588,27 +3605,45 @@ async fn api_clone_vm(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Target node '{tgt}' not found in cluster") }))).into_response();
         }
     }
-    // shortcut: cross-node clone stages a full local clone before migrate_vm_to_peer; stream directly if source disk exceeds local headroom.
-    let res = if !linked && read_running_pid(id).is_some() {
-        clone_vm_online_opts(id, &req.name, req.target_id, req.target_storage.as_deref()).await
-    } else {
-        let name = req.name.clone();
-        let tid = req.target_id;
-        let tst = req.target_storage.clone();
-        tokio::task::spawn_blocking(move || clone_vm_full_opts(id, &name, tid, linked, tst.as_deref()))
-            .await
-            .unwrap_or_else(|e| Err(format!("vm-clone task panicked: {e}")))
-    };
-    let final_res = match (res, remote_target) {
-        (Ok(vm), Some(tgt)) => match migrate_vm_to_peer(vm.config.id, &tgt, false).await {
-            Ok(mig_msg) => Ok((vm, Some(tgt), Some(mig_msg))),
-            Err(e) => {
-                let _ = delete_vm(vm.config.id);
-                Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+    let final_res = if let Some(ref tgt) = remote_target {
+        match stream_clone_vm_to_peer(id, &req.name, req.target_id, req.target_storage.as_deref(), tgt).await {
+            Ok(Some((vm, msg))) => Ok((vm, Some(tgt.clone()), Some(msg))),
+            Err(e) => Err(e),
+            Ok(None) => {
+                let res = if !linked && read_running_pid(id).is_some() {
+                    clone_vm_online_opts(id, &req.name, req.target_id, req.target_storage.as_deref()).await
+                } else {
+                    let name = req.name.clone();
+                    let tid = req.target_id;
+                    let tst = req.target_storage.clone();
+                    tokio::task::spawn_blocking(move || clone_vm_full_opts(id, &name, tid, linked, tst.as_deref()))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("vm-clone task panicked: {e}")))
+                };
+                match res {
+                    Ok(vm) => match migrate_vm_to_peer(vm.config.id, tgt, false).await {
+                        Ok(mig_msg) => Ok((vm, Some(tgt.clone()), Some(mig_msg))),
+                        Err(e) => {
+                            let _ = delete_vm(vm.config.id);
+                            Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
             }
-        },
-        (Ok(vm), None) => Ok((vm, None, None)),
-        (Err(e), _) => Err(e),
+        }
+    } else {
+        let res = if !linked && read_running_pid(id).is_some() {
+            clone_vm_online_opts(id, &req.name, req.target_id, req.target_storage.as_deref()).await
+        } else {
+            let name = req.name.clone();
+            let tid = req.target_id;
+            let tst = req.target_storage.clone();
+            tokio::task::spawn_blocking(move || clone_vm_full_opts(id, &name, tid, linked, tst.as_deref()))
+                .await
+                .unwrap_or_else(|e| Err(format!("vm-clone task panicked: {e}")))
+        };
+        res.map(|vm| (vm, None, None))
     };
     state
         .tasks
