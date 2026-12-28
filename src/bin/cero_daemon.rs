@@ -12,10 +12,11 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Multipart, Path, Query, State,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
-        IntoResponse,
+        IntoResponse, Response,
     },
     routing::{delete, get, post, put},
     Json, Router,
@@ -50,14 +51,15 @@ use cero_core::backup::{
     RemoteBackupConfig, RestoreOptions,
 };
 use cero_core::cluster::{
-    add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
-    evacuate_node_ha_guests, fetch_cluster_peers, get_ha_maintenance, get_watchdog_cfg,
-    list_ha_affinity, list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer,
-    migrate_vm_to_peer, proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload,
-    remove_cluster_node, save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance,
-    sync_cluster_configs, upsert_ha_affinity, upsert_ha_group, upsert_ha_resource,
-    ClusterPeerOverview, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest,
-    UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
+    add_cluster_node, cluster_config_state, create_cluster, delete_ha_affinity, delete_ha_group,
+    delete_ha_resource, ensure_cluster_write_quorum, evacuate_node_ha_guests, fetch_cluster_peers,
+    get_ha_maintenance, get_watchdog_cfg, is_quorum_gated_mutation, list_ha_affinity,
+    list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer,
+    proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload, remove_cluster_node,
+    save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance, sync_cluster_configs,
+    upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, ClusterPeerOverview,
+    CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest, UpsertHaAffinityRequest,
+    UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::esxi::{
     delete_esxi_source, import_esxi_vm, list_esxi_sources, list_esxi_vms, upsert_esxi_source,
@@ -845,6 +847,7 @@ async fn main() {
         .route("/api/v1/storage/volumes/{name}", delete(api_delete_orphan_volume))
         .route("/api/v1/storage/snippets", get(api_list_snippets).post(api_save_snippet))
         .route("/api/v1/storage/snippets/{name}", get(api_read_snippet).delete(api_delete_snippet))
+        .layer(middleware::from_fn(quorum_write_gate_mw))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
@@ -4419,9 +4422,25 @@ async fn api_ceph_osd(
     }
 }
 
+async fn quorum_write_gate_mw(req: Request<Body>, next: Next) -> Response {
+    if is_quorum_gated_mutation(req.method().as_str(), req.uri().path()) {
+        let check = tokio::task::spawn_blocking(ensure_cluster_write_quorum)
+            .await
+            .unwrap_or_else(|e| Err(format!("Quorum gate task failed: {e}")));
+        if let Err(msg) = check {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": msg, "code": "CLUSTER_NOT_QUORATE", "config_mode": "ro" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
 async fn api_quorum_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": quorum_status() })).into_response()
+    Json(json!({ "data": quorum_status(), "config": cluster_config_state() })).into_response()
 }
 
 async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

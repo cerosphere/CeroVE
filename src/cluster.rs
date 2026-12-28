@@ -327,6 +327,167 @@ fn detect_primary_endpoint(requested: Option<&str>, peer_hosts: &[String]) -> St
     "https://127.0.0.1:8006".into()
 }
 
+const QUORUM_CACHE_FILE: &str = "/run/cero-ve/quorum-state.json";
+const CLUSTER_MANIFEST_FILE: &str = "/etc/cero-ve/cluster-manifest.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfigState {
+    pub config_version: u64,
+    pub config_mode: String, // "rw" | "ro"
+    pub quorate: bool,
+    pub total_nodes: usize,
+    pub expected_votes: usize,
+    pub manifest_sha256_count: usize,
+    pub read_only_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfigManifest {
+    pub version: u64,
+    pub generated_at: u64,
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// Returns true for HTTP mutations that modify cluster/guest config and must hold quorum.
+pub fn is_quorum_gated_mutation(method: &str, path: &str) -> bool {
+    if !path.starts_with("/api/v1/") {
+        return false;
+    }
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return false;
+    }
+    // Keep auth, cluster/Corosync recovery, NIC repair, local NAS files, and emergency guest stop unlocked.
+    if path.starts_with("/api/v1/auth/")
+        || path.starts_with("/api/v1/files/")
+        || path.starts_with("/api/v1/cluster/nodes/")
+        || path.starts_with("/api/v1/cluster/proxy")
+        || path.starts_with("/api/v1/system/network")
+        || matches!(
+            path,
+            "/api/v1/cluster/corosync-init"
+                | "/api/v1/cluster/sync"
+                | "/api/v1/cluster/create"
+                | "/api/v1/cluster/join"
+                | "/api/v1/ha/watchdog"
+        )
+    {
+        return false;
+    }
+    if (path.starts_with("/api/v1/vms/") || path.starts_with("/api/v1/containers/"))
+        && (path.ends_with("/stop") || path.ends_with("/shutdown"))
+    {
+        return false;
+    }
+    true
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for b in digest.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn build_config_manifest(version: u64, paths: &[(&str, &str)]) -> ClusterConfigManifest {
+    let mut files = std::collections::BTreeMap::new();
+    for (src, dst) in paths {
+        if let Ok(bytes) = fs::read(src) {
+            files.insert((*dst).to_string(), sha256_hex_bytes(&bytes));
+        }
+    }
+    let generated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ClusterConfigManifest { version, generated_at, files }
+}
+
+fn write_quorum_cache(quorate: bool, total_nodes: usize, expected_votes: usize) {
+    let _ = fs::create_dir_all("/run/cero-ve");
+    let body = serde_json::json!({
+        "quorate": quorate,
+        "total_nodes": total_nodes,
+        "expected_votes": expected_votes,
+        "updated_at": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    });
+    let _ = atomic_write_file(Path::new(QUORUM_CACHE_FILE), body.to_string().as_bytes());
+}
+
+pub fn cluster_config_state() -> ClusterConfigState {
+    let config_version: u64 = fs::read_to_string("/etc/cero-ve/cluster.version")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let manifest_sha256_count = fs::read_to_string(CLUSTER_MANIFEST_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ClusterConfigManifest>(&s).ok())
+        .map(|m| m.files.len())
+        .unwrap_or(0);
+    let total_nodes = load_cluster().map(|c| c.nodes.len()).unwrap_or(0);
+    if total_nodes <= 1 {
+        return ClusterConfigState {
+            config_version,
+            config_mode: "rw".into(),
+            quorate: true,
+            total_nodes,
+            expected_votes: total_nodes,
+            manifest_sha256_count,
+            read_only_reason: String::new(),
+        };
+    }
+    let qs = crate::enterprise::quorum_status();
+    let (quorate, reason) = if qs.corosync_installed && qs.expected_votes >= total_nodes {
+        (
+            qs.quorate,
+            if qs.quorate {
+                String::new()
+            } else {
+                format!(
+                    "Corosync quorum lost (expected {total_nodes} nodes); config store locked read-only"
+                )
+            },
+        )
+    } else {
+        // Fallback to HA watchdog heartbeat quorum cache when Corosync is not initialized for this cluster.
+        let cached = fs::read_to_string(QUORUM_CACHE_FILE)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("quorate").and_then(|x| x.as_bool()))
+            .unwrap_or(true);
+        (
+            cached,
+            if cached {
+                String::new()
+            } else {
+                "Cluster majority heartbeat lost; config store locked read-only".into()
+            },
+        )
+    };
+    ClusterConfigState {
+        config_version,
+        config_mode: if quorate { "rw".into() } else { "ro".into() },
+        quorate,
+        total_nodes,
+        expected_votes: qs.expected_votes,
+        manifest_sha256_count,
+        read_only_reason: reason,
+    }
+}
+
+pub fn ensure_cluster_write_quorum() -> Result<(), String> {
+    let st = cluster_config_state();
+    if st.quorate {
+        Ok(())
+    } else {
+        Err(format!(
+            "Cluster is not quorate (read-only mode): {}",
+            st.read_only_reason
+        ))
+    }
+}
+
 fn evaluate_cluster_quorum(
     total_nodes: usize,
     reachable_peers: usize,
@@ -650,6 +811,7 @@ pub async fn run_ha_watchdog() {
     let mut restart_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut relocate_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut wdt_fd: Option<fs::File> = None;
+    let mut prev_reachable: usize = 0;
     loop {
         interval.tick().await;
         let _ = tokio::task::spawn_blocking(crate::storage_pools::ensure_remote_pools_mounted).await;
@@ -726,6 +888,11 @@ pub async fn run_ha_watchdog() {
                     qs.quorate,
                     qs.expected_votes,
                 );
+                write_quorum_cache(has_quorum, cl.nodes.len(), qs.expected_votes);
+                if has_quorum && reachable_peers > prev_reachable && prev_reachable > 0 {
+                    let _ = sync_cluster_configs().await;
+                }
+                prev_reachable = reachable_peers;
                 if has_quorum {
                     // Automatic primary promotion if primary is fenced and this node is first surviving member
                     if let Some(prim) = cl.nodes.iter().find(|n| n.role == "primary").map(|n| n.name.clone()) {
@@ -2400,6 +2567,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
     if !is_primary {
         return Ok(0);
     }
+    ensure_cluster_write_quorum()?;
     let _ = tokio::task::spawn_blocking(crate::storage_pools::ensure_remote_pools_mounted).await;
     let peer_hosts: Vec<String> = state
         .nodes
@@ -2505,9 +2673,12 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/metric-server.json", "/etc/cero-ve/metric-server.json"),
         ("/etc/cero-ve/replication.json", "/etc/cero-ve/replication.json"),
         ("/var/lib/cero-ve/datacenter.json", "/var/lib/cero-ve/datacenter.json"),
-        ("/etc/cero-ve/cluster.version", "/etc/cero-ve/cluster.version"),
         ("/etc/corosync/corosync.conf", "/etc/corosync/corosync.conf"),
         ("/etc/corosync/authkey", "/etc/corosync/authkey"),
+    ];
+    let version_files = [
+        ("/etc/cero-ve/cluster.version", "/etc/cero-ve/cluster.version"),
+        (CLUSTER_MANIFEST_FILE, CLUSTER_MANIFEST_FILE),
     ];
     let ha_cfg_dir = ha_config_cache_dir();
     let _ = fs::create_dir_all(&ha_cfg_dir);
@@ -2591,6 +2762,16 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
             }
         }
     }
+    let manifest_refs: Vec<(&str, &str)> = sync_files
+        .iter()
+        .copied()
+        .chain(dynamic_sync.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .collect();
+    let manifest = build_config_manifest(local_ver, &manifest_refs);
+    let _ = atomic_write_file(
+        Path::new(CLUSTER_MANIFEST_FILE),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes(),
+    );
     let _has_corosync_sync = Path::new("/etc/corosync/corosync.conf").exists() || Path::new("/etc/corosync/authkey").exists();
     let mut synced = 0usize;
     for node in state.nodes.iter().filter(|n| n.role != "primary") {
@@ -2615,8 +2796,10 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
             }
         }
         let mut mv_cmds: Vec<String> = Vec::new();
-        let mut node_ok = false;
-        for (src, dst) in sync_files.iter().map(|(a, b)| (*a, *b)).chain(dynamic_sync.iter().map(|(a, b)| (a.as_str(), b.as_str()))) {
+        let mut coro_check_cmds: Vec<String> = Vec::new();
+        let mut all_ok = true;
+        let mut any_sent = false;
+        for (src, dst) in manifest_refs.iter().copied() {
             if !Path::new(src).exists() {
                 continue;
             }
@@ -2635,14 +2818,50 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
-                mv_cmds.push(format!("mv -f '{tmp_dst}' '{dst}'"));
-                node_ok = true;
+                if dst == "/etc/corosync/corosync.conf" || dst == "/etc/corosync/authkey" {
+                    // Only restart Corosync when its config or authkey bytes actually changed to avoid quorum flaps.
+                    coro_check_cmds.push(format!("if ! cmp -s '{tmp_dst}' '{dst}' 2>/dev/null; then coro_changed=1; fi; mv -f '{tmp_dst}' '{dst}'"));
+                } else {
+                    mv_cmds.push(format!("mv -f '{tmp_dst}' '{dst}'"));
+                }
+                any_sent = true;
+            } else {
+                all_ok = false;
             }
         }
-        if node_ok {
-            let mv_line = mv_cmds.join(" && ");
+        // Only stamp cluster.version and SHA-256 manifest on peer when every config file transferred cleanly.
+        if all_ok && any_sent {
+            for (src, dst) in version_files {
+                if !Path::new(src).exists() {
+                    continue;
+                }
+                let tmp_dst = format!("{dst}.cero-tmp");
+                let ok = tokio::process::Command::new("scp")
+                    .args([
+                        "-p",
+                        "-o", "BatchMode=yes",
+                        "-o", "ConnectTimeout=5",
+                        "-o", "StrictHostKeyChecking=accept-new",
+                        src,
+                        &format!("root@{host}:{tmp_dst}"),
+                    ])
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    mv_cmds.push(format!("mv -f '{tmp_dst}' '{dst}'"));
+                }
+            }
+        }
+        if any_sent {
+            let mut all_cmds = Vec::with_capacity(mv_cmds.len() + coro_check_cmds.len() + 1);
+            all_cmds.push("coro_changed=0".to_string());
+            all_cmds.extend(coro_check_cmds);
+            all_cmds.extend(mv_cmds);
+            let mv_line = all_cmds.join("; ");
             let reload_coro = if _has_corosync_sync {
-                "systemctl enable corosync >/dev/null 2>&1 || true; systemctl reload-or-restart corosync >/dev/null 2>&1 || true;"
+                "if [ \"$coro_changed\" = 1 ]; then systemctl enable corosync >/dev/null 2>&1 || true; systemctl reload-or-restart corosync >/dev/null 2>&1 || true; fi;"
             } else {
                 ""
             };
@@ -2652,11 +2871,13 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
                     &format!("root@{host}"),
-                    &format!("{mv_line}; chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
+                    &format!("{mv_line}; chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred 2>/dev/null || true; chmod 400 /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
                 ])
                 .status()
                 .await;
-            synced += 1;
+            if all_ok {
+                synced += 1;
+            }
         }
     }
     Ok(synced)
@@ -2715,6 +2936,28 @@ mod tests {
         // Default single-node Debian corosync.conf must not grant quorum to an isolated member of a 3-node cluster.
         assert!(!evaluate_cluster_quorum(3, 0, true, true, 1));
         assert!(evaluate_cluster_quorum(3, 1, true, true, 1));
+    }
+
+    #[test]
+    fn gates_quorum_mutations_and_hashes_manifest() {
+        assert!(!is_quorum_gated_mutation("GET", "/api/v1/ha"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/auth/login"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/cluster/corosync-init"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/cluster/sync"));
+        assert!(!is_quorum_gated_mutation("PUT", "/api/v1/ha/watchdog"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/vms/101/stop"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/containers/web/shutdown"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/files/mkdir"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/ha"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/users"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/vms"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/containers"));
+        assert!(is_quorum_gated_mutation("PUT", "/api/v1/firewall/options"));
+        assert!(is_quorum_gated_mutation("DELETE", "/api/v1/storage/pools/foo"));
+        assert_eq!(
+            sha256_hex_bytes(b"cero"),
+            "976393f9a9d6098bc0381cbadef78ba472fc5d2069ebc04f65b608d04144d2e1"
+        );
     }
 
     #[test]
