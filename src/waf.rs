@@ -1289,15 +1289,33 @@ fn mode_action(mode: &str) -> String {
     }
 }
 
-pub fn check_rate_limit(
+fn resolve_cf_country(
+    peer_ip: IpAddr,
+    headers: &[(String, String)],
+    trusted_proxies: &[String],
+) -> Option<String> {
+    let peer_norm = normalize_ip(peer_ip);
+    if !trusted_proxies.iter().any(|c| ip_in_cidr(peer_norm, c)) {
+        return None;
+    }
+    let (_, val) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("cf-ipcountry"))?;
+    let cc = val.trim().to_ascii_uppercase();
+    if cc.len() == 2 && cc != "XX" && cc.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(cc)
+    } else {
+        None
+    }
+}
+
+fn check_rate_limit_count(
     rates: &mut HashMap<(String, String), VecDeque<u64>>,
     site_id: &str,
     client_ip: &str,
     limit_rpm: u32,
     now_sec: u64,
-) -> bool {
+) -> (bool, u32) {
     if limit_rpm == 0 {
-        return false;
+        return (false, 0);
     }
     let cutoff = now_sec.saturating_sub(59);
     if rates.len() > 10_000 {
@@ -1313,7 +1331,22 @@ pub fn check_rate_limit(
         }
     }
     q.push_back(now_sec);
-    q.len() as u32 > limit_rpm
+    let hits = q.len() as u32;
+    (hits > limit_rpm, hits)
+}
+
+pub fn check_rate_limit(
+    rates: &mut HashMap<(String, String), VecDeque<u64>>,
+    site_id: &str,
+    client_ip: &str,
+    limit_rpm: u32,
+    now_sec: u64,
+) -> bool {
+    check_rate_limit_count(rates, site_id, client_ip, limit_rpm, now_sec).0
+}
+
+fn post_challenge_cc_allowed(rate_hits: u32, limit_rpm: u32) -> bool {
+    limit_rpm == 0 || rate_hits <= limit_rpm.saturating_mul(3)
 }
 
 pub fn record_strike_and_maybe_autoban(
@@ -1680,6 +1713,52 @@ fn flatten_json_value(val: &serde_json::Value, out: &mut String, depth: u8) {
     }
 }
 
+fn extract_multipart_filenames(part_header: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in part_header.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        if !k.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for param in v.split(';') {
+            let Some((pk, pv)) = param.split_once('=') else { continue };
+            let pk_low = pk.trim().to_ascii_lowercase();
+            let raw_v = pv.trim();
+            if pk_low == "filename*" {
+                let encoded = raw_v.split_once("''").map(|(_, tail)| tail).unwrap_or(raw_v);
+                let unq = encoded.trim_matches('"').trim_matches('\'');
+                let decoded = url_decode_once(unq);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    names.push(trimmed.to_string());
+                }
+            } else if pk_low == "filename" {
+                let unq = if (raw_v.starts_with('"') && raw_v.ends_with('"') && raw_v.len() >= 2)
+                    || (raw_v.starts_with('\'') && raw_v.ends_with('\'') && raw_v.len() >= 2)
+                {
+                    &raw_v[1..raw_v.len() - 1]
+                } else {
+                    raw_v
+                };
+                let trimmed = unq.trim();
+                if !trimmed.is_empty() {
+                    names.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
+fn is_dangerous_filename(fname: &str) -> bool {
+    const BAD_EXT: &[&str] = &[".php", ".phtml", ".php5", ".phar", ".jsp", ".jspx", ".asp", ".aspx", ".sh"];
+    let dec = url_decode_once(fname).to_ascii_lowercase();
+    dec.contains("../")
+        || dec.contains("..\\")
+        || dec.contains('\0')
+        || BAD_EXT.iter().any(|ext| dec.ends_with(ext) || dec.contains(&format!("{ext}.")))
+}
+
 pub fn extract_inspectable_body(headers: &[(String, String)], raw: &[u8]) -> (String, Option<String>) {
     let ct = headers
         .iter()
@@ -1705,7 +1784,7 @@ pub fn extract_inspectable_body(headers: &[(String, String)], raw: &[u8]) -> (St
                 let t = p.trim();
                 let low = t.to_ascii_lowercase();
                 if low.starts_with("boundary=") {
-                    Some(t[9..].trim_matches('"').to_string())
+                    Some(t[9..].trim_matches('"').trim_matches('\'').to_string())
                 } else {
                     None
                 }
@@ -1722,20 +1801,13 @@ pub fn extract_inspectable_body(headers: &[(String, String)], raw: &[u8]) -> (St
                 }
                 let p = part.strip_prefix("\r\n").unwrap_or(part);
                 let Some((ph, pb)) = p.split_once("\r\n\r\n") else { continue };
-                let ph_low = ph.to_ascii_lowercase();
-                if let Some(pos) = ph_low.find("filename=\"") {
-                    let rest = &ph[pos + 10..];
-                    if let Some(end) = rest.find('"') {
-                        let fname = rest[..end].trim();
-                        let fn_low = fname.to_ascii_lowercase();
-                        fields.push_str(fname);
+                let fnames = extract_multipart_filenames(ph);
+                if !fnames.is_empty() {
+                    for fname in fnames {
+                        fields.push_str(&fname);
                         fields.push('\n');
-                        const BAD_EXT: &[&str] = &[".php", ".phtml", ".php5", ".phar", ".jsp", ".jspx", ".asp", ".aspx", ".sh"];
-                        if fn_low.contains("../")
-                            || fn_low.contains("..\\")
-                            || BAD_EXT.iter().any(|ext| fn_low.ends_with(ext) || fn_low.contains(&format!("{ext}.")))
-                        {
-                            bad_upload = Some(fname.to_string());
+                        if bad_upload.is_none() && is_dangerous_filename(&fname) {
+                            bad_upload = Some(fname);
                         }
                     }
                 } else {
@@ -2624,8 +2696,14 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
     };
 
     let geo_hit = st.geoip.read().ok().and_then(|g| lookup_geo(&g, &client_ip));
-    let client_cc = geo_hit.as_ref().map(|g| g.country_code.as_str());
+    let cf_cc = if geo_hit.is_none() {
+        resolve_cf_country(peer.ip(), &headers, &cfg.trusted_proxies)
+    } else {
+        None
+    };
+    let client_cc = geo_hit.as_ref().map(|g| g.country_code.as_str()).or(cf_cc.as_deref());
 
+    let mut rate_hits: u32 = 0;
     let mut decision = if let Some(tb) = active_temp_ban {
         WafDecision {
             action: mode_action(&site.mode),
@@ -2635,11 +2713,12 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
             status_code: cfg.block_status,
         }
     } else {
-        let rate_exceeded = st
+        let (rate_exceeded, hits) = st
             .rates
             .lock()
-            .map(|mut r| check_rate_limit(&mut r, &site.id, &client_ip, site.rate_limit_rpm, now))
-            .unwrap_or(false);
+            .map(|mut r| check_rate_limit_count(&mut r, &site.id, &client_ip, site.rate_limit_rpm, now))
+            .unwrap_or((false, 0));
+        rate_hits = hits;
         evaluate_request(&cfg, &site, &client_ip, method, uri, &headers, &body_preview, rate_exceeded, client_cc)
     };
     if decision.action == "allow"
@@ -2668,9 +2747,12 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
         && method.eq_ignore_ascii_case("GET")
         && accept_html
     {
-        // shortcut: valid challenge cookie bypasses CC for 30m; add post-challenge cap if facing cookie-replaying bots
         if verify_challenge_cookie(&headers, &client_ip, now) {
-            decision.action = "allow".into();
+            if post_challenge_cc_allowed(rate_hits, site.rate_limit_rpm) {
+                decision.action = "allow".into();
+            } else {
+                decision.rule_name = format!("Post-challenge rate cap ({}x {}/min)", 3, site.rate_limit_rpm);
+            }
         } else {
             send_challenge = true;
             decision.action = "log".into();
@@ -2742,8 +2824,16 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
         let ev = WafEvent {
             ts: now,
             client_ip: client_ip.clone(),
-            country: geo.as_ref().map(|g| g.country_code.clone()).unwrap_or_default(),
-            country_name: geo.as_ref().map(|g| g.country_name.clone()).unwrap_or_default(),
+            country: geo
+                .as_ref()
+                .map(|g| g.country_code.clone())
+                .or_else(|| cf_cc.clone())
+                .unwrap_or_default(),
+            country_name: geo
+                .as_ref()
+                .map(|g| g.country_name.clone())
+                .or_else(|| cf_cc.clone())
+                .unwrap_or_default(),
             lat: geo.as_ref().map(|g| g.lat),
             lon: geo.as_ref().map(|g| g.lon),
             host: host.clone(),
@@ -3262,5 +3352,43 @@ mod tests {
         assert!(!d2);
         let (mut uw2, _ur2) = tokio::io::duplex(256);
         assert_eq!(stream_chunked_tail(&mut cr2, &mut uw2, &r2, p2.len(), 40).await.unwrap_err(), 413);
+    }
+
+    #[test]
+    fn multipart_filename_variants_cf_country_and_cc_cap() {
+        let mhdr = vec![("Content-Type".into(), "multipart/form-data; boundary=BND".into())];
+        for (disp, expect) in [
+            ("filename=shell.php", "shell.php"),
+            ("filename='a.phtml'", "a.phtml"),
+            ("filename*=UTF-8''evil%2Ephp", "evil.php"),
+            ("filename*=UTF-8''..%2fbad.txt", "../bad.txt"),
+            ("filename=\"ok.php%00.png\"", "ok.php%00.png"),
+        ] {
+            let body = format!("--BND\r\nContent-Disposition: form-data; name=\"f\"; {disp}\r\n\r\ndata\r\n--BND--\r\n");
+            let (_, bad) = extract_inspectable_body(&mhdr, body.as_bytes());
+            assert_eq!(bad.as_deref(), Some(expect), "disp={disp}");
+        }
+        let ok = b"--BND\r\nContent-Disposition: form-data; name=\"f\"; filename=photo.png\r\n\r\n\x89PNGunion select 1\r\n--BND--\r\n";
+        let (fields, bad_ok) = extract_inspectable_body(&mhdr, ok);
+        assert!(bad_ok.is_none());
+        assert!(!fields.contains("union select"));
+
+        let trusted = vec!["127.0.0.1/32".into()];
+        let h_id = vec![("CF-IPCountry".into(), "id".into())];
+        assert_eq!(resolve_cf_country("127.0.0.1".parse().unwrap(), &h_id, &trusted).as_deref(), Some("ID"));
+        assert!(resolve_cf_country("198.51.100.9".parse().unwrap(), &h_id, &trusted).is_none());
+        assert!(resolve_cf_country("127.0.0.1".parse().unwrap(), &[("CF-IPCountry".into(), "XX".into())], &trusted).is_none());
+        assert!(resolve_cf_country("127.0.0.1".parse().unwrap(), &[("CF-IPCountry".into(), "IND".into())], &trusted).is_none());
+
+        let mut rates = HashMap::new();
+        for i in 1..=6u32 {
+            let (over, cnt) = check_rate_limit_count(&mut rates, "s1", "1.2.3.4", 2, 100 + i as u64);
+            assert_eq!(cnt, i);
+            assert_eq!(over, i > 2);
+            assert!(post_challenge_cc_allowed(cnt, 2));
+        }
+        let (over7, cnt7) = check_rate_limit_count(&mut rates, "s1", "1.2.3.4", 2, 107);
+        assert!(over7 && cnt7 == 7);
+        assert!(!post_challenge_cc_allowed(cnt7, 2));
     }
 }
