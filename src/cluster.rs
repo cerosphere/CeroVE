@@ -332,14 +332,16 @@ fn evaluate_cluster_quorum(
     reachable_peers: usize,
     corosync_installed: bool,
     corosync_quorate: bool,
+    corosync_expected_votes: usize,
 ) -> bool {
     if total_nodes <= 1 {
         return true;
     }
-    if corosync_installed {
+    // Ignore uninitialized default single-node corosync.conf so an isolated member cannot spoof quorum.
+    if corosync_installed && corosync_expected_votes >= total_nodes {
         return corosync_quorate;
     }
-    // Majority peer-heartbeat fallback when Corosync package is not installed
+    // Majority peer-heartbeat fallback when Corosync is missing or not yet initialized for this cluster
     (reachable_peers + 1) * 2 > total_nodes
 }
 
@@ -722,6 +724,7 @@ pub async fn run_ha_watchdog() {
                     reachable_peers,
                     qs.corosync_installed,
                     qs.quorate,
+                    qs.expected_votes,
                 );
                 if has_quorum {
                     // Automatic primary promotion if primary is fenced and this node is first surviving member
@@ -2703,12 +2706,15 @@ mod tests {
         let peers = vec!["192.168.56.12".into()];
         assert_eq!(pick_preferred_cluster_ip(&ips, &peers).as_deref(), Some("192.168.56.11"));
         assert_eq!(pick_preferred_cluster_ip(&ips, &[]).as_deref(), Some("192.168.56.11"));
-        assert!(evaluate_cluster_quorum(1, 0, false, false));
-        assert!(evaluate_cluster_quorum(3, 2, false, false));
-        assert!(evaluate_cluster_quorum(3, 1, false, false));
-        assert!(!evaluate_cluster_quorum(3, 0, false, false));
-        assert!(!evaluate_cluster_quorum(3, 2, true, false));
-        assert!(evaluate_cluster_quorum(3, 0, true, true));
+        assert!(evaluate_cluster_quorum(1, 0, false, false, 0));
+        assert!(evaluate_cluster_quorum(3, 2, false, false, 0));
+        assert!(evaluate_cluster_quorum(3, 1, false, false, 0));
+        assert!(!evaluate_cluster_quorum(3, 0, false, false, 0));
+        assert!(!evaluate_cluster_quorum(3, 2, true, false, 3));
+        assert!(evaluate_cluster_quorum(3, 0, true, true, 3));
+        // Default single-node Debian corosync.conf must not grant quorum to an isolated member of a 3-node cluster.
+        assert!(!evaluate_cluster_quorum(3, 0, true, true, 1));
+        assert!(evaluate_cluster_quorum(3, 1, true, true, 1));
     }
 
     #[test]

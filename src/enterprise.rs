@@ -64,6 +64,7 @@ pub struct CephOverview {
 pub struct QuorumStatus {
     pub corosync_installed: bool,
     pub quorate: bool,
+    pub expected_votes: usize,
     pub raw: String,
 }
 
@@ -251,6 +252,8 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
     fs::write("/etc/ceph/ceph.conf", conf).map_err(|e| e.to_string())?;
     let script = format!(
         "set -e; \
+         trap 'rm -f /tmp/ceph.mon.keyring /tmp/monmap' EXIT; \
+         umask 077; \
          ceph-authtool --create-keyring /tmp/ceph.mon.keyring --gen-key -n mon. --cap mon 'allow *'; \
          ceph-authtool --create-keyring /etc/ceph/ceph.client.admin.keyring --gen-key -n client.admin --cap mon 'allow *' --cap osd 'allow *' --cap mds 'allow *' --cap mgr 'allow *'; \
          ceph-authtool /tmp/ceph.mon.keyring --import-keyring /etc/ceph/ceph.client.admin.keyring; \
@@ -544,19 +547,34 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
 
 // --- Corosync Quorum ---
 
+pub fn parse_corosync_expected_votes(raw: &str) -> usize {
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Expected votes:") {
+            if let Ok(v) = rest.trim().parse::<usize>() {
+                return v;
+            }
+        }
+    }
+    0
+}
+
 pub fn quorum_status() -> QuorumStatus {
     let Ok(out) = Command::new("corosync-quorumtool").arg("-s").output() else {
         return QuorumStatus {
             corosync_installed: false,
             quorate: false,
+            expected_votes: 0,
             raw: "corosync not installed. Click 'Init Corosync Config' or apt install corosync.".into(),
         };
     };
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let quorate = text.contains("Quorate:          Yes") || text.contains("Quorate: Yes");
+    let expected_votes = parse_corosync_expected_votes(&text);
     QuorumStatus {
         corosync_installed: true,
         quorate,
+        expected_votes,
         raw: if text.trim().is_empty() {
             String::from_utf8_lossy(&out.stderr).trim().to_string()
         } else {
@@ -602,12 +620,35 @@ pub fn init_corosync() -> Result<String, String> {
     let conf = render_corosync_conf()?;
     let _ = fs::create_dir_all("/etc/corosync");
     if !std::path::Path::new("/etc/corosync/authkey").exists() {
-        let _ = Command::new("corosync-keygen").arg("-l").status();
+        let kg = Command::new("corosync-keygen")
+            .arg("-l")
+            .output()
+            .map_err(|e| format!("corosync-keygen failed: {e}"))?;
+        if !kg.status.success() {
+            return Err(format!(
+                "corosync-keygen failed: {}",
+                String::from_utf8_lossy(&kg.stderr).trim()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions("/etc/corosync/authkey", fs::Permissions::from_mode(0o400));
+        }
     }
     fs::write("/etc/corosync/corosync.conf", &conf)
         .map_err(|e| format!("Failed writing /etc/corosync/corosync.conf: {e}"))?;
     let _ = Command::new("systemctl").args(["enable", "corosync"]).status();
-    let _ = Command::new("systemctl").args(["restart", "corosync"]).status();
+    let rs = Command::new("systemctl")
+        .args(["restart", "corosync"])
+        .output()
+        .map_err(|e| format!("systemctl restart corosync failed: {e}"))?;
+    if !rs.status.success() {
+        return Err(format!(
+            "Failed restarting corosync: {}",
+            String::from_utf8_lossy(&rs.stderr).trim()
+        ));
+    }
     Ok(conf)
 }
 
