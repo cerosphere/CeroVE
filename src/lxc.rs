@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1073,7 +1073,82 @@ fn read_ct_disk_usage_for(rootfs_path: &str, pid: Option<u32>) -> (u64, u64, u64
     read_ct_disk_usage(rootfs_path)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CtLvmRef {
+    vg: String,
+    thin: String,
+    lv: String,
+}
+
+fn parse_lvm_pool_target(target: &str) -> Result<(String, String), String> {
+    let (raw_vg, raw_thin) = target
+        .trim()
+        .split_once('/')
+        .ok_or_else(|| format!("Invalid lvmthin target '{target}': expected vg/thinpool"))?;
+    Ok((sanitize_tag(raw_vg.trim())?, sanitize_tag(raw_thin.trim())?))
+}
+
+fn parse_ct_lvm_marker(raw_cfg: &str) -> Option<CtLvmRef> {
+    for line in raw_cfg.lines() {
+        if let Some(rest) = line.trim().strip_prefix("# cero-lvmthin:") {
+            let (pool, lv) = rest.trim().split_once(':')?;
+            let (vg, thin) = parse_lvm_pool_target(pool).ok()?;
+            let lv = sanitize_tag(lv.trim()).ok()?;
+            if !lv.starts_with("ct-") {
+                return None;
+            }
+            return Some(CtLvmRef { vg, thin, lv });
+        }
+    }
+    None
+}
+
+fn read_ct_lvm_marker(name: &str) -> Option<CtLvmRef> {
+    let cfg = fs::read_to_string(format!("/var/lib/lxc/{name}/config")).ok()?;
+    parse_ct_lvm_marker(&cfg)
+}
+
+fn query_lvm_lv_bytes_pct(spec: &str) -> Option<(u64, f64)> {
+    let out = Command::new("lvs")
+        .args(["--noheadings", "--units", "b", "--nosuffix", "-o", "lv_size,data_percent", spec])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cols = text.split_whitespace();
+    let size = cols.next()?.trim().parse::<f64>().ok()? as u64;
+    let pct = cols.next().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+    Some((size, pct))
+}
+
+fn check_lvm_thin_pool_headroom(vg: &str, thin: &str) -> Result<(), String> {
+    let spec = format!("{vg}/{thin}");
+    let (_, pct) = query_lvm_lv_bytes_pct(&spec)
+        .ok_or_else(|| format!("LVM thin pool '{spec}' not found or unreadable"))?;
+    if pct >= 98.0 {
+        return Err(format!("LVM thin pool '{spec}' is {pct:.1}% full; refusing to allocate"));
+    }
+    Ok(())
+}
+
+struct UmountGuard(PathBuf);
+
+impl Drop for UmountGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
 fn read_ct_disk_usage(rootfs_path: &str) -> (u64, u64, u64) {
+    if rootfs_path.starts_with("/dev/") {
+        if let Some((total, pct)) = query_lvm_lv_bytes_pct(rootfs_path) {
+            let used = ((total as f64) * pct / 100.0) as u64;
+            return ((total / (1024 * 1024 * 1024)).max(1), used, total);
+        }
+    }
     if rootfs_path.ends_with(".raw") {
         if let Ok(meta) = fs::metadata(rootfs_path) {
             let total_bytes = meta.len();
@@ -1298,10 +1373,10 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         .as_deref()
         .and_then(|sid| crate::storage_pools::list_pools().into_iter().find(|p| p.id == sid));
     if let Some(ref pool_rec) = target_pool {
-        if matches!(pool_rec.kind.as_str(), "lvmthin" | "rbd") {
+        if pool_rec.kind == "rbd" {
             return Err(format!(
-                "Storage pool '{}' (kind '{}') is block-only and does not support LXC containers yet; choose a dir, zfs, nfs, or cifs pool",
-                pool_rec.id, pool_rec.kind
+                "Storage pool '{}' (kind 'rbd') does not support LXC containers yet; choose a dir, zfs, lvmthin, nfs, or cifs pool",
+                pool_rec.id
             ));
         }
     }
@@ -1479,11 +1554,56 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
 
     let mut rootfs_path = orig_rootfs.clone();
     let mut rootfs_spec = format!("dir:{orig_rootfs}");
+    let mut lvmthin_marker: Option<String> = None;
+    let lvm_pool_target = target_pool
+        .as_ref()
+        .filter(|p| p.kind == "lvmthin")
+        .map(|p| p.target.clone());
     let zfs_pool_name = target_pool
         .as_ref()
         .filter(|p| p.kind == "zfs" && !p.target.trim_matches('/').is_empty())
         .map(|p| p.target.trim_matches('/').to_string());
-    if let Some(zp) = zfs_pool_name {
+    if let Some(lvm_tgt) = lvm_pool_target {
+        let (vg, thin) = parse_lvm_pool_target(&lvm_tgt)?;
+        check_lvm_thin_pool_headroom(&vg, &thin)?;
+        let lv_name = format!("ct-{assigned_id}-disk-0");
+        let lv_dev = format!("/dev/{vg}/{lv_name}");
+        let create_lv = Command::new("lvcreate")
+            .args(["-V", &format!("{disk_gb}G"), "-T", &format!("{vg}/{thin}"), "-n", &lv_name])
+            .output()
+            .map_err(|e| format!("lvcreate thin CT volume failed: {e}"))?;
+        if !create_lv.status.success() {
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!("lvcreate failed: {}", String::from_utf8_lossy(&create_lv.stderr).trim()));
+        }
+        let mkfs = Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-m", "1", &lv_dev])
+            .output()
+            .map_err(|e| format!("mkfs.ext4 failed: {e}"))?;
+        if !mkfs.status.success() {
+            let _ = Command::new("lvremove").args(["-f", &lv_dev]).status();
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!("mkfs.ext4 failed: {}", String::from_utf8_lossy(&mkfs.stderr).trim()));
+        }
+        let _ = fs::create_dir_all(&tmp_mnt);
+        let mnt = Command::new("mount").args([&lv_dev, &tmp_mnt]).output();
+        let copy_res = if matches!(mnt, Ok(ref o) if o.status.success()) {
+            let _guard = UmountGuard(PathBuf::from(&tmp_mnt));
+            copy_rootfs_tree(&orig_rootfs, &tmp_mnt)
+        } else {
+            let _ = fs::remove_dir(&tmp_mnt);
+            Err("mount lvmthin CT LV failed".into())
+        };
+        if let Err(e) = copy_res {
+            let _ = Command::new("lvremove").args(["-f", &lv_dev]).status();
+            let _ = fs::remove_dir_all(&ct_dir);
+            return Err(format!("Failed populating lvmthin CT volume {lv_dev}: {e}"));
+        }
+        let _ = fs::remove_dir_all(&orig_rootfs);
+        rootfs_path = lv_dev.clone();
+        rootfs_spec = lv_dev;
+        lvmthin_marker = Some(format!("# cero-lvmthin: {vg}/{thin}:{lv_name}\n"));
+    } else if let Some(zp) = zfs_pool_name {
         let zfs_ds = format!("{zp}/subvol-{assigned_id}-disk-0");
         let zc = Command::new("zfs")
             .args(["create", "-o", &format!("refquota={disk_gb}G"), &zfs_ds])
@@ -1658,6 +1778,9 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
             cfg.push_str(&format!("# cero-searchdomain: {sd}\n"));
         }
         cfg.push_str(&format!("# cero-ctid: {assigned_id}\n"));
+        if let Some(ref mk) = lvmthin_marker {
+            cfg.push_str(mk);
+        }
         cfg.push_str(&format!("lxc.net.0.veth.pair = veth{assigned_id}i0\n"));
         if let Some(ord) = req.startup_order {
             cfg.push_str(&format!("# cero-order: {ord}\n"));
@@ -2620,6 +2743,49 @@ pub fn resize_ct_volume_opts(
 
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
 
+    if let Some(lvm) = read_ct_lvm_marker(&clean) {
+        let lv_dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let (cur_bytes, data_pct) = query_lvm_lv_bytes_pct(&lv_dev)
+            .ok_or_else(|| format!("LVM volume '{lv_dev}' not found"))?;
+        let cur_gb = (cur_bytes / (1024 * 1024 * 1024)).max(1);
+        let used_gb = (((cur_bytes as f64) * data_pct / 100.0) as u64)
+            .div_ceil(1024 * 1024 * 1024)
+            .max(1);
+        let target_gb = compute_ct_target_gb(cur_gb, used_gb, size_gb, exact, false)?;
+        if target_gb > cur_gb {
+            check_lvm_thin_pool_headroom(&lvm.vg, &lvm.thin)?;
+        }
+        if target_gb < cur_gb {
+            return Err("Shrinking lvmthin CT volumes is not supported safely; grow only".into());
+        }
+        let running = find_ct_pid(&clean).is_some();
+        let ext = Command::new("lvextend")
+            .args(["-L", &format!("{target_gb}G"), &lv_dev])
+            .output()
+            .map_err(|e| format!("lvextend failed: {e}"))?;
+        if !ext.status.success() {
+            return Err(String::from_utf8_lossy(&ext.stderr).trim().to_string());
+        }
+        if !running {
+            let ck = Command::new("e2fsck").args(["-f", "-y", &lv_dev]).status();
+            if let Ok(st) = ck {
+                if !matches!(st.code(), Some(0 | 1)) {
+                    return Err(format!("e2fsck failed on {lv_dev} (exit {:?})", st.code()));
+                }
+            }
+        }
+        let rs = Command::new("resize2fs")
+            .arg(&lv_dev)
+            .output()
+            .map_err(|e| format!("resize2fs failed: {e}"))?;
+        if !rs.status.success() {
+            return Err(String::from_utf8_lossy(&rs.stderr).trim().to_string());
+        }
+        return Ok(format!(
+            "Resized lvmthin CT '{clean}' ({lv_dev}) from {cur_gb} GiB to {target_gb} GiB"
+        ));
+    }
+
     // Native ZFS subvol resize via zfs refquota when rootfs sits on a ZFS dataset.
     if !rootfs_path.ends_with(".raw") {
         if let Some(zfs_ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
@@ -3018,6 +3184,7 @@ fn rewrite_cloned_ct_config(
             t != "# cero-template"
                 && t != "# cero-protection: 1"
                 && !t.starts_with("# cero-ctid:")
+                && !t.starts_with("# cero-lvmthin:")
                 && !is_net_reset
                 && !drop_root
         })
@@ -3084,6 +3251,88 @@ pub fn clone_container_full_opts(
     };
     let is_running = find_ct_pid(&s).is_some();
     let (_, _, _, _, _, _, _, _, _, src_mounts, _, _, _, src_rootfs) = read_ct_config_meta(&s);
+    if let Some(src_lvm) = parse_ct_lvm_marker(&raw_cfg) {
+        let new_lv = format!("ct-{new_id}-disk-0");
+        let src_dev = format!("/dev/{}/{}", src_lvm.vg, src_lvm.lv);
+        let dst_dev = format!("/dev/{}/{}", src_lvm.vg, new_lv);
+        if linked {
+            let out = Command::new("lvcreate")
+                .args(["-s", "-n", &new_lv, &src_dev])
+                .output()
+                .map_err(|e| format!("lvmthin linked clone failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            let _ = Command::new("lvchange").args(["-ay", "-K", &dst_dev]).status();
+        } else {
+            check_lvm_thin_pool_headroom(&src_lvm.vg, &src_lvm.thin)?;
+            let (sz_b, _) = query_lvm_lv_bytes_pct(&src_dev)
+                .ok_or_else(|| format!("Source LVM volume '{src_dev}' not found"))?;
+            let sz_gb = sz_b.div_ceil(1024 * 1024 * 1024).max(1);
+            let snap_tmp = format!("{}_clntmp_{}", src_lvm.lv, new_id);
+            let snap_dev = format!("/dev/{}/{}", src_lvm.vg, snap_tmp);
+            let snap_res = {
+                let _freeze = if is_running { Some(CtFreezeGuard::freeze(&s)?) } else { None };
+                Command::new("lvcreate")
+                    .args(["-s", "-n", &snap_tmp, &src_dev])
+                    .output()
+                    .map_err(|e| format!("lvmthin clone snapshot failed: {e}"))
+            }?;
+            if !snap_res.status.success() {
+                return Err(String::from_utf8_lossy(&snap_res.stderr).trim().to_string());
+            }
+            let _ = Command::new("lvchange").args(["-ay", "-K", &snap_dev]).status();
+            let full_res = (|| -> Result<(), String> {
+                let cr = Command::new("lvcreate")
+                    .args(["-V", &format!("{sz_gb}G"), "-T", &format!("{}/{}", src_lvm.vg, src_lvm.thin), "-n", &new_lv])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !cr.status.success() {
+                    return Err(String::from_utf8_lossy(&cr.stderr).trim().to_string());
+                }
+                let mk = Command::new("mkfs.ext4").args(["-q", "-F", "-m", "1", &dst_dev]).output().map_err(|e| e.to_string())?;
+                if !mk.status.success() {
+                    return Err(String::from_utf8_lossy(&mk.stderr).trim().to_string());
+                }
+                let m_src = PathBuf::from(format!("/tmp/cero-lvm-src-{new_id}"));
+                let m_dst = PathBuf::from(format!("/tmp/cero-lvm-dst-{new_id}"));
+                let _ = fs::create_dir_all(&m_src);
+                let _ = fs::create_dir_all(&m_dst);
+                if !Command::new("mount").args(["-o", "ro,nouuid", &snap_dev, &m_src.to_string_lossy()]).status().map(|x| x.success()).unwrap_or(false)
+                    && !Command::new("mount").args(["-o", "ro", &snap_dev, &m_src.to_string_lossy()]).status().map(|x| x.success()).unwrap_or(false)
+                {
+                    let _ = fs::remove_dir(&m_src);
+                    let _ = fs::remove_dir(&m_dst);
+                    return Err("Failed mounting temporary lvmthin clone snapshot".into());
+                }
+                let _g_src = UmountGuard(m_src.clone());
+                if !Command::new("mount").arg(&dst_dev).arg(&m_dst).status().map(|x| x.success()).unwrap_or(false) {
+                    let _ = fs::remove_dir(&m_dst);
+                    return Err("Failed mounting destination lvmthin CT LV".into());
+                }
+                let _g_dst = UmountGuard(m_dst.clone());
+                copy_rootfs_tree(&m_src.to_string_lossy(), &m_dst.to_string_lossy())
+            })();
+            let _ = Command::new("lvremove").args(["-f", &snap_dev]).status();
+            if let Err(e) = full_res {
+                let _ = Command::new("lvremove").args(["-f", &dst_dev]).status();
+                return Err(e);
+            }
+        }
+        if let Err(e) = fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir dst ct failed: {e}")) {
+            let _ = Command::new("lvremove").args(["-f", &dst_dev]).status();
+            return Err(e);
+        }
+        let mut cfg_text = rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = {dst_dev}")), &[]);
+        cfg_text.push_str(&format!("\n# cero-lvmthin: {}/{}:{}\n", src_lvm.vg, src_lvm.thin, new_lv));
+        if let Err(e) = fs::write(format!("{dst_dir}/config"), cfg_text).map_err(|e| e.to_string()) {
+            let _ = fs::remove_dir_all(&dst_dir);
+            let _ = Command::new("lvremove").args(["-f", &dst_dev]).status();
+            return Err(e);
+        }
+        let mode_lbl = if linked { "Linked-cloned" } else if is_running { "Online-cloned" } else { "Cloned" };
+        return Ok(format!("{mode_lbl} lvmthin CT '{s}' to '{d}' (ID {new_id}, {dst_dev})"));
+    }
     if src_rootfs.ends_with(".raw") && Path::new(&src_rootfs).exists() {
         let images_dir = crate::storage_pools::pool_root(target_storage).join("images");
         fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
@@ -3440,14 +3689,17 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         _ => return Err("Unsupported container action".into()),
     };
 
-    let (destroy_ctid, destroy_files, destroy_zfs): (Option<u32>, Vec<String>, Vec<String>) = if action == "destroy" {
+    let (destroy_ctid, destroy_files, destroy_zfs, destroy_lvm): (Option<u32>, Vec<String>, Vec<String>, Option<CtLvmRef>) = if action == "destroy" {
         let (cid_opt, _, _, _, _, _, _, _, _, mounts, _, _, _, rpath) = read_ct_config_meta(&clean);
+        let lvm_ref = read_ct_lvm_marker(&clean);
         let mut files = Vec::new();
         let mut zfs_datasets = Vec::new();
         if rpath.ends_with(".raw") {
             files.push(rpath);
-        } else if let Some(ds) = zfs_dataset_for_mountpoint(&rpath) {
-            zfs_datasets.push(ds);
+        } else if lvm_ref.is_none() {
+            if let Some(ds) = zfs_dataset_for_mountpoint(&rpath) {
+                zfs_datasets.push(ds);
+            }
         }
         for m in mounts {
             if let Some(src) = m.split_whitespace().next() {
@@ -3460,9 +3712,9 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
                 }
             }
         }
-        (cid_opt, files, zfs_datasets)
+        (cid_opt, files, zfs_datasets, lvm_ref)
     } else {
-        (None, Vec::new(), Vec::new())
+        (None, Vec::new(), Vec::new(), None)
     };
 
     if action == "stop" || action == "kill" {
@@ -3569,6 +3821,20 @@ pub fn container_action(name: &str, action: &str) -> Result<(), String> {
         let _ = Command::new("zfs").args(["destroy", "-r", &ds]).status();
     }
     if action == "destroy" {
+        if let Some(lvm) = destroy_lvm {
+            let snap_prefix = format!("{}_snap_", lvm.lv);
+            if let Ok(ls) = Command::new("lvs").args(["--noheadings", "-o", "lv_name", &lvm.vg]).output() {
+                if ls.status.success() {
+                    for line in String::from_utf8_lossy(&ls.stdout).lines() {
+                        let lv_n = line.trim();
+                        if lv_n.starts_with(&snap_prefix) {
+                            let _ = Command::new("lvremove").args(["-f", &format!("/dev/{}/{}", lvm.vg, lv_n)]).status();
+                        }
+                    }
+                }
+            }
+            let _ = Command::new("lvremove").args(["-f", &format!("/dev/{}/{}", lvm.vg, lvm.lv)]).status();
+        }
         let _ = fs::remove_dir_all(ct_snaps_dir(&clean));
         if let Some(cid) = destroy_ctid {
             crate::cluster::unregister_cluster_guest_id(cid);
@@ -4268,7 +4534,25 @@ pub fn list_ct_snapshots(name: &str) -> Vec<String> {
     };
     let mut snaps = Vec::new();
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
-    if !rootfs_path.ends_with(".raw") {
+    if let Some(lvm) = read_ct_lvm_marker(&clean) {
+        let prefix = format!("{}_snap_", lvm.lv);
+        if let Ok(out) = Command::new("lvs")
+            .args(["--noheadings", "--units", "m", "--nosuffix", "-o", "lv_name,lv_size", &lvm.vg])
+            .output()
+        {
+            if out.status.success() {
+                for l in String::from_utf8_lossy(&out.stdout).lines() {
+                    let mut cols = l.split_whitespace();
+                    if let (Some(lv_n), sz) = (cols.next(), cols.next().unwrap_or("0")) {
+                        if let Some(sid) = lv_n.strip_prefix(&prefix) {
+                            snaps.push(format!("{sid} (lvmthin {sz} MiB)"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !rootfs_path.ends_with(".raw") && !rootfs_path.starts_with("/dev/") {
         if let Some(ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
             if let Ok(out) = Command::new("zfs")
                 .args(["list", "-H", "-t", "snapshot", "-o", "name,used", &ds])
@@ -4326,6 +4610,25 @@ pub fn create_ct_snapshot(name: &str) -> Result<(), String> {
 pub fn create_ct_snapshot_named(name: &str, snap_name: Option<&str>) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if let Some(lvm) = read_ct_lvm_marker(&clean) {
+        let sid = match snap_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => sanitize_tag(raw)?,
+            None => format!("snap{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+        };
+        let snap_lv = format!("{}_snap_{sid}", lvm.lv);
+        let src_dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let out = {
+            let _freeze = if find_ct_pid(&clean).is_some() { Some(CtFreezeGuard::freeze(&clean)?) } else { None };
+            Command::new("lvcreate")
+                .args(["-s", "-n", &snap_lv, &src_dev])
+                .output()
+                .map_err(|e| format!("lvmthin snapshot failed: {e}"))
+        }?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
     if !rootfs_path.ends_with(".raw") {
         if let Some(ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
             let sid = match snap_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -4425,6 +4728,17 @@ pub fn delete_ct_snapshot(name: &str, snap_id: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
     let sid = sanitize_tag(snap_id)?;
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, rootfs_path) = read_ct_config_meta(&clean);
+    if let Some(lvm) = read_ct_lvm_marker(&clean) {
+        let snap_dev = format!("/dev/{}/{}_snap_{sid}", lvm.vg, lvm.lv);
+        let out = Command::new("lvremove")
+            .args(["-f", &snap_dev])
+            .output()
+            .map_err(|e| format!("lvmthin snapshot delete failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
     if !rootfs_path.ends_with(".raw") {
         if let Some(ds) = zfs_dataset_for_mountpoint(&rootfs_path) {
             let out = Command::new("zfs")
@@ -4459,6 +4773,18 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
     }
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, cur_rootfs_path) = read_ct_config_meta(&clean);
     wait_loop_detached(&cur_rootfs_path);
+    if let Some(lvm) = read_ct_lvm_marker(&clean) {
+        let snap_spec = format!("{}/{}_snap_{sid}", lvm.vg, lvm.lv);
+        let out = Command::new("lvconvert")
+            .args(["--merge", &snap_spec])
+            .output()
+            .map_err(|e| format!("lvmthin rollback failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let _ = Command::new("lvchange").args(["-ay", &format!("/dev/{}/{}", lvm.vg, lvm.lv)]).status();
+        return Ok(format!("Rolled back CT '{clean}' to lvmthin snapshot '{sid}'"));
+    }
     if !cur_rootfs_path.ends_with(".raw") {
         if let Some(ds) = zfs_dataset_for_mountpoint(&cur_rootfs_path) {
             let out = Command::new("zfs")
@@ -4567,6 +4893,19 @@ mod tests {
         assert!(out.contains("/b/ct-web2-mp0.raw"));
         assert!(out.contains("# cero-ctid: 205"));
         assert!(out.contains("veth205i0"));
+        assert!(!out.contains("# cero-lvmthin:"));
+    }
+
+    #[test]
+    fn parses_lvmthin_marker_and_rejects_non_ct_lv() {
+        assert_eq!(parse_lvm_pool_target("cerove/data").unwrap(), ("cerove".into(), "data".into()));
+        assert!(parse_lvm_pool_target("invalid").is_err());
+        assert_eq!(
+            parse_ct_lvm_marker("lxc.uts.name = web\n# cero-lvmthin: cerove/data:ct-104-disk-0\n"),
+            Some(CtLvmRef { vg: "cerove".into(), thin: "data".into(), lv: "ct-104-disk-0".into() })
+        );
+        assert!(parse_ct_lvm_marker("# cero-lvmthin: cerove/data:vm-100-disk-0\n").is_none());
+        assert!(parse_ct_lvm_marker("# cero-lvmthin: cerove/data:../root\n").is_none());
     }
 
     #[test]
