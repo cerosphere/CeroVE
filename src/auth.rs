@@ -2606,6 +2606,7 @@ enum CborVal {
     Neg(i64),
     Bytes(Vec<u8>),
     Text(String),
+    #[allow(dead_code)]
     Array(Vec<CborVal>),
     Map(Vec<(CborVal, CborVal)>),
     Other,

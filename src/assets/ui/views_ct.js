@@ -34,6 +34,8 @@ export function renderCtView(t, host, toolbar) {
            ${!isAuditor ? `<details class="btn-menu">
              <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
              <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-ct-clone="${esc(ct.name)}">Clone</button>
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="ct|${ct.ctid || 100}|${esc(ct.name)}">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
                ${ct.protection ? `<div class="ctx-menu-sep" role="separator"></div><div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : ""}
              </div>
@@ -47,6 +49,7 @@ export function renderCtView(t, host, toolbar) {
              <div class="btn-menu-pop" role="menu">
                <button type="button" class="ctx-menu-item" role="menuitem" data-ct-clone="${esc(ct.name)}">Clone</button>
                ${ct.is_template ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-ct-tpl="${esc(ct.name)}">Convert to Template</button>`}
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="ct|${ct.ctid || 100}|${esc(ct.name)}">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
                <div class="ctx-menu-sep" role="separator"></div>
                ${ct.protection ? `<div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : `<button type="button" class="ctx-menu-item danger" role="menuitem" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`}

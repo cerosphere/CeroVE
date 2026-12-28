@@ -615,6 +615,7 @@ async function finishTfaLogin(res) {
   if (res.username) state.currentUser = res.username;
   if (res.role) state.currentRole = res.role;
   state.authed = true;
+  api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
   renderAuth();
   await refreshAll();
   maybeEnterPopoutMode();
@@ -725,7 +726,7 @@ function renderAuth() {
     });
   }
   if ($("#logout-btn")) $("#logout-btn").hidden = !state.authed;
-  if ($("#open-password-btn")) $("#open-password-btn").hidden = !state.authed || state.currentRole === "PVEAuditor";
+  if ($("#open-password-btn")) $("#open-password-btn").hidden = !state.authed || state.currentRole === "PVEAuditor" || Boolean(state.currentExternal);
   const umSep = $("#user-menu .ctx-menu-sep");
   if (umSep) umSep.hidden = !state.authed;
   const pill = $("#user-pill");
@@ -1072,6 +1073,7 @@ function bindEvents() {
       if (loginRes.username) state.currentUser = loginRes.username;
       if (loginRes.role) state.currentRole = loginRes.role;
       state.authed = true;
+      api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
       renderAuth();
       await refreshAll();
       maybeEnterPopoutMode();
@@ -1093,6 +1095,7 @@ function bindEvents() {
     state.lastCreatedToken = "";
     state.lastTotpSecret = "";
     state.lastRecoveryCodes = [];
+    state.currentExternal = false;
     state.clusterPeers = [];
     try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
     const nEl = $("#login-notice");
@@ -2076,6 +2079,9 @@ async function boot() {
     }
   }).catch(() => {});
   await refreshAll();
+  if (state.authed) {
+    api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
+  }
   if (maybeEnterPopoutMode()) return;
   if (state.authed) autoConnectTabConsole();
   setInterval(() => {

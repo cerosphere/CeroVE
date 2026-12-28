@@ -51,6 +51,8 @@ export function renderVmView(t, host, toolbar) {
            ${!isAuditor ? `<details class="btn-menu">
              <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
              <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-vm-clone="${vm.id}">Clone</button>
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="vm|${vm.id}|">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
                ${vm.protection ? `<div class="ctx-menu-sep" role="separator"></div><div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : ""}
              </div>
@@ -63,6 +65,7 @@ export function renderVmView(t, host, toolbar) {
              <div class="btn-menu-pop" role="menu">
                <button type="button" class="ctx-menu-item" role="menuitem" data-vm-clone="${vm.id}">Clone</button>
                ${vm.is_template ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-vm-tpl="${vm.id}">Convert to Template</button>`}
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="vm|${vm.id}|">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
                <div class="ctx-menu-sep" role="separator"></div>
                ${vm.protection ? `<div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : `<button type="button" class="ctx-menu-item danger" role="menuitem" data-vm-del="${vm.id}">Remove</button>`}

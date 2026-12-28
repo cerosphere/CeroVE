@@ -2964,8 +2964,89 @@ fn resize_raw_loop_image(clean: &str, label: &str, img_path: &str, size_gb: u64,
     Ok(format!("Resized CT '{clean}' {label} from {cur_gb} GiB to {target_gb} GiB"))
 }
 
+struct CtFreezeGuard {
+    name: String,
+    active: bool,
+}
+
+impl CtFreezeGuard {
+    fn freeze(name: &str) -> Result<Self, String> {
+        let out = Command::new("lxc-freeze")
+            .args(["-n", name])
+            .output()
+            .map_err(|e| format!("lxc-freeze failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("lxc-freeze failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(Self { name: name.to_string(), active: true })
+    }
+}
+
+impl Drop for CtFreezeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = Command::new("lxc-unfreeze").args(["-n", &self.name]).status();
+        }
+    }
+}
+
+fn validate_ct_clone_mode(raw_cfg: &str, linked: bool) -> Result<(), String> {
+    let is_tpl = raw_cfg.lines().any(|l| l.trim() == "# cero-template");
+    if linked && !is_tpl {
+        return Err("Linked clones require a template CT".into());
+    }
+    Ok(())
+}
+
+fn rewrite_cloned_ct_config(
+    raw_cfg: &str,
+    dst: &str,
+    new_id: u32,
+    new_rootfs_line: Option<&str>,
+    mp_rewrites: &[(String, String)],
+) -> String {
+    let mut lines: Vec<String> = raw_cfg
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            let is_net_reset = (0..=7usize).any(|idx| {
+                t.starts_with(&format!("lxc.net.{idx}.veth.pair"))
+                    || t.starts_with(&format!("lxc.net.{idx}.hwaddr"))
+            });
+            let drop_root = new_rootfs_line.is_some()
+                && (t.starts_with("lxc.uts.name") || t.starts_with("lxc.rootfs.path"));
+            t != "# cero-template"
+                && t != "# cero-protection: 1"
+                && !t.starts_with("# cero-ctid:")
+                && !is_net_reset
+                && !drop_root
+        })
+        .map(|l| {
+            let mut s = l.to_string();
+            for (old_p, new_p) in mp_rewrites {
+                if s.contains(old_p) {
+                    s = s.replace(old_p, new_p);
+                }
+            }
+            s
+        })
+        .collect();
+    if let Some(rf) = new_rootfs_line {
+        lines.push(format!("lxc.uts.name = {dst}"));
+        lines.push(rf.to_string());
+    }
+    lines.push(format!("# cero-ctid: {new_id}"));
+    lines.push(format!("lxc.net.0.veth.pair = veth{new_id}i0"));
+    for idx in 1..=7usize {
+        if lines.iter().any(|l| l.trim().starts_with(&format!("lxc.net.{idx}.type"))) {
+            lines.push(format!("lxc.net.{idx}.veth.pair = veth{new_id}i{idx}"));
+        }
+    }
+    normalize_lxc_net_order(&lines.join("\n"))
+}
+
 pub fn clone_container(src: &str, dst: &str) -> Result<String, String> {
-    clone_container_opts(src, dst, None, None)
+    clone_container_full_opts(src, dst, None, None, false)
 }
 
 pub fn clone_container_opts(
@@ -2974,12 +3055,25 @@ pub fn clone_container_opts(
     target_id: Option<u32>,
     target_storage: Option<&str>,
 ) -> Result<String, String> {
+    clone_container_full_opts(src, dst, target_id, target_storage, false)
+}
+
+pub fn clone_container_full_opts(
+    src: &str,
+    dst: &str,
+    target_id: Option<u32>,
+    target_storage: Option<&str>,
+    linked: bool,
+) -> Result<String, String> {
     let s = sanitize_tag(src)?;
     let d = sanitize_tag(dst)?;
     let dst_dir = format!("/var/lib/lxc/{d}");
     if Path::new(&dst_dir).exists() {
         return Err(format!("Container '{d}' already exists"));
     }
+    let raw_cfg = fs::read_to_string(format!("/var/lib/lxc/{s}/config"))
+        .map_err(|e| format!("Source CT '{s}' config not readable: {e}"))?;
+    validate_ct_clone_mode(&raw_cfg, linked)?;
     let new_id = if let Some(cid) = target_id {
         if let Some(owner) = crate::kvm::guest_id_in_use(cid) {
             return Err(format!("Guest ID {cid} is already used by {owner}"));
@@ -2988,115 +3082,110 @@ pub fn clone_container_opts(
     } else {
         crate::kvm::next_vm_id(&crate::kvm::list_vms().unwrap_or_default())
     };
-    let (_, _, _, _, _, _, _, _, _, _, _, _, _, src_rootfs) = read_ct_config_meta(&s);
+    let is_running = find_ct_pid(&s).is_some();
+    let (_, _, _, _, _, _, _, _, _, src_mounts, _, _, _, src_rootfs) = read_ct_config_meta(&s);
     if src_rootfs.ends_with(".raw") && Path::new(&src_rootfs).exists() {
-        if find_ct_pid(&s).is_some() {
-            return Err(format!("Stop CT '{s}' first before cloning its .raw disk"));
-        }
         let images_dir = crate::storage_pools::pool_root(target_storage).join("images");
         fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
         let dst_raw = images_dir.join(format!("ct-{d}.raw"));
         let dst_raw_str = dst_raw.to_string_lossy().to_string();
-        let cp = Command::new("cp")
-            .args(["--reflink=auto", "--sparse=always", &src_rootfs, &dst_raw_str])
-            .output();
-        if !matches!(cp, Ok(ref o) if o.status.success()) {
-            fs::copy(&src_rootfs, &dst_raw).map_err(|e| format!("copy .raw disk failed: {e}"))?;
-        }
-        fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir dst ct failed: {e}"))?;
-        let (_, _, _, _, _, _, _, _, _, src_mounts, _, _, _, _) = read_ct_config_meta(&s);
+        let mut created_files = vec![dst_raw.clone()];
         let (_, _, _, _, _, src_mps) = read_ct_pve_meta(&s, &src_mounts);
-        let raw_cfg = fs::read_to_string(format!("/var/lib/lxc/{s}/config")).unwrap_or_default();
-        let mut lines: Vec<String> = raw_cfg
-            .lines()
-            .filter(|l| {
-                let t = l.trim();
-                let is_net_reset = (1..=7).any(|i| {
-                    t.starts_with(&format!("lxc.net.{i}.hwaddr"))
-                        || t.starts_with(&format!("lxc.net.{i}.veth.pair"))
-                });
-                t != "# cero-template"
-                    && t != "# cero-protection: 1"
-                    && !t.starts_with("# cero-ctid:")
-                    && !t.starts_with("lxc.net.0.veth.pair")
-                    && !t.starts_with("lxc.net.0.hwaddr")
-                    && !t.starts_with("lxc.uts.name")
-                    && !t.starts_with("lxc.rootfs.path")
-                    && !is_net_reset
-            })
-            .map(String::from)
-            .collect();
-        for row in src_mps {
-            let cols: Vec<&str> = row.split('|').collect();
-            if cols.len() >= 2 {
-                let mp_tag = cols[0];
-                let src_mp_raw = cols[1];
-                if Path::new(src_mp_raw).is_file() {
-                    let dst_mp_raw = images_dir.join(format!("ct-{d}-{mp_tag}.raw"));
-                    let dst_mp_str = dst_mp_raw.to_string_lossy().to_string();
-                    let cp_mp = Command::new("cp")
-                        .args(["--reflink=auto", "--sparse=always", src_mp_raw, &dst_mp_str])
-                        .output();
-                    if !matches!(cp_mp, Ok(ref o) if o.status.success()) {
-                        let _ = fs::copy(src_mp_raw, &dst_mp_raw);
-                    }
-                    for l in &mut lines {
-                        if l.contains(src_mp_raw) {
-                            *l = l.replace(src_mp_raw, &dst_mp_str);
+        let copy_res = (|| -> Result<Vec<(String, String)>, String> {
+            let _freeze = if is_running { Some(CtFreezeGuard::freeze(&s)?) } else { None };
+            if linked {
+                let cp = Command::new("cp")
+                    .args(["--reflink=always", "--sparse=always", &src_rootfs, &dst_raw_str])
+                    .output()
+                    .map_err(|e| format!("reflink clone failed: {e}"))?;
+                if !cp.status.success() {
+                    return Err(format!(
+                        "Linked clone requires reflink-capable filesystem (e.g. btrfs): {}",
+                        String::from_utf8_lossy(&cp.stderr).trim()
+                    ));
+                }
+            } else {
+                let cp = Command::new("cp")
+                    .args(["--reflink=auto", "--sparse=always", &src_rootfs, &dst_raw_str])
+                    .output();
+                if !matches!(cp, Ok(ref o) if o.status.success()) {
+                    fs::copy(&src_rootfs, &dst_raw).map_err(|e| format!("copy .raw disk failed: {e}"))?;
+                }
+            }
+            let mut mp_rewrites = Vec::new();
+            for row in src_mps {
+                let cols: Vec<&str> = row.split('|').collect();
+                if cols.len() >= 2 {
+                    let mp_tag = cols[0];
+                    let src_mp_raw = cols[1];
+                    if Path::new(src_mp_raw).is_file() {
+                        let dst_mp_raw = images_dir.join(format!("ct-{d}-{mp_tag}.raw"));
+                        let dst_mp_str = dst_mp_raw.to_string_lossy().to_string();
+                        created_files.push(dst_mp_raw.clone());
+                        let flag = if linked { "--reflink=always" } else { "--reflink=auto" };
+                        let cp_mp = Command::new("cp")
+                            .args([flag, "--sparse=always", src_mp_raw, &dst_mp_str])
+                            .output();
+                        if !matches!(cp_mp, Ok(ref o) if o.status.success()) {
+                            if linked {
+                                return Err(format!("Linked clone failed for mountpoint {mp_tag}: filesystem does not support reflink"));
+                            }
+                            fs::copy(src_mp_raw, &dst_mp_raw).map_err(|e| format!("copy {mp_tag} failed: {e}"))?;
                         }
+                        mp_rewrites.push((src_mp_raw.to_string(), dst_mp_str));
                     }
                 }
             }
-        }
-        for idx in 1..=7usize {
-            if lines.iter().any(|l| l.trim().starts_with(&format!("lxc.net.{idx}.type"))) {
-                lines.push(format!("lxc.net.{idx}.veth.pair = veth{new_id}i{idx}"));
+            Ok(mp_rewrites)
+        })();
+        let mp_rewrites = match copy_res {
+            Ok(m) => m,
+            Err(e) => {
+                for p in created_files { let _ = fs::remove_file(p); }
+                return Err(e);
             }
+        };
+        if let Err(e) = fs::create_dir_all(&dst_dir).map_err(|e| format!("mkdir dst ct failed: {e}")) {
+            for p in created_files { let _ = fs::remove_file(p); }
+            return Err(e);
         }
-        lines.push(format!("lxc.uts.name = {d}"));
-        lines.push(format!("lxc.rootfs.path = loop:{dst_raw_str}"));
-        lines.push(format!("# cero-ctid: {new_id}"));
-        lines.push(format!("lxc.net.0.veth.pair = veth{new_id}i0"));
-        fs::write(format!("{dst_dir}/config"), normalize_lxc_net_order(&lines.join("\n"))).map_err(|e| e.to_string())?;
+        let cfg_text = rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = loop:{dst_raw_str}")), &mp_rewrites);
+        if let Err(e) = fs::write(format!("{dst_dir}/config"), cfg_text).map_err(|e| e.to_string()) {
+            let _ = fs::remove_dir_all(&dst_dir);
+            for p in created_files { let _ = fs::remove_file(p); }
+            return Err(e);
+        }
         sync_ct_network_to_rootfs(&d);
-        return Ok(format!("Cloned .raw CT '{s}' to '{d}' (ID {new_id})"));
+        let mode_lbl = if linked { "Linked-cloned" } else if is_running { "Online-cloned" } else { "Cloned" };
+        return Ok(format!("{mode_lbl} .raw CT '{s}' to '{d}' (ID {new_id})"));
     }
 
-    let out = Command::new("lxc-copy")
-        .args(["-n", &s, "-N", &d])
-        .output()
-        .map_err(|e| format!("lxc-copy failed: {e}"))?;
+    let copy_res = {
+        let _freeze = if is_running && !linked { Some(CtFreezeGuard::freeze(&s)?) } else { None };
+        let mut cmd = Command::new("lxc-copy");
+        cmd.args(["-n", &s, "-N", &d]);
+        if linked {
+            cmd.args(["-s", "-B", "overlayfs"]);
+        }
+        cmd.output().map_err(|e| format!("lxc-copy failed: {e}"))
+    };
+    let out = match copy_res {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dst_dir);
+            return Err(e);
+        }
+    };
     if !out.status.success() {
+        let _ = fs::remove_dir_all(&dst_dir);
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    // Strip template marker & assign unique CTID on clone
     let cfg_path = format!("{dst_dir}/config");
     if let Ok(cfg) = fs::read_to_string(&cfg_path) {
-        let mut cleaned: Vec<String> = cfg
-            .lines()
-            .filter(|l| {
-                let t = l.trim();
-                let is_net_reset = (0..=7usize).any(|idx| {
-                    t.starts_with(&format!("lxc.net.{idx}.veth.pair"))
-                        || t.starts_with(&format!("lxc.net.{idx}.hwaddr"))
-                });
-                t != "# cero-template"
-                    && t != "# cero-protection: 1"
-                    && !t.starts_with("# cero-ctid:")
-                    && !is_net_reset
-            })
-            .map(String::from)
-            .collect();
-        cleaned.push(format!("# cero-ctid: {new_id}"));
-        cleaned.push(format!("lxc.net.0.veth.pair = veth{new_id}i0"));
-        for idx in 1..=7usize {
-            if cleaned.iter().any(|l| l.trim().starts_with(&format!("lxc.net.{idx}.type"))) {
-                cleaned.push(format!("lxc.net.{idx}.veth.pair = veth{new_id}i{idx}"));
-            }
-        }
-        let _ = fs::write(&cfg_path, normalize_lxc_net_order(&cleaned.join("\n")));
+        let _ = fs::write(&cfg_path, rewrite_cloned_ct_config(&cfg, &d, new_id, None, &[]));
     }
-    Ok(format!("Cloned CT '{s}' to '{d}' (ID {new_id})"))
+    let mode_lbl = if linked { "Linked-cloned" } else if is_running { "Online-cloned" } else { "Cloned" };
+    Ok(format!("{mode_lbl} CT '{s}' to '{d}' (ID {new_id})"))
 }
 
 pub fn move_ct_volume(name: &str, target_storage: &str) -> Result<String, String> {
@@ -4452,6 +4541,33 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ct_clone_mode_requires_template_for_linked() {
+        assert!(validate_ct_clone_mode("lxc.uts.name = web\n", true).is_err());
+        assert!(validate_ct_clone_mode("lxc.uts.name = web\n", false).is_ok());
+        assert!(validate_ct_clone_mode("lxc.uts.name = tpl\n# cero-template\n", true).is_ok());
+    }
+
+    #[test]
+    fn rewrite_cloned_ct_config_strips_markers_and_updates_ids() {
+        let src = "lxc.uts.name = tpl\nlxc.rootfs.path = loop:/a/ct-tpl.raw\nlxc.net.0.type = veth\nlxc.net.0.hwaddr = aa:bb\nlxc.net.0.veth.pair = veth100i0\nlxc.mount.entry = /a/mp0.raw mnt none bind 0 0\n# cero-template\n# cero-protection: 1\n# cero-ctid: 100\n";
+        let out = rewrite_cloned_ct_config(
+            src,
+            "web2",
+            205,
+            Some("lxc.rootfs.path = loop:/b/ct-web2.raw"),
+            &[("/a/mp0.raw".into(), "/b/ct-web2-mp0.raw".into())],
+        );
+        assert!(!out.contains("# cero-template"));
+        assert!(!out.contains("# cero-protection: 1"));
+        assert!(!out.contains("hwaddr"));
+        assert!(out.contains("lxc.uts.name = web2"));
+        assert!(out.contains("lxc.rootfs.path = loop:/b/ct-web2.raw"));
+        assert!(out.contains("/b/ct-web2-mp0.raw"));
+        assert!(out.contains("# cero-ctid: 205"));
+        assert!(out.contains("veth205i0"));
+    }
 
     #[test]
     fn parses_lxc_ls_output() {

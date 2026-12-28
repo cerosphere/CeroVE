@@ -75,19 +75,19 @@ use cero_core::firewall::{
     FwOptions, GuestFwOptions, UpdateFirewallRuleRequest,
 };
 use cero_core::kvm::{
-    add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
+    add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, clone_vm_online_opts, convert_to_template, create_snapshot,
     create_vm, delete_custom_cpu_model, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
     generate_cloudinit_iso, get_vm_config, import_vm_disk, list_custom_cpu_models, list_mappings, list_mdev_devices, list_pci_devices, list_qemu_machine_types, list_sriov_devices,
     list_snapshots, list_usb_devices, list_vms, move_vm_disk_live_opts, qga_exec,
     qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu,
     qmp_live_delete_snapshot, qmp_live_rollback, qmp_live_snapshot_opts, qmp_monitor_command,
-    qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
+    qmp_shutdown, qmp_simple_action, read_running_pid, record_snapshot_meta, remove_vm_extra_disk,
     resize_vm_disk_idx, revert_vm_pending, rollback_snapshot, sanitize_tag, set_sriov_numvfs, start_vm, stop_vm,
     update_vm, upsert_custom_cpu_model, upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, CustomCpuModel, ResourceMapping,
     UpdateVmRequest,
 };
 use cero_core::lxc::{
-    clone_container_opts, container_action, convert_ct_to_template, create_container,
+    clone_container_full_opts, container_action, convert_ct_to_template, create_container,
     create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in,
     download_lxc_template_in, download_lxc_template_url_in, list_containers, list_ct_snapshots,
     list_local_lxc_templates_in, list_lxc_templates_in, move_ct_volume_opts, pull_oci_template_in,
@@ -197,6 +197,8 @@ struct CloneVmRequest {
 struct CloneCtRequest {
     name: String,
     target_id: Option<u32>,
+    #[serde(default)]
+    linked: bool,
     target_storage: Option<String>,
 }
 
@@ -1114,7 +1116,7 @@ async fn api_login(State(state): State<AppState>, in_headers: HeaderMap, Json(re
 
 async fn api_auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     match require_auth(&state, &headers).await {
-        Ok(info) => Json(json!({ "username": info.username, "role": info.role })).into_response(),
+        Ok(info) => Json(json!({ "username": info.username, "role": info.role, "external": info.external })).into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -2746,7 +2748,8 @@ async fn api_clone_ct(State(state): State<AppState>, headers: HeaderMap, Path(na
     let dst_c = req.name.clone();
     let tid = req.target_id;
     let tst = req.target_storage.clone();
-    let res = tokio::task::spawn_blocking(move || clone_container_opts(&src_c, &dst_c, tid, tst.as_deref()))
+    let linked = req.linked;
+    let res = tokio::task::spawn_blocking(move || clone_container_full_opts(&src_c, &dst_c, tid, tst.as_deref(), linked))
         .await
         .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")));
     state.tasks.record_instant("ct-clone", &format!("{name}->{}", req.name), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
@@ -3439,7 +3442,17 @@ async fn api_clone_vm(
     if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Clone").await {
         return e.into_response();
     }
-    let res = clone_vm_full_opts(id, &req.name, req.target_id, req.linked.unwrap_or(false), req.target_storage.as_deref());
+    let linked = req.linked.unwrap_or(false);
+    let res = if !linked && read_running_pid(id).is_some() {
+        clone_vm_online_opts(id, &req.name, req.target_id, req.target_storage.as_deref()).await
+    } else {
+        let name = req.name.clone();
+        let tid = req.target_id;
+        let tst = req.target_storage.clone();
+        tokio::task::spawn_blocking(move || clone_vm_full_opts(id, &name, tid, linked, tst.as_deref()))
+            .await
+            .unwrap_or_else(|e| Err(format!("vm-clone task panicked: {e}")))
+    };
     state
         .tasks
         .record_instant("vm-clone", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
