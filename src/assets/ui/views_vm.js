@@ -51,6 +51,8 @@ export function renderVmView(t, host, toolbar) {
            ${!isAuditor ? `<details class="btn-menu">
              <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
              <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-vm-clone="${vm.id}">Clone</button>
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="vm|${vm.id}|">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
                ${vm.protection ? `<div class="ctx-menu-sep" role="separator"></div><div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : ""}
              </div>
@@ -63,6 +65,7 @@ export function renderVmView(t, host, toolbar) {
              <div class="btn-menu-pop" role="menu">
                <button type="button" class="ctx-menu-item" role="menuitem" data-vm-clone="${vm.id}">Clone</button>
                ${vm.is_template ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-vm-tpl="${vm.id}">Convert to Template</button>`}
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="vm|${vm.id}|">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
                <div class="ctx-menu-sep" role="separator"></div>
                ${vm.protection ? `<div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : `<button type="button" class="ctx-menu-item danger" role="menuitem" data-vm-del="${vm.id}">Remove</button>`}
@@ -95,6 +98,11 @@ export function renderVmView(t, host, toolbar) {
               <tr><td>Network</td><td>${vm.net_mode === "none" ? `<span class="muted">None (No NIC)</span>` : vm.net_mode === "nat" ? `<code>NAT (User-mode)</code> · <code>${esc(vm.nic_model || "virtio")}</code>` : `<code>${esc(vm.bridge)}</code>${vm.vlan ? ` (VLAN ${vm.vlan})` : ""}`} · VNC <code>${vm.vnc_port}</code></td></tr>
               <tr><td>IPs (Guest Agent)</td><td><code>${esc((vm.guest_ips || []).join(", ") || (vm.agent ? "Waiting for qemu-guest-agent..." : "Agent disabled"))}</code></td></tr>
               <tr><td>Security / Features</td><td>${vm.tpm2 ? "TPM 2.0" : "No TPM"} · ${vm.secure_boot ? "Secure Boot" : "Standard EFI/BIOS"} · ${vm.agent ? "QGA On" : "QGA Off"}${vm.protection ? " · Protected" : ""}</td></tr>
+              ${(() => {
+                const ips = (vm.guest_ips || []).map((x) => String(x).split("/")[0].trim()).filter(Boolean);
+                const hits = ips.length ? (state.wafConfig?.sites || []).filter((s) => s.enabled && ips.some((ip) => String(s.upstream || "").includes(`://${ip}:`))) : [];
+                return `<tr><td>WAF</td><td>${hits.length ? hits.map((s) => `<span class="status-tag ${s.mode === "block" ? "status-running" : "status-paused"}">${esc(s.domain)} (${esc(s.mode)})</span>`).join(" ") : `<span class="muted">Not routed</span>`}</td></tr>`;
+              })()}
             </tbody></table>
             ${running && vm.agent !== false ? `<div class="action-row" style="margin-top:8px;"><span class="muted" style="font-size:0.76rem;">QGA:</span><button type="button" class="btn-secondary btn-xs" data-vm-qga="${vm.id}|ping">Ping</button><button type="button" class="btn-secondary btn-xs" data-vm-qga="${vm.id}|fsfreeze">FS-Freeze</button><button type="button" class="btn-secondary btn-xs" data-vm-qga="${vm.id}|fsthaw">FS-Thaw</button><button type="button" class="btn-secondary btn-xs" data-vm-qga="${vm.id}|fstrim">FS-Trim</button><button type="button" class="btn-secondary btn-xs" data-vm-qga="${vm.id}|reboot">QGA Reboot</button></div>` : ""}
           </section>

@@ -64,6 +64,7 @@ pub struct CephOverview {
 pub struct QuorumStatus {
     pub corosync_installed: bool,
     pub quorate: bool,
+    pub expected_votes: usize,
     pub raw: String,
 }
 
@@ -251,6 +252,8 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
     fs::write("/etc/ceph/ceph.conf", conf).map_err(|e| e.to_string())?;
     let script = format!(
         "set -e; \
+         trap 'rm -f /tmp/ceph.mon.keyring /tmp/monmap' EXIT; \
+         umask 077; \
          ceph-authtool --create-keyring /tmp/ceph.mon.keyring --gen-key -n mon. --cap mon 'allow *'; \
          ceph-authtool --create-keyring /etc/ceph/ceph.client.admin.keyring --gen-key -n client.admin --cap mon 'allow *' --cap osd 'allow *' --cap mds 'allow *' --cap mgr 'allow *'; \
          ceph-authtool /tmp/ceph.mon.keyring --import-keyring /etc/ceph/ceph.client.admin.keyring; \
@@ -263,7 +266,9 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
          chmod 600 /var/lib/ceph/bootstrap-osd/ceph.keyring; \
          ceph auth get-or-create mgr.{host} mon 'allow profile mgr' osd 'allow *' mds 'allow *' -o /var/lib/ceph/mgr/ceph-{host}/keyring; \
          chown -R ceph:ceph /var/lib/ceph/mgr/ceph-{host} /var/lib/ceph/bootstrap-osd /var/lib/ceph/bootstrap-mds /var/lib/ceph/bootstrap-mgr || true; \
-         systemctl enable --now ceph-mgr@{host}"
+         systemctl enable --now ceph-mgr@{host}; \
+         ceph mon enable-msgr2 >/dev/null 2>&1 || true; \
+         ceph config set mon auth_allow_insecure_global_id_reclaim false >/dev/null 2>&1 || true"
     );
     let out = Command::new("bash")
         .args(["-c", &script])
@@ -489,6 +494,52 @@ pub fn list_ceph_osds() -> Vec<serde_json::Value> {
         .collect()
 }
 
+pub fn update_ceph_conf_mons(conf: &str, members: &[String], hosts: &[String]) -> String {
+    let mem_line = format!("mon initial members = {}", members.join(", "));
+    let host_line = format!("mon host = {}", hosts.join(", "));
+    let mut saw_mem = false;
+    let mut saw_host = false;
+    let mut out: Vec<String> = Vec::new();
+    for line in conf.lines() {
+        let t = line.trim();
+        if t.starts_with("mon initial members") && t.contains('=') {
+            out.push(mem_line.clone());
+            saw_mem = true;
+        } else if t.starts_with("mon host") && t.contains('=') {
+            out.push(host_line.clone());
+            saw_host = true;
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !saw_mem {
+        out.push(mem_line);
+    }
+    if !saw_host {
+        out.push(host_line);
+    }
+    out.join("\n") + "\n"
+}
+
+fn ceph_conf_list(conf: &str, key: &str) -> Vec<String> {
+    conf.lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            if k.trim() == key {
+                Some(
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
 pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
     let cluster = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
     if !std::path::Path::new("/etc/ceph/ceph.conf").exists() {
@@ -497,11 +548,18 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
     let local_host = fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "cerove".into());
+    let mut conf = fs::read_to_string("/etc/ceph/ceph.conf").map_err(|e| e.to_string())?;
+    let mut mon_members = ceph_conf_list(&conf, "mon initial members");
+    let mut mon_hosts = ceph_conf_list(&conf, "mon host");
+    let mut joined_peers: Vec<(String, String)> = Vec::new();
     let mut synced = 0usize;
     for node in &cluster.nodes {
         if node.name == local_host {
             continue;
         }
+        let Ok(peer_name) = sanitize_tag(&node.name) else {
+            continue;
+        };
         let host = node
             .endpoint
             .trim_start_matches("https://")
@@ -513,7 +571,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
             .next()
             .unwrap_or("")
             .to_string();
-        if host.is_empty() || host == "127.0.0.1" {
+        if host.is_empty() || host == "127.0.0.1" || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
             continue;
         }
         let _ = tokio::process::Command::new("ssh")
@@ -537,26 +595,128 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
             .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), "chmod 600 /etc/ceph/admin.secret /var/lib/ceph/bootstrap-osd/ceph.keyring 2>/dev/null || true; chown -R ceph:ceph /var/lib/ceph /etc/ceph 2>/dev/null || true"])
             .status()
             .await;
+
+        // Promote peer into a Ceph MON + MGR HA member when Ceph is installed and its MON keyring does not exist yet.
+        let mon_state = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("which ceph-mon >/dev/null 2>&1 || echo NO_CEPH; test -f '/var/lib/ceph/mon/ceph-{peer_name}/keyring' && echo HAS_MON || echo NEED_MON"),
+            ])
+            .output()
+            .await;
+        let state_txt = mon_state.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        if !state_txt.contains("NO_CEPH") && state_txt.contains("NEED_MON") {
+            // Fetch monmap and mon keyring while cluster is still quorate; adding mon before mkfs deadlocks getmap.
+            let add_out = tokio::process::Command::new("bash")
+                .args([
+                    "-c",
+                    &format!(
+                        "set -e; umask 077; \
+                         timeout 20 ceph mon getmap -o /tmp/cero-monmap; \
+                         timeout 20 ceph auth get mon. -o /tmp/cero-mon.keyring"
+                    ),
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("Failed preparing Ceph MON join for '{peer_name}': {e}"))?;
+            if !add_out.status.success() {
+                let _ = fs::remove_file("/tmp/cero-monmap");
+                let _ = fs::remove_file("/tmp/cero-mon.keyring");
+                return Err(format!("Ceph mon getmap failed for '{peer_name}': {}", String::from_utf8_lossy(&add_out.stderr).trim()));
+            }
+            let monmap_scp = tokio::process::Command::new("scp")
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/tmp/cero-monmap", "/tmp/cero-mon.keyring", &format!("root@{host}:/tmp/")])
+                .status()
+                .await;
+            let _ = fs::remove_file("/tmp/cero-monmap");
+            let _ = fs::remove_file("/tmp/cero-mon.keyring");
+            if !matches!(monmap_scp, Ok(s) if s.success()) {
+                return Err(format!("Failed copying Ceph monmap/keyring to '{peer_name}'"));
+            }
+            let mut next_members = mon_members.clone();
+            if !next_members.iter().any(|m| m == &peer_name) {
+                next_members.push(peer_name.clone());
+            }
+            let mut next_hosts = mon_hosts.clone();
+            if !next_hosts.iter().any(|h| h == &host) {
+                next_hosts.push(host.clone());
+            }
+            let next_conf = update_ceph_conf_mons(&conf, &next_members, &next_hosts);
+            let _ = fs::write("/etc/ceph/ceph.conf", &next_conf);
+            let _ = tokio::process::Command::new("scp")
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
+                .status()
+                .await;
+            let init_cmd = format!(
+                "set -e; trap 'rm -f /tmp/cero-monmap /tmp/cero-mon.keyring' EXIT; umask 077; \
+                 mkdir -p '/var/lib/ceph/mon/ceph-{peer_name}' '/var/lib/ceph/mgr/ceph-{peer_name}'; \
+                 ceph-mon --mkfs -i '{peer_name}' --monmap /tmp/cero-monmap --keyring /tmp/cero-mon.keyring --public-addr '{host}'; \
+                 chown -R ceph:ceph '/var/lib/ceph/mon/ceph-{peer_name}'; \
+                 systemctl enable --now 'ceph-mon@{peer_name}'; \
+                 for _ in $(seq 1 15); do timeout 5 ceph -s >/dev/null 2>&1 && break; sleep 1; done; \
+                 timeout 20 ceph auth get-or-create 'mgr.{peer_name}' mon 'allow profile mgr' osd 'allow *' mds 'allow *' -o '/var/lib/ceph/mgr/ceph-{peer_name}/keyring'; \
+                 chown -R ceph:ceph '/var/lib/ceph/mgr/ceph-{peer_name}'; \
+                 systemctl enable --now 'ceph-mgr@{peer_name}'"
+            );
+            let mon_out = tokio::process::Command::new("ssh")
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &init_cmd])
+                .output()
+                .await
+                .map_err(|e| format!("Failed starting Ceph MON/MGR on '{peer_name}': {e}"))?;
+            if !mon_out.status.success() {
+                let _ = fs::write("/etc/ceph/ceph.conf", &conf);
+                return Err(format!("Ceph MON/MGR init failed on '{peer_name}': {}", String::from_utf8_lossy(&mon_out.stderr).trim()));
+            }
+            mon_members = next_members;
+            mon_hosts = next_hosts;
+            conf = next_conf;
+        }
+        joined_peers.push((peer_name, host));
         synced += 1;
+    }
+    if !joined_peers.is_empty() {
+        let _ = tokio::process::Command::new("ceph").args(["mon", "enable-msgr2"]).status().await;
+        for (_, host) in &joined_peers {
+            let _ = tokio::process::Command::new("scp")
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
+                .status()
+                .await;
+        }
     }
     Ok(synced)
 }
 
 // --- Corosync Quorum ---
 
+pub fn parse_corosync_expected_votes(raw: &str) -> usize {
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Expected votes:") {
+            if let Ok(v) = rest.trim().parse::<usize>() {
+                return v;
+            }
+        }
+    }
+    0
+}
+
 pub fn quorum_status() -> QuorumStatus {
     let Ok(out) = Command::new("corosync-quorumtool").arg("-s").output() else {
         return QuorumStatus {
             corosync_installed: false,
             quorate: false,
+            expected_votes: 0,
             raw: "corosync not installed. Click 'Init Corosync Config' or apt install corosync.".into(),
         };
     };
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let quorate = text.contains("Quorate:          Yes") || text.contains("Quorate: Yes");
+    let expected_votes = parse_corosync_expected_votes(&text);
     QuorumStatus {
         corosync_installed: true,
         quorate,
+        expected_votes,
         raw: if text.trim().is_empty() {
             String::from_utf8_lossy(&out.stderr).trim().to_string()
         } else {
@@ -602,12 +762,35 @@ pub fn init_corosync() -> Result<String, String> {
     let conf = render_corosync_conf()?;
     let _ = fs::create_dir_all("/etc/corosync");
     if !std::path::Path::new("/etc/corosync/authkey").exists() {
-        let _ = Command::new("corosync-keygen").arg("-l").status();
+        let kg = Command::new("corosync-keygen")
+            .arg("-l")
+            .output()
+            .map_err(|e| format!("corosync-keygen failed: {e}"))?;
+        if !kg.status.success() {
+            return Err(format!(
+                "corosync-keygen failed: {}",
+                String::from_utf8_lossy(&kg.stderr).trim()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions("/etc/corosync/authkey", fs::Permissions::from_mode(0o400));
+        }
     }
     fs::write("/etc/corosync/corosync.conf", &conf)
         .map_err(|e| format!("Failed writing /etc/corosync/corosync.conf: {e}"))?;
     let _ = Command::new("systemctl").args(["enable", "corosync"]).status();
-    let _ = Command::new("systemctl").args(["restart", "corosync"]).status();
+    let rs = Command::new("systemctl")
+        .args(["restart", "corosync"])
+        .output()
+        .map_err(|e| format!("systemctl restart corosync failed: {e}"))?;
+    if !rs.status.success() {
+        return Err(format!(
+            "Failed restarting corosync: {}",
+            String::from_utf8_lossy(&rs.stderr).trim()
+        ));
+    }
     Ok(conf)
 }
 
@@ -945,5 +1128,17 @@ mod tests {
         assert_eq!(validate_ceph_scrub_target("2.1f").unwrap(), "2.1f");
         assert!(validate_ceph_scrub_target("--force").is_err());
         assert!(validate_ceph_scrub_target("osd.abc").is_err());
+    }
+
+    #[test]
+    fn updates_ceph_conf_mon_members_and_hosts() {
+        let base = "[global]\nfsid = abc\nmon initial members = lab1\nmon host = 192.168.56.21\n";
+        let out = update_ceph_conf_mons(
+            base,
+            &["lab1".into(), "lab2".into(), "lab3".into()],
+            &["192.168.56.21".into(), "192.168.56.22".into(), "192.168.56.23".into()],
+        );
+        assert!(out.contains("mon initial members = lab1, lab2, lab3"));
+        assert!(out.contains("mon host = 192.168.56.21, 192.168.56.22, 192.168.56.23"));
     }
 }

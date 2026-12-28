@@ -285,7 +285,7 @@ pub async fn create_vm_incremental_backup(
     Ok(fname)
 }
 
-async fn qmp_run_drive_backup(id: u32, dev_id: &str, dst_path: &Path) -> Result<(), String> {
+pub(crate) async fn qmp_run_drive_backup(id: u32, dev_id: &str, dst_path: &Path) -> Result<(), String> {
     qmp_run_drive_backup_mode(id, dev_id, dst_path, "full", None).await
 }
 

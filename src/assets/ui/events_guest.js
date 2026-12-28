@@ -459,13 +459,26 @@ export async function handleGuestClick(e, ctx) {
     const vmClone = e.target.closest("[data-vm-clone]");
     if (vmClone) {
       const id = vmClone.dataset.vmClone;
+      const vm = state.vms.find((v) => String(v.id) === String(id));
+      if (!state.clusterPeers?.length) await api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {});
+      const localHost = state.telemetry?.hostname || "cerove";
+      const allNodes = [{ name: localHost, online: true }, ...(state.clusterPeers || []).filter((p) => p.name !== localHost)];
       const pools = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
       if ($("#clm-title")) $("#clm-title").textContent = `Clone VM ${id}`;
       if ($("#clm-kind")) $("#clm-kind").value = "vm";
       if ($("#clm-source")) $("#clm-source").value = id;
       if ($("#clm-tid")) $("#clm-tid").value = "";
       if ($("#clm-name")) $("#clm-name").value = `vm-${id}-clone`;
-      if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = false;
+      if ($("#clm-node")) {
+        $("#clm-node").innerHTML = allNodes.map((n) => `<option value="${esc(n.name)}">${esc(n.name)}${n.name === localHost ? " (local)" : (n.online ? " (Online)" : " (Offline)")}</option>`).join("");
+        $("#clm-node").onchange = () => {
+          const isRem = $("#clm-node").value !== localHost;
+          if ($("#clm-linked")) { if (isRem) $("#clm-linked").value = "0"; $("#clm-linked").disabled = isRem; }
+          updateCloneSpaceWarn();
+        };
+      }
+      if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = !vm?.is_template;
+      if ($("#clm-linked")) { $("#clm-linked").value = "0"; $("#clm-linked").disabled = false; }
       if ($("#clm-storage")) $("#clm-storage").innerHTML = [`<option value="">Same as source</option>`, ...pools.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} (${esc(p.kind)})</option>`)].join("");
       updateCloneSpaceWarn();
       $("#clone-modal")?.showModal();
@@ -501,16 +514,71 @@ export async function handleGuestClick(e, ctx) {
     const ctClone = e.target.closest("[data-ct-clone]");
     if (ctClone) {
       const name = ctClone.dataset.ctClone;
+      const ct = state.containers.find((c) => c.name === name);
+      if (!state.clusterPeers?.length) await api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {});
+      const localHost = state.telemetry?.hostname || "cerove";
+      const allNodes = [{ name: localHost, online: true }, ...(state.clusterPeers || []).filter((p) => p.name !== localHost)];
       const pools = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
       if ($("#clm-title")) $("#clm-title").textContent = `Clone CT '${name}'`;
       if ($("#clm-kind")) $("#clm-kind").value = "ct";
       if ($("#clm-source")) $("#clm-source").value = name;
       if ($("#clm-tid")) $("#clm-tid").value = "";
       if ($("#clm-name")) $("#clm-name").value = `${name}-clone`;
-      if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = true;
+      if ($("#clm-node")) {
+        $("#clm-node").innerHTML = allNodes.map((n) => `<option value="${esc(n.name)}">${esc(n.name)}${n.name === localHost ? " (local)" : (n.online ? " (Online)" : " (Offline)")}</option>`).join("");
+        $("#clm-node").onchange = () => {
+          const isRem = $("#clm-node").value !== localHost;
+          if ($("#clm-linked")) { if (isRem) $("#clm-linked").value = "0"; $("#clm-linked").disabled = isRem; }
+          updateCloneSpaceWarn();
+        };
+      }
+      if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = !ct?.is_template;
+      if ($("#clm-linked")) { $("#clm-linked").value = "0"; $("#clm-linked").disabled = false; }
       if ($("#clm-storage")) $("#clm-storage").innerHTML = [`<option value="">Same / local</option>`, ...pools.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} (${esc(p.kind)})</option>`)].join("");
       updateCloneSpaceWarn();
       $("#clone-modal")?.showModal();
+      return true;
+    }
+    const manageHaBtn = e.target.closest("[data-manage-ha]");
+    if (manageHaBtn) {
+      const [rtype, vidStr, ctname = ""] = manageHaBtn.dataset.manageHa.split("|");
+      const vmid = Number(vidStr || 0);
+      await Promise.all([
+        api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}),
+        api("/ha/groups").then((r) => { state.haGroups = r.data || []; }).catch(() => {}),
+      ]);
+      const existing = (state.ha || []).find((h) => Number(h.vmid) === vmid && (rtype === "vm" ? h.resource_type !== "ct" : h.ct_name === ctname || h.resource_type === "ct"));
+      const isId = state.uiLang === "id";
+      if ($("#mha-title")) $("#mha-title").textContent = `${isId ? "Kelola HA" : "Manage HA"} - ${rtype === "ct" ? `CT ${vmid} (${ctname})` : `VM ${vmid}`}`;
+      if ($("#mha-vmid")) $("#mha-vmid").value = String(vmid);
+      if ($("#mha-rtype")) $("#mha-rtype").value = rtype;
+      if ($("#mha-ctname")) $("#mha-ctname").value = ctname;
+      if ($("#mha-group")) {
+        const gOpts = [`<option value="">${isId ? "Tanpa grup (node mana saja)" : "None (any node)"}</option>`, ...(state.haGroups || []).map((g) => `<option value="${esc(g.name)}">${esc(g.name)}</option>`)];
+        $("#mha-group").innerHTML = gOpts.join("");
+        $("#mha-group").value = existing?.group || "";
+      }
+      if ($("#mha-state")) $("#mha-state").value = existing?.desired_state || "started";
+      if ($("#mha-restart")) $("#mha-restart").value = String(existing?.max_restart ?? 1);
+      if ($("#mha-relocate")) $("#mha-relocate").value = String(existing?.max_relocate ?? 1);
+      if ($("#mha-enabled")) $("#mha-enabled").checked = existing ? existing.enabled !== false : true;
+      if ($("#mha-remove-btn")) $("#mha-remove-btn").hidden = !existing;
+      if ($("#mha-error")) { $("#mha-error").textContent = ""; $("#mha-error").hidden = true; }
+      $("#manage-ha-modal")?.showModal();
+      return true;
+    }
+    if (e.target.id === "mha-remove-btn") {
+      const vmid = Number($("#mha-vmid")?.value || 0);
+      if (vmid && (await uiConfirm("Remove from HA", `Remove guest ${vmid} from HA management?`))) {
+        try {
+          await api(`/ha/${vmid}`, "DELETE");
+          $("#manage-ha-modal")?.close();
+          flash(`Removed guest ${vmid} from HA.`);
+          await refreshAll();
+        } catch (err) {
+          if ($("#mha-error")) { $("#mha-error").textContent = err.message; $("#mha-error").hidden = false; }
+        }
+      }
       return true;
     }
     const ctTpl = e.target.closest("[data-ct-tpl]");
@@ -1060,6 +1128,31 @@ export async function handleGuestSubmit(e, formId, ctx) {
       return true;
       return true;
     }
+    if (formId === "manage-ha-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const errEl = $("#mha-error");
+      if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+      try {
+        const vmid = Number(fd.get("vmid") || 0);
+        await api("/ha", "POST", {
+          vmid,
+          resource_type: String(fd.get("resource_type") || "vm"),
+          ct_name: String(fd.get("ct_name") || "") || null,
+          group: String(fd.get("group") || "") || null,
+          desired_state: String(fd.get("desired_state") || "started"),
+          max_restart: Number(fd.get("max_restart") || 1),
+          max_relocate: Number(fd.get("max_relocate") || 1),
+          enabled: $("#mha-enabled")?.checked !== false,
+        });
+        $("#manage-ha-modal")?.close();
+        flash(`HA policy saved for guest ${vmid}.`);
+        await refreshAll();
+      } catch (err) {
+        if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
+      }
+      return true;
+    }
     if (formId === "clone-modal-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -1067,29 +1160,34 @@ export async function handleGuestSubmit(e, formId, ctx) {
       const src = String(fd.get("source_id"));
       const tid = String(fd.get("target_id") || "").trim();
       const st = String(fd.get("target_storage") || "").trim();
+      const tnode = String(fd.get("target_node") || "").trim();
+      const localHost = state.telemetry?.hostname || "cerove";
+      const remoteNode = tnode && tnode !== localHost ? tnode : null;
+      const linked = !remoteNode && String(fd.get("linked") || "0") === "1";
       try {
         if (kind === "vm") {
-          const linked = String(fd.get("linked") || "0") === "1";
-          await api(`/vms/${src}/clone`, "POST", {
+          const res = await api(`/vms/${src}/clone`, "POST", {
             name: String(fd.get("name")),
             target_id: tid ? Number(tid) : null,
             linked,
             target_storage: st || null,
+            target_node: remoteNode,
           });
-          flash(`Cloned VM ${src}.`);
+          flash(res.message || `Cloned VM ${src}${remoteNode ? ` to ${remoteNode}` : ""}.`);
         } else {
-          flash(`Cloning CT ${src}...`);
+          flash(`Cloning CT ${src}${remoteNode ? ` to ${remoteNode}` : ""}...`);
           const res = await api(`/containers/${encodeURIComponent(src)}/clone`, "POST", {
             name: String(fd.get("name")),
             target_id: tid ? Number(tid) : null,
+            linked,
             target_storage: st || null,
+            target_node: remoteNode,
           });
           flash(res.message || `Cloned CT ${src}.`);
         }
         $("#clone-modal")?.close();
         await refreshAll();
       } catch (err) { await uiAlert("Clone Failed", err.message); }
-      return true;
       return true;
     }
     if (formId === "migrate-modal-form") {

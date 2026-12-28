@@ -1,6 +1,6 @@
 [package]
 name = "cero-ve"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Cero VE Native: 1:1 Proxmox-style multi-daemon 100% Rust hypervisor on Debian 13"
@@ -16,6 +16,10 @@ path = "src/bin/cero_proxy.rs"
 [[bin]]
 name = "cero-daemon"
 path = "src/bin/cero_daemon.rs"
+
+[[bin]]
+name = "cero-waf"
+path = "src/bin/cero_waf.rs"
 
 [[bin]]
 name = "cero-statd"

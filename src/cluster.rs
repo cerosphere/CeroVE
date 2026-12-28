@@ -327,19 +327,215 @@ fn detect_primary_endpoint(requested: Option<&str>, peer_hosts: &[String]) -> St
     "https://127.0.0.1:8006".into()
 }
 
+const QUORUM_CACHE_FILE: &str = "/run/cero-ve/quorum-state.json";
+const QUORUM_CACHE_MAX_AGE_SECS: u64 = 60;
+const CLUSTER_MANIFEST_FILE: &str = "/etc/cero-ve/cluster-manifest.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfigState {
+    pub config_version: u64,
+    pub config_mode: String, // "rw" | "ro"
+    pub quorate: bool,
+    pub total_nodes: usize,
+    pub expected_votes: usize,
+    pub manifest_sha256_count: usize,
+    pub read_only_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfigManifest {
+    pub version: u64,
+    pub generated_at: u64,
+    pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// Returns true for HTTP mutations that modify cluster/guest config and must hold quorum.
+pub fn is_quorum_gated_mutation(method: &str, path: &str) -> bool {
+    if !path.starts_with("/api/v1/") {
+        return false;
+    }
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return false;
+    }
+    // Keep auth, cluster/Corosync recovery, NIC repair, local NAS files, and emergency guest stop unlocked.
+    if path.starts_with("/api/v1/auth/")
+        || path.starts_with("/api/v1/files/")
+        || path.starts_with("/api/v1/cluster/nodes/")
+        || path.starts_with("/api/v1/cluster/proxy")
+        || path.starts_with("/api/v1/system/network")
+        || matches!(
+            path,
+            "/api/v1/cluster/corosync-init"
+                | "/api/v1/cluster/sync"
+                | "/api/v1/cluster/create"
+                | "/api/v1/cluster/join"
+                | "/api/v1/ha/watchdog"
+        )
+    {
+        return false;
+    }
+    if (path.starts_with("/api/v1/vms/") || path.starts_with("/api/v1/containers/"))
+        && (path.ends_with("/stop") || path.ends_with("/shutdown"))
+    {
+        return false;
+    }
+    true
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = String::with_capacity(digest.as_ref().len() * 2);
+    for b in digest.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn build_config_manifest(version: u64, paths: &[(&str, &str)]) -> ClusterConfigManifest {
+    let mut files = std::collections::BTreeMap::new();
+    for (src, dst) in paths {
+        if let Ok(bytes) = fs::read(src) {
+            files.insert((*dst).to_string(), sha256_hex_bytes(&bytes));
+        }
+    }
+    let generated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    ClusterConfigManifest { version, generated_at, files }
+}
+
+fn write_quorum_cache(quorate: bool, total_nodes: usize, expected_votes: usize) {
+    let _ = fs::create_dir_all("/run/cero-ve");
+    let body = serde_json::json!({
+        "quorate": quorate,
+        "total_nodes": total_nodes,
+        "expected_votes": expected_votes,
+        "updated_at": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    });
+    let _ = atomic_write_file(Path::new(QUORUM_CACHE_FILE), body.to_string().as_bytes());
+}
+
+pub fn evaluate_cached_quorum(raw: &str, now_secs: u64, max_age_secs: u64) -> Option<bool> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let updated_at = val.get("updated_at").and_then(|x| x.as_u64()).unwrap_or(0);
+    if updated_at == 0 || now_secs.saturating_sub(updated_at) > max_age_secs {
+        // Stale heartbeat cache must fail closed so a hung cero-ha cannot grant phantom quorum.
+        return Some(false);
+    }
+    val.get("quorate").and_then(|x| x.as_bool())
+}
+
+pub fn build_sha256_check_cmd(manifest: &ClusterConfigManifest) -> String {
+    if manifest.files.is_empty() {
+        return "true".into();
+    }
+    let lines: String = manifest
+        .files
+        .iter()
+        .map(|(dst, hex)| format!("{hex}  {dst}\\n"))
+        .collect();
+    format!("printf '{lines}' | sha256sum -c --status -")
+}
+
+pub fn cluster_config_state() -> ClusterConfigState {
+    let config_version: u64 = fs::read_to_string("/etc/cero-ve/cluster.version")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let manifest_sha256_count = fs::read_to_string(CLUSTER_MANIFEST_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ClusterConfigManifest>(&s).ok())
+        .map(|m| m.files.len())
+        .unwrap_or(0);
+    let total_nodes = load_cluster().map(|c| c.nodes.len()).unwrap_or(0);
+    if total_nodes <= 1 {
+        return ClusterConfigState {
+            config_version,
+            config_mode: "rw".into(),
+            quorate: true,
+            total_nodes,
+            expected_votes: total_nodes,
+            manifest_sha256_count,
+            read_only_reason: String::new(),
+        };
+    }
+    let qs = crate::enterprise::quorum_status();
+    let (quorate, reason) = if qs.corosync_installed && qs.expected_votes >= total_nodes {
+        (
+            qs.quorate,
+            if qs.quorate {
+                String::new()
+            } else {
+                format!(
+                    "Corosync quorum lost (expected {total_nodes} nodes); config store locked read-only"
+                )
+            },
+        )
+    } else {
+        // Fallback to HA watchdog heartbeat quorum cache when Corosync is not initialized for this cluster.
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let raw_cache = fs::read_to_string(QUORUM_CACHE_FILE).ok();
+        let (cached, expired) = match raw_cache.as_deref() {
+            Some(raw) => {
+                let stale = serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("updated_at").and_then(|x| x.as_u64()))
+                    .map(|ts| ts == 0 || now_secs.saturating_sub(ts) > QUORUM_CACHE_MAX_AGE_SECS)
+                    .unwrap_or(true);
+                (evaluate_cached_quorum(raw, now_secs, QUORUM_CACHE_MAX_AGE_SECS).unwrap_or(false), stale)
+            }
+            None => (true, false),
+        };
+        (
+            cached,
+            if cached {
+                String::new()
+            } else if expired {
+                format!("Quorum heartbeat cache expired (>{QUORUM_CACHE_MAX_AGE_SECS}s); config store locked read-only")
+            } else {
+                "Cluster majority heartbeat lost; config store locked read-only".into()
+            },
+        )
+    };
+    ClusterConfigState {
+        config_version,
+        config_mode: if quorate { "rw".into() } else { "ro".into() },
+        quorate,
+        total_nodes,
+        expected_votes: qs.expected_votes,
+        manifest_sha256_count,
+        read_only_reason: reason,
+    }
+}
+
+pub fn ensure_cluster_write_quorum() -> Result<(), String> {
+    let st = cluster_config_state();
+    if st.quorate {
+        Ok(())
+    } else {
+        Err(format!(
+            "Cluster is not quorate (read-only mode): {}",
+            st.read_only_reason
+        ))
+    }
+}
+
 fn evaluate_cluster_quorum(
     total_nodes: usize,
     reachable_peers: usize,
     corosync_installed: bool,
     corosync_quorate: bool,
+    corosync_expected_votes: usize,
 ) -> bool {
     if total_nodes <= 1 {
         return true;
     }
-    if corosync_installed {
+    // Ignore uninitialized default single-node corosync.conf so an isolated member cannot spoof quorum.
+    if corosync_installed && corosync_expected_votes >= total_nodes {
         return corosync_quorate;
     }
-    // Majority peer-heartbeat fallback when Corosync package is not installed
+    // Majority peer-heartbeat fallback when Corosync is missing or not yet initialized for this cluster
     (reachable_peers + 1) * 2 > total_nodes
 }
 
@@ -648,6 +844,7 @@ pub async fn run_ha_watchdog() {
     let mut restart_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut relocate_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut wdt_fd: Option<fs::File> = None;
+    let mut prev_reachable: usize = 0;
     loop {
         interval.tick().await;
         let _ = tokio::task::spawn_blocking(crate::storage_pools::ensure_remote_pools_mounted).await;
@@ -722,7 +919,13 @@ pub async fn run_ha_watchdog() {
                     reachable_peers,
                     qs.corosync_installed,
                     qs.quorate,
+                    qs.expected_votes,
                 );
+                write_quorum_cache(has_quorum, cl.nodes.len(), qs.expected_votes);
+                if has_quorum && reachable_peers > prev_reachable && prev_reachable > 0 {
+                    let _ = sync_cluster_configs().await;
+                }
+                prev_reachable = reachable_peers;
                 if has_quorum {
                     // Automatic primary promotion if primary is fenced and this node is first surviving member
                     if let Some(prim) = cl.nodes.iter().find(|n| n.role == "primary").map(|n| n.name.clone()) {
@@ -1475,10 +1678,228 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             }
         }
     }
+    let rbd_ref = crate::lxc::read_ct_rbd_marker(&clean);
+    if let Some(ref rbd) = rbd_ref {
+        let spec = format!("{}/{}", rbd.pool, rbd.image);
+        let chk = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("rbd info '{spec}' >/dev/null"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote RBD check failed: {e}"))?;
+        if !chk.status.success() {
+            return Err(format!("Target node '{target_node}' cannot access shared RBD image '{spec}'"));
+        }
+        let _ = tokio::process::Command::new("lxc-stop").args(["-n", &clean, "-t", "10"]).status().await;
+        crate::lxc::rbd_unmap_if_mapped(&rbd.pool, &rbd.image);
+        let sync = tokio::process::Command::new("rsync")
+            .args([
+                "-aHAX", "--numeric-ids",
+                "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                &ct_dir, &format!("root@{host}:/var/lib/lxc/{clean}/"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("rsync config failed: {e}"))?;
+        if !sync.status.success() {
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(String::from_utf8_lossy(&sync.stderr).trim().to_string());
+        }
+        if restart_on_target && was_running {
+            let st_out = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("(test -e '/dev/rbd/{spec}' || rbd map '{spec}') && lxc-start -n '{clean}' -d"),
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("ssh rbd map/lxc-start on {target_node} failed: {e}"))?;
+            if !st_out.status.success() {
+                let _ = crate::lxc::container_action(&clean, "start");
+                return Err(format!("Target RBD CT start failed on {target_node}: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
+            }
+        }
+        // Shared RBD image stays intact; delete only source node config dir.
+        let _ = fs::remove_dir_all(format!("/var/lib/lxc/{clean}"));
+        let _ = fs::remove_dir_all(format!("/var/lib/cero-ve/snapshots/ct-{clean}"));
+        if let Some(ref c) = ct_info {
+            let mut ha_list = list_ha_resources();
+            if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == c.ctid && r.resource_type == "ct") {
+                ent.owner_node = target_node.to_string();
+                let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+                push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
+            }
+        }
+        return Ok(format!("Shared RBD CT '{clean}' ({spec}) moved zero-copy to {target_node} ({host})"));
+    }
+    let lvm_ref = crate::lxc::read_ct_lvm_marker(&clean);
+    let zfs_ref: Option<(String, String)> = if lvm_ref.is_none() {
+        ct_info.as_ref().and_then(|c| {
+            if c.rootfs_path.ends_with(".raw") {
+                None
+            } else {
+                let ds = crate::lxc::zfs_dataset_for_mountpoint(&c.rootfs_path)?;
+                if !ds.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '/')) {
+                    return None;
+                }
+                let pool = ds.split('/').next()?.to_string();
+                Some((pool, ds))
+            }
+        })
+    } else {
+        None
+    };
+    let zfs_snap_name = if let Some((ref pool, ref _ds)) = zfs_ref {
+        let chk = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("zpool list -H -o name '{pool}'"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote ZFS pool check failed: {e}"))?;
+        if !chk.status.success() {
+            return Err(format!("Target node '{target_node}' does not have ZFS pool '{pool}'"));
+        }
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        Some(format!("cero-mig-{ts}"))
+    } else {
+        None
+    };
+    let lvm_size_mb = if let Some(ref lvm) = lvm_ref {
+        let src_dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let (sz_b, _) = crate::lxc::query_lvm_lv_bytes_pct(&src_dev)
+            .ok_or_else(|| format!("Source LVM volume '{src_dev}' not found"))?;
+        let pool_spec = format!("{}/{}", lvm.vg, lvm.thin);
+        let check = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvs --noheadings --nosuffix -o data_percent '{pool_spec}'"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote lvmthin check failed: {e}"))?;
+        if !check.status.success() {
+            return Err(format!("Target node '{target_node}' does not have LVM-Thin pool '{pool_spec}'"));
+        }
+        let pct = String::from_utf8_lossy(&check.stdout).trim().parse::<f64>().unwrap_or(0.0);
+        if pct >= 98.0 {
+            return Err(format!("Target LVM-Thin pool '{pool_spec}' on '{target_node}' is {pct:.1}% full"));
+        }
+        Some(sz_b.div_ceil(1024 * 1024).max(16))
+    } else {
+        None
+    };
     let _ = tokio::process::Command::new("lxc-stop")
         .args(["-n", &clean, "-t", "10"])
         .status()
         .await;
+    if let (Some((_pool, ref zfs_ds)), Some(ref snap)) = (&zfs_ref, &zfs_snap_name) {
+        let snap_spec = format!("{zfs_ds}@{snap}");
+        let mk_snap = tokio::process::Command::new("zfs")
+            .args(["snapshot", &snap_spec])
+            .output()
+            .await
+            .map_err(|e| format!("zfs snapshot failed: {e}"))?;
+        if !mk_snap.status.success() {
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(format!("zfs snapshot failed: {}", String::from_utf8_lossy(&mk_snap.stderr).trim()));
+        }
+        let send_cmd = format!(
+            "set -o pipefail; zfs send '{snap_spec}' | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | zfs receive -F '{zfs_ds}'\""
+        );
+        let st = tokio::process::Command::new("bash")
+            .args(["-c", &send_cmd])
+            .output()
+            .await
+            .map_err(|e| format!("ZFS CT stream failed: {e}"))?;
+        let _ = tokio::process::Command::new("zfs").args(["destroy", &snap_spec]).status().await;
+        if !st.status.success() {
+            let _ = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("zfs destroy -r '{zfs_ds}' >/dev/null 2>&1 || true"),
+                ])
+                .status()
+                .await;
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(format!("ZFS transfer failed: {}", String::from_utf8_lossy(&st.stderr).trim()));
+        }
+        let _ = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("zfs destroy '{snap_spec}' >/dev/null 2>&1 || true"),
+            ])
+            .status()
+            .await;
+    }
+    if let (Some(ref lvm), Some(sz_mb)) = (&lvm_ref, lvm_size_mb) {
+        let dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let pool_spec = format!("{}/{}", lvm.vg, lvm.thin);
+        let cr = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvremove -f '{dev}' >/dev/null 2>&1 || true; lvcreate -V {sz_mb}M -T '{pool_spec}' -n '{}'", lvm.lv),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote lvcreate failed: {e}"))?;
+        if !cr.status.success() {
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(format!("Remote lvcreate failed: {}", String::from_utf8_lossy(&cr.stderr).trim()));
+        }
+        let stream_cmd = format!(
+            "set -o pipefail; dd if='{dev}' bs=4M status=none | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | dd of='{dev}' bs=4M conv=sparse status=none && sync\""
+        );
+        let st = tokio::process::Command::new("bash")
+            .args(["-c", &stream_cmd])
+            .output()
+            .await
+            .map_err(|e| format!("lvmthin stream failed: {e}"))?;
+        if !st.status.success() {
+            let _ = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("lvremove -f '{dev}' >/dev/null 2>&1 || true"),
+                ])
+                .status()
+                .await;
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(format!("lvmthin transfer failed: {}", String::from_utf8_lossy(&st.stderr).trim()));
+        }
+    }
     let sync = tokio::process::Command::new("rsync")
         .args([
             "-aHAX",
@@ -1585,6 +2006,10 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
                 let _ = fs::remove_file(rv);
             }
         }
+    } else if let Some((ref _pool, ref zfs_ds)) = zfs_ref {
+        let _ = fs::remove_dir_all(format!("/var/lib/lxc/{clean}"));
+        let _ = fs::remove_dir_all(format!("/var/lib/cero-ve/snapshots/ct-{clean}"));
+        let _ = tokio::process::Command::new("zfs").args(["destroy", "-r", zfs_ds]).status().await;
     } else {
         let _ = crate::lxc::container_action(&clean, "destroy");
     }
@@ -1596,7 +2021,331 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
         }
     }
-    Ok(format!("CT '{clean}' ({} volume(s)) migrated to {target_node} ({host})", raw_vols.len() + 1))
+    Ok(format!("CT '{clean}' ({} volume(s)) migrated to {target_node} ({host})", raw_vols.len() + usize::from(lvm_ref.is_some() || zfs_ref.is_some()) + 1))
+}
+
+/// Stream a full cross-node CT clone directly to target peer without staging a second full local disk copy.
+/// Returns Ok(None) for dir/raw backends so caller can fall back to local clone + migrate.
+pub async fn stream_clone_ct_to_peer(
+    src_name: &str,
+    dst_name: &str,
+    target_id: Option<u32>,
+    target_node: &str,
+) -> Result<Option<String>, String> {
+    let s = sanitize_tag(src_name)?;
+    let d = sanitize_tag(dst_name)?;
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = state
+        .nodes
+        .iter()
+        .find(|n| n.name == target_node)
+        .ok_or_else(|| format!("Target node '{target_node}' not found in cluster"))?;
+    let host = extract_host(&peer.endpoint);
+    if host.is_empty() || is_loopback_host(&host) {
+        return Err(format!("Invalid remote endpoint '{host}' for '{target_node}'"));
+    }
+    let raw_cfg = fs::read_to_string(format!("/var/lib/lxc/{s}/config"))
+        .map_err(|e| format!("Source CT '{s}' config not readable: {e}"))?;
+    let new_id = if let Some(cid) = target_id {
+        if let Some(owner) = crate::kvm::guest_id_in_use(cid) {
+            return Err(format!("Guest ID {cid} is already used by {owner}"));
+        }
+        cid
+    } else {
+        crate::kvm::next_vm_id(&list_vms().unwrap_or_default())
+    };
+    let is_running = crate::lxc::find_ct_pid(&s).is_some();
+
+    if let Some(rbd) = crate::lxc::read_ct_rbd_marker(&s) {
+        let new_img = format!("ct-{new_id}-disk-0");
+        let src_spec = format!("{}/{}", rbd.pool, rbd.image);
+        let dst_spec = format!("{}/{}", rbd.pool, new_img);
+        let snap_ref = format!("{src_spec}@xcln_{new_id}");
+        let s_out = {
+            let _freeze = if is_running { Some(crate::lxc::CtFreezeGuard::freeze(&s)?) } else { None };
+            std::process::Command::new("rbd").args(["snap", "create", &snap_ref]).output().map_err(|e| e.to_string())
+        }?;
+        if !s_out.status.success() {
+            return Err(String::from_utf8_lossy(&s_out.stderr).trim().to_string());
+        }
+        let cp = std::process::Command::new("rbd").args(["cp", "--no-progress", &snap_ref, &dst_spec]).output().map_err(|e| e.to_string());
+        let _ = std::process::Command::new("rbd").args(["snap", "rm", &snap_ref]).status();
+        let cp_out = cp?;
+        if !cp_out.status.success() {
+            let _ = std::process::Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+            return Err(String::from_utf8_lossy(&cp_out.stderr).trim().to_string());
+        }
+        let dev = crate::lxc::rbd_dev_path(&rbd.pool, &new_img);
+        let mut cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = {dev}")), &[]);
+        cfg_text.push_str(&format!("\n# cero-rbd: {dst_spec}\n"));
+        let mut child = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config' && (test -e '{dev}' || rbd map '{dst_spec}')"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("ssh write remote RBD CT config failed: {e}"))?;
+        if let Some(mut sin) = child.stdin.take() {
+            sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
+        }
+        if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+            let _ = std::process::Command::new("rbd").args(["rm", "--no-progress", &dst_spec]).status();
+            return Err(format!("Failed writing RBD CT config on '{target_node}'"));
+        }
+        return Ok(Some(format!("Direct-cloned RBD CT '{s}' -> '{d}' (ID {new_id}, {dst_spec}) on {target_node}")));
+    }
+
+    if let Some(lvm) = crate::lxc::read_ct_lvm_marker(&s) {
+        let src_dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let (sz_b, _) = crate::lxc::query_lvm_lv_bytes_pct(&src_dev)
+            .ok_or_else(|| format!("Source LVM volume '{src_dev}' not found"))?;
+        let sz_mb = sz_b.div_ceil(1024 * 1024).max(16);
+        let pool_spec = format!("{}/{}", lvm.vg, lvm.thin);
+        let new_lv = format!("ct-{new_id}-disk-0");
+        let dst_dev = format!("/dev/{}/{}", lvm.vg, new_lv);
+        let chk = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvs --noheadings --nosuffix -o data_percent '{pool_spec}'"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote lvmthin check failed: {e}"))?;
+        if !chk.status.success() {
+            return Err(format!("Target node '{target_node}' does not have LVM-Thin pool '{pool_spec}'"));
+        }
+        let pct = String::from_utf8_lossy(&chk.stdout).trim().parse::<f64>().unwrap_or(0.0);
+        if pct >= 98.0 {
+            return Err(format!("Target LVM-Thin pool '{pool_spec}' on '{target_node}' is {pct:.1}% full"));
+        }
+        let snap_lv = format!("{}_xcln_{new_id}", lvm.lv);
+        let snap_dev = format!("/dev/{}/{snap_lv}", lvm.vg);
+        let s_out = {
+            let _freeze = if is_running { Some(crate::lxc::CtFreezeGuard::freeze(&s)?) } else { None };
+            std::process::Command::new("lvcreate").args(["-s", "-n", &snap_lv, &src_dev]).output().map_err(|e| e.to_string())
+        }?;
+        if !s_out.status.success() {
+            return Err(String::from_utf8_lossy(&s_out.stderr).trim().to_string());
+        }
+        let _ = std::process::Command::new("lvchange").args(["-ay", "-K", &snap_dev]).status();
+        let cr = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvremove -f '{dst_dev}' >/dev/null 2>&1 || true; lvcreate -V {sz_mb}M -T '{pool_spec}' -n '{new_lv}'"),
+            ])
+            .output()
+            .await;
+        if !matches!(cr, Ok(ref o) if o.status.success()) {
+            let _ = std::process::Command::new("lvremove").args(["-f", &snap_dev]).status();
+            return Err(format!("Remote lvcreate failed on '{target_node}'"));
+        }
+        let stream_cmd = format!(
+            "set -o pipefail; dd if='{snap_dev}' bs=4M status=none | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | dd of='{dst_dev}' bs=4M conv=sparse status=none && sync\""
+        );
+        let st = tokio::process::Command::new("bash").args(["-c", &stream_cmd]).output().await;
+        let _ = std::process::Command::new("lvremove").args(["-f", &snap_dev]).status();
+        let st_out = st.map_err(|e| format!("lvmthin stream clone failed: {e}"))?;
+        if !st_out.status.success() {
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
+            return Err(format!("Direct lvmthin clone stream failed: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
+        }
+        let mut cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = {dst_dev}")), &[]);
+        cfg_text.push_str(&format!("\n# cero-lvmthin: {pool_spec}:{new_lv}\n"));
+        let mut child = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config'"),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(mut sin) = child.stdin.take() {
+            sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
+        }
+        if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
+            return Err(format!("Failed writing lvmthin CT config on '{target_node}'"));
+        }
+        return Ok(Some(format!("Direct-streamed lvmthin CT '{s}' -> '{d}' (ID {new_id}, {dst_dev}) to {target_node}")));
+    }
+
+    let ct_info = crate::lxc::list_containers().unwrap_or_default().into_iter().find(|c| c.name == s);
+    if let Some(ref c) = ct_info {
+        if !c.rootfs_path.ends_with(".raw") {
+            if let Some(src_ds) = crate::lxc::zfs_dataset_for_mountpoint(&c.rootfs_path) {
+                if let Some(pool) = src_ds.split('/').next() {
+                    let chk = tokio::process::Command::new("ssh")
+                        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("zpool list -H -o name '{pool}'")])
+                        .output()
+                        .await
+                        .map_err(|e| format!("Remote ZFS pool check failed: {e}"))?;
+                    if !chk.status.success() {
+                        return Err(format!("Target node '{target_node}' does not have ZFS pool '{pool}'"));
+                    }
+                    let dst_ds = format!("{pool}/subvol-{new_id}-disk-0");
+                    let snap = format!("{src_ds}@cero-xcln-{new_id}");
+                    let mk = {
+                        let _freeze = if is_running { Some(crate::lxc::CtFreezeGuard::freeze(&s)?) } else { None };
+                        std::process::Command::new("zfs").args(["snapshot", &snap]).output().map_err(|e| e.to_string())
+                    }?;
+                    if !mk.status.success() {
+                        return Err(String::from_utf8_lossy(&mk.stderr).trim().to_string());
+                    }
+                    let send_cmd = format!(
+                        "set -o pipefail; zfs send '{snap}' | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | zfs receive -F '{dst_ds}' && zfs destroy '{dst_ds}@cero-xcln-{new_id}'\""
+                    );
+                    let st = tokio::process::Command::new("bash").args(["-c", &send_cmd]).output().await;
+                    let _ = std::process::Command::new("zfs").args(["destroy", &snap]).status();
+                    let st_out = st.map_err(|e| e.to_string())?;
+                    if !st_out.status.success() {
+                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
+                        return Err(format!("Direct ZFS clone stream failed: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
+                    }
+                    let cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = dir:/{dst_ds}")), &[]);
+                    let mut child = tokio::process::Command::new("ssh")
+                        .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config'")])
+                        .stdin(std::process::Stdio::piped())
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
+                    if let Some(mut sin) = child.stdin.take() {
+                        sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
+                    }
+                    if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
+                        return Err(format!("Failed writing ZFS CT config on '{target_node}'"));
+                    }
+                    return Ok(Some(format!("Direct-streamed ZFS CT '{s}' -> '{d}' (ID {new_id}, {dst_ds}) to {target_node}")));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Stream a stopped dir-backed qcow2 VM clone directly to target peer without local disk duplication.
+/// Returns Ok(None) for running VMs or block volumes so caller falls back to clone + migrate.
+pub async fn stream_clone_vm_to_peer(
+    source_id: u32,
+    new_name: &str,
+    target_id: Option<u32>,
+    target_storage: Option<&str>,
+    target_node: &str,
+) -> Result<Option<(crate::kvm::VmView, String)>, String> {
+    let src = crate::kvm::get_vm_config(source_id)?;
+    if crate::kvm::read_running_pid(source_id).is_some() || !src.volume_uri.is_empty() {
+        return Ok(None);
+    }
+    if src.extra_disk_meta.iter().any(|m| !m.volume_uri.is_empty()) {
+        return Ok(None);
+    }
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = state
+        .nodes
+        .iter()
+        .find(|n| n.name == target_node)
+        .ok_or_else(|| format!("Target node '{target_node}' not found in cluster"))?;
+    let host = extract_host(&peer.endpoint);
+    if host.is_empty() || is_loopback_host(&host) {
+        return Err(format!("Invalid remote endpoint '{host}' for '{target_node}'"));
+    }
+    let dst_storage = target_storage
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_tag)
+        .transpose()?
+        .unwrap_or_else(|| src.storage.clone());
+    if crate::storage_pools::list_pools().iter().any(|p| p.id == dst_storage && matches!(p.kind.as_str(), "lvmthin" | "rbd")) {
+        return Ok(None);
+    }
+    let new_id = if let Some(cid) = target_id {
+        if let Some(owner) = crate::kvm::guest_id_in_use(cid) {
+            return Err(format!("Guest ID {cid} is already used by {owner}"));
+        }
+        cid
+    } else {
+        crate::kvm::next_vm_id(&list_vms().unwrap_or_default())
+    };
+    let src_disk = crate::kvm::vm_disk_path_for(source_id, &src.storage);
+    if !src_disk.exists() {
+        return Err(format!("Source disk for VM {source_id} not found"));
+    }
+    let dst_disk = crate::kvm::vm_disk_path_for(new_id, &dst_storage);
+    let mut remote_files: Vec<String> = Vec::new();
+    let mut stream_pairs = vec![(src_disk, dst_disk)];
+    let mut new_meta = Vec::new();
+    for (idx, _sz) in src.extra_disks.iter().enumerate() {
+        let (st_i, bus_i) = crate::kvm::extra_disk_storage_and_bus(&src, idx);
+        let ed_dst_st = target_storage.map(str::trim).filter(|s| !s.is_empty()).and_then(|s| sanitize_tag(s).ok()).unwrap_or(st_i.clone());
+        let src_e = crate::kvm::vm_extra_disk_path_for(source_id, idx + 1, &st_i);
+        if src_e.exists() {
+            stream_pairs.push((src_e, crate::kvm::vm_extra_disk_path_for(new_id, idx + 1, &ed_dst_st)));
+        }
+        let base_meta = src.extra_disk_meta.get(idx).cloned().unwrap_or_default();
+        new_meta.push(crate::kvm::ExtraDiskMeta { storage: ed_dst_st, bus: bus_i, volume_uri: String::new(), ..base_meta });
+    }
+    for (sp, dp) in &stream_pairs {
+        let dst_s = dp.to_string_lossy().to_string();
+        let parent = dp.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/var/lib/cero-ve/images".into());
+        let cmd = format!(
+            "set -o pipefail; zstd -1 -T0 -c '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"mkdir -p '{}' && zstd -dc > '{}'\"",
+            sp.to_string_lossy().replace('\'', "'\\''"),
+            parent.replace('\'', "'\\''"),
+            dst_s.replace('\'', "'\\''")
+        );
+        let out = tokio::process::Command::new("bash").args(["-c", &cmd]).output().await.map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            for rf in &remote_files {
+                let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
+            }
+            return Err(format!("Direct VM disk stream failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        remote_files.push(dst_s);
+    }
+    let mut cloned = src.clone();
+    cloned.id = new_id;
+    cloned.name = if new_name.trim().is_empty() { format!("{}-clone", src.name) } else { new_name.trim().to_string() };
+    cloned.storage = dst_storage;
+    cloned.volume_uri = String::new();
+    cloned.extra_disk_meta = new_meta;
+    cloned.is_template = false;
+    cloned.hibernated = false;
+    cloned.protection = false;
+    cloned.vnc_port = crate::kvm::allocate_vnc_port(new_id);
+    cloned.mac_addr = crate::kvm::default_mac_for_id(new_id, 0);
+    let json_txt = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
+    let mut child = tokio::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("mkdir -p /var/lib/cero-ve/vms && cat > /var/lib/cero-ve/vms/{new_id}.json")])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(json_txt.as_bytes()).await.map_err(|e| e.to_string())?;
+    }
+    if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
+        for rf in &remote_files {
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
+        }
+        return Err(format!("Failed writing VM config on '{target_node}'"));
+    }
+    let msg = format!("Direct-streamed VM {source_id} -> {new_id} ({} disk(s)) to {target_node}", remote_files.len());
+    let view = crate::kvm::VmView {
+        config: cloned,
+        status: "stopped".into(),
+        pid: None,
+        mem_used_bytes: 0,
+        cpu_usage_usec: 0,
+        disk_io_bytes: 0,
+        net_bytes: 0,
+        disk_used_bytes: 0,
+        uptime_secs: 0,
+        guest_ips: Vec::new(),
+    };
+    Ok(Some((view, msg)))
 }
 
 fn extract_host(endpoint: &str) -> String {
@@ -2316,6 +3065,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
     if !is_primary {
         return Ok(0);
     }
+    ensure_cluster_write_quorum()?;
     let _ = tokio::task::spawn_blocking(crate::storage_pools::ensure_remote_pools_mounted).await;
     let peer_hosts: Vec<String> = state
         .nodes
@@ -2418,12 +3168,17 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/security.json", "/etc/cero-ve/security.json"),
         ("/etc/cero-ve/tokens.json", "/etc/cero-ve/tokens.json"),
         ("/etc/cero-ve/notifications.json", "/etc/cero-ve/notifications.json"),
+        ("/etc/cero-ve/waf-config.json", "/etc/cero-ve/waf-config.json"),
+        ("/var/lib/cero-ve/waf-temp-bans.json", "/var/lib/cero-ve/waf-temp-bans.json"),
         ("/etc/cero-ve/metric-server.json", "/etc/cero-ve/metric-server.json"),
         ("/etc/cero-ve/replication.json", "/etc/cero-ve/replication.json"),
         ("/var/lib/cero-ve/datacenter.json", "/var/lib/cero-ve/datacenter.json"),
-        ("/etc/cero-ve/cluster.version", "/etc/cero-ve/cluster.version"),
         ("/etc/corosync/corosync.conf", "/etc/corosync/corosync.conf"),
         ("/etc/corosync/authkey", "/etc/corosync/authkey"),
+    ];
+    let version_files = [
+        ("/etc/cero-ve/cluster.version", "/etc/cero-ve/cluster.version"),
+        (CLUSTER_MANIFEST_FILE, CLUSTER_MANIFEST_FILE),
     ];
     let ha_cfg_dir = ha_config_cache_dir();
     let _ = fs::create_dir_all(&ha_cfg_dir);
@@ -2507,6 +3262,16 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
             }
         }
     }
+    let manifest_refs: Vec<(&str, &str)> = sync_files
+        .iter()
+        .copied()
+        .chain(dynamic_sync.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .collect();
+    let manifest = build_config_manifest(local_ver, &manifest_refs);
+    let _ = atomic_write_file(
+        Path::new(CLUSTER_MANIFEST_FILE),
+        serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes(),
+    );
     let _has_corosync_sync = Path::new("/etc/corosync/corosync.conf").exists() || Path::new("/etc/corosync/authkey").exists();
     let mut synced = 0usize;
     for node in state.nodes.iter().filter(|n| n.role != "primary") {
@@ -2531,8 +3296,10 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
             }
         }
         let mut mv_cmds: Vec<String> = Vec::new();
-        let mut node_ok = false;
-        for (src, dst) in sync_files.iter().map(|(a, b)| (*a, *b)).chain(dynamic_sync.iter().map(|(a, b)| (a.as_str(), b.as_str()))) {
+        let mut coro_check_cmds: Vec<String> = Vec::new();
+        let mut all_ok = true;
+        let mut any_sent = false;
+        for (src, dst) in manifest_refs.iter().copied() {
             if !Path::new(src).exists() {
                 continue;
             }
@@ -2551,28 +3318,75 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
-                mv_cmds.push(format!("mv -f '{tmp_dst}' '{dst}'"));
-                node_ok = true;
+                if dst == "/etc/corosync/corosync.conf" || dst == "/etc/corosync/authkey" {
+                    // Only restart Corosync when its config or authkey bytes actually changed to avoid quorum flaps.
+                    coro_check_cmds.push(format!("if ! cmp -s '{tmp_dst}' '{dst}' 2>/dev/null; then coro_changed=1; fi; mv -f '{tmp_dst}' '{dst}'"));
+                } else {
+                    mv_cmds.push(format!("mv -f '{tmp_dst}' '{dst}'"));
+                }
+                any_sent = true;
+            } else {
+                all_ok = false;
             }
         }
-        if node_ok {
-            let mv_line = mv_cmds.join(" && ");
+        // Only stamp cluster.version and SHA-256 manifest on peer when every config file transferred and verified cleanly.
+        let mut stamp_cmds: Vec<String> = Vec::new();
+        if all_ok && any_sent {
+            for (src, dst) in version_files {
+                if !Path::new(src).exists() {
+                    continue;
+                }
+                let tmp_dst = format!("{dst}.cero-tmp");
+                let ok = tokio::process::Command::new("scp")
+                    .args([
+                        "-p",
+                        "-o", "BatchMode=yes",
+                        "-o", "ConnectTimeout=5",
+                        "-o", "StrictHostKeyChecking=accept-new",
+                        src,
+                        &format!("root@{host}:{tmp_dst}"),
+                    ])
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    stamp_cmds.push(format!("mv -f '{tmp_dst}' '{dst}'"));
+                }
+            }
+        }
+        if any_sent {
+            let mut all_cmds = Vec::with_capacity(mv_cmds.len() + coro_check_cmds.len() + 1);
+            all_cmds.push("coro_changed=0".to_string());
+            all_cmds.extend(coro_check_cmds);
+            all_cmds.extend(mv_cmds);
+            let mv_line = all_cmds.join("; ");
+            let stamp_block = if !stamp_cmds.is_empty() && all_ok {
+                let verify = build_sha256_check_cmd(&manifest);
+                format!("if {verify}; then {}; else echo 'SHA256_VERIFY_FAILED' >&2; exit 42; fi;", stamp_cmds.join(" && "))
+            } else {
+                String::new()
+            };
             let reload_coro = if _has_corosync_sync {
-                "systemctl enable corosync >/dev/null 2>&1 || true; systemctl reload-or-restart corosync >/dev/null 2>&1 || true;"
+                "if [ \"$coro_changed\" = 1 ]; then systemctl enable corosync >/dev/null 2>&1 || true; systemctl reload-or-restart corosync >/dev/null 2>&1 || true; fi;"
             } else {
                 ""
             };
-            let _ = tokio::process::Command::new("ssh")
+            let ok_apply = tokio::process::Command::new("ssh")
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
                     "-o", "StrictHostKeyChecking=accept-new",
                     &format!("root@{host}"),
-                    &format!("{mv_line}; chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
+                    &format!("{mv_line}; {stamp_block} chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred 2>/dev/null || true; chmod 400 /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
                 ])
                 .status()
-                .await;
-            synced += 1;
+                .await
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if all_ok && ok_apply {
+                synced += 1;
+            }
         }
     }
     Ok(synced)
@@ -2622,12 +3436,44 @@ mod tests {
         let peers = vec!["192.168.56.12".into()];
         assert_eq!(pick_preferred_cluster_ip(&ips, &peers).as_deref(), Some("192.168.56.11"));
         assert_eq!(pick_preferred_cluster_ip(&ips, &[]).as_deref(), Some("192.168.56.11"));
-        assert!(evaluate_cluster_quorum(1, 0, false, false));
-        assert!(evaluate_cluster_quorum(3, 2, false, false));
-        assert!(evaluate_cluster_quorum(3, 1, false, false));
-        assert!(!evaluate_cluster_quorum(3, 0, false, false));
-        assert!(!evaluate_cluster_quorum(3, 2, true, false));
-        assert!(evaluate_cluster_quorum(3, 0, true, true));
+        assert!(evaluate_cluster_quorum(1, 0, false, false, 0));
+        assert!(evaluate_cluster_quorum(3, 2, false, false, 0));
+        assert!(evaluate_cluster_quorum(3, 1, false, false, 0));
+        assert!(!evaluate_cluster_quorum(3, 0, false, false, 0));
+        assert!(!evaluate_cluster_quorum(3, 2, true, false, 3));
+        assert!(evaluate_cluster_quorum(3, 0, true, true, 3));
+        // Default single-node Debian corosync.conf must not grant quorum to an isolated member of a 3-node cluster.
+        assert!(!evaluate_cluster_quorum(3, 0, true, true, 1));
+        assert!(evaluate_cluster_quorum(3, 1, true, true, 1));
+    }
+
+    #[test]
+    fn gates_quorum_mutations_and_hashes_manifest() {
+        assert!(!is_quorum_gated_mutation("GET", "/api/v1/ha"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/auth/login"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/cluster/corosync-init"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/cluster/sync"));
+        assert!(!is_quorum_gated_mutation("PUT", "/api/v1/ha/watchdog"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/vms/101/stop"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/containers/web/shutdown"));
+        assert!(!is_quorum_gated_mutation("POST", "/api/v1/files/mkdir"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/ha"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/users"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/vms"));
+        assert!(is_quorum_gated_mutation("POST", "/api/v1/containers"));
+        assert!(is_quorum_gated_mutation("PUT", "/api/v1/firewall/options"));
+        assert!(is_quorum_gated_mutation("DELETE", "/api/v1/storage/pools/foo"));
+        assert_eq!(
+            sha256_hex_bytes(b"cero"),
+            "976393f9a9d6098bc0381cbadef78ba472fc5d2069ebc04f65b608d04144d2e1"
+        );
+        assert_eq!(evaluate_cached_quorum(r#"{"quorate":true,"updated_at":100}"#, 120, 60), Some(true));
+        assert_eq!(evaluate_cached_quorum(r#"{"quorate":false,"updated_at":100}"#, 120, 60), Some(false));
+        assert_eq!(evaluate_cached_quorum(r#"{"quorate":true,"updated_at":100}"#, 200, 60), Some(false));
+        let mut fm = std::collections::BTreeMap::new();
+        fm.insert("/etc/cero-ve/acl.json".into(), "abcd".into());
+        let mf = ClusterConfigManifest { version: 3, generated_at: 1, files: fm };
+        assert!(build_sha256_check_cmd(&mf).contains("abcd  /etc/cero-ve/acl.json\\n"));
     }
 
     #[test]

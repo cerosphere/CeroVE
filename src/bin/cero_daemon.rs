@@ -12,8 +12,12 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, Multipart, Path, Query, State,
     },
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    middleware::{self, Next},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{delete, get, post, put},
     Json, Router,
 };
@@ -47,14 +51,16 @@ use cero_core::backup::{
     RemoteBackupConfig, RestoreOptions,
 };
 use cero_core::cluster::{
-    add_cluster_node, create_cluster, delete_ha_affinity, delete_ha_group, delete_ha_resource,
-    evacuate_node_ha_guests, fetch_cluster_peers, get_ha_maintenance, get_watchdog_cfg,
-    list_ha_affinity, list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer,
-    migrate_vm_to_peer, proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload,
-    remove_cluster_node, save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance,
-    sync_cluster_configs, upsert_ha_affinity, upsert_ha_group, upsert_ha_resource,
-    ClusterPeerOverview, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest,
-    UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
+    add_cluster_node, cluster_config_state, create_cluster, delete_ha_affinity, delete_ha_group,
+    delete_ha_resource, ensure_cluster_write_quorum, evacuate_node_ha_guests, fetch_cluster_peers,
+    get_ha_maintenance, get_watchdog_cfg, is_quorum_gated_mutation, list_ha_affinity,
+    list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer,
+    proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload, remove_cluster_node,
+    save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance, stream_clone_ct_to_peer,
+    stream_clone_vm_to_peer, sync_cluster_configs,
+    upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, ClusterPeerOverview,
+    CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest, UpsertHaAffinityRequest,
+    UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::esxi::{
     delete_esxi_source, import_esxi_vm, list_esxi_sources, list_esxi_vms, upsert_esxi_source,
@@ -75,19 +81,19 @@ use cero_core::firewall::{
     FwOptions, GuestFwOptions, UpdateFirewallRuleRequest,
 };
 use cero_core::kvm::{
-    add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, convert_to_template, create_snapshot,
+    add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, clone_vm_online_opts, convert_to_template, create_snapshot,
     create_vm, delete_custom_cpu_model, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
     generate_cloudinit_iso, get_vm_config, import_vm_disk, list_custom_cpu_models, list_mappings, list_mdev_devices, list_pci_devices, list_qemu_machine_types, list_sriov_devices,
     list_snapshots, list_usb_devices, list_vms, move_vm_disk_live_opts, qga_exec,
     qmp_hotplug_disk, qmp_hotplug_memory, qmp_hotplug_nic, qmp_hotplug_vcpu,
     qmp_live_delete_snapshot, qmp_live_rollback, qmp_live_snapshot_opts, qmp_monitor_command,
-    qmp_shutdown, qmp_simple_action, record_snapshot_meta, remove_vm_extra_disk,
+    qmp_shutdown, qmp_simple_action, read_running_pid, record_snapshot_meta, remove_vm_extra_disk,
     resize_vm_disk_idx, revert_vm_pending, rollback_snapshot, sanitize_tag, set_sriov_numvfs, start_vm, stop_vm,
     update_vm, upsert_custom_cpu_model, upsert_mapping, vm_serial_path, CloudInitConfig, CreateVmRequest, CustomCpuModel, ResourceMapping,
     UpdateVmRequest,
 };
 use cero_core::lxc::{
-    clone_container_opts, container_action, convert_ct_to_template, create_container,
+    clone_container_full_opts, container_action, convert_ct_to_template, create_container,
     create_ct_snapshot_named, delete_ct_snapshot, delete_lxc_template_in,
     download_lxc_template_in, download_lxc_template_url_in, list_containers, list_ct_snapshots,
     list_local_lxc_templates_in, list_lxc_templates_in, move_ct_volume_opts, pull_oci_template_in,
@@ -191,13 +197,17 @@ struct CloneVmRequest {
     target_id: Option<u32>,
     linked: Option<bool>,
     target_storage: Option<String>,
+    target_node: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CloneCtRequest {
     name: String,
     target_id: Option<u32>,
+    #[serde(default)]
+    linked: bool,
     target_storage: Option<String>,
+    target_node: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -651,7 +661,9 @@ async fn main() {
         .route("/api/v1/network/revert", post(api_revert_network))
         .route("/api/v1/network/{name}", put(api_update_interface).delete(api_delete_interface))
         .route("/api/v1/tasks", get(api_list_tasks))
+        .route("/api/v1/events", get(api_events_stream))
         .route("/api/v1/tasks/{id}", get(api_task_detail))
+        .route("/api/v1/tasks/{id}/stream", get(api_task_stream))
         .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
         .route("/api/v1/cluster", get(api_get_cluster))
         .route("/api/v1/cluster/status", get(api_cluster_status))
@@ -686,6 +698,19 @@ async fn main() {
         .route("/api/v1/firewall/groups/{name}", delete(api_del_fw_group))
         .route("/api/v1/firewall/log", get(api_fw_log))
         .route("/api/v1/firewall/{id}", put(api_update_fw).delete(api_delete_fw))
+        .route("/api/v1/waf/overview", get(api_waf_overview))
+        .route("/api/v1/waf/config", get(api_waf_config))
+        .route("/api/v1/waf/settings", put(api_waf_settings))
+        .route("/api/v1/waf/rules/toggles", put(api_waf_toggles))
+        .route("/api/v1/waf/rules/custom", post(api_waf_upsert_rule))
+        .route("/api/v1/waf/rules/custom/{id}", delete(api_waf_delete_rule))
+        .route("/api/v1/waf/sites", post(api_waf_upsert_site))
+        .route("/api/v1/waf/sites/{id}", delete(api_waf_delete_site))
+        .route("/api/v1/waf/lists/{kind}", post(api_waf_add_list))
+        .route("/api/v1/waf/lists/{kind}/{id}", delete(api_waf_delete_list))
+        .route("/api/v1/waf/events", get(api_waf_events).delete(api_waf_clear_events))
+        .route("/api/v1/waf/ban", post(api_waf_ban))
+        .route("/api/v1/waf/temp-bans/{ip}", delete(api_waf_delete_temp_ban))
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
         .route("/api/v1/sdn/ipam/allocate", post(api_sdn_ipam_allocate))
@@ -836,7 +861,10 @@ async fn main() {
         .route("/api/v1/storage/volumes/{name}", delete(api_delete_orphan_volume))
         .route("/api/v1/storage/snippets", get(api_list_snippets).post(api_save_snippet))
         .route("/api/v1/storage/snippets/{name}", get(api_read_snippet).delete(api_delete_snippet))
+        .layer(middleware::from_fn(quorum_write_gate_mw))
         .with_state(state);
+
+    tokio::spawn(cero_core::waf::run_waf_proxy_loop_managed());
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -1114,7 +1142,7 @@ async fn api_login(State(state): State<AppState>, in_headers: HeaderMap, Json(re
 
 async fn api_auth_me(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     match require_auth(&state, &headers).await {
-        Ok(info) => Json(json!({ "username": info.username, "role": info.role })).into_response(),
+        Ok(info) => Json(json!({ "username": info.username, "role": info.role, "external": info.external })).into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -1967,6 +1995,108 @@ async fn api_list_tasks(
     Json(json!({ "data": filter_tasks(state.tasks.list().await, &q) })).into_response()
 }
 
+fn sse_no_buffer_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
+    h
+}
+
+async fn api_events_stream(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let rx = state.tasks.subscribe();
+    let ev_stream = stream::unfold((rx, false), |(mut rx, sent_ready)| async move {
+        if !sent_ready {
+            let ev = Event::default().event("ready").data("{\"ok\":true}");
+            return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, true)));
+        }
+        loop {
+            match rx.recv().await {
+                Ok(raw) => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
+                    let ev_name = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("event"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("message")
+                        .to_string();
+                    let data = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("data"))
+                        .map(|v| v.to_string())
+                        .unwrap_or(raw);
+                    let ev = Event::default().event(ev_name).data(data);
+                    return Some((Ok(ev), (rx, true)));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    let sse = Sse::new(ev_stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping"));
+    (sse_no_buffer_headers(), sse).into_response()
+}
+
+async fn api_task_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    // Subscribe before snapshot so log lines written during lookup are not missed.
+    let rx = state.tasks.subscribe();
+    let Some((entry, lines)) = state.tasks.get_detail(&id).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Task not found" }))).into_response();
+    };
+    let done_initially = entry.status != "running";
+    let snap = json!({ "data": entry, "log": lines }).to_string();
+    let target_id = id.clone();
+    let ev_stream = stream::unfold((rx, Some(snap), done_initially), move |(mut rx, init, done)| {
+        let tid = target_id.clone();
+        async move {
+            if let Some(s) = init {
+                let ev = Event::default().event("snapshot").data(s);
+                return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, None, done)));
+            }
+            if done {
+                return None;
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(raw) => {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue; };
+                        let ev_id = v.pointer("/data/id").and_then(|x| x.as_str()).unwrap_or("");
+                        if ev_id != tid {
+                            continue;
+                        }
+                        let name = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                        if name == "task-log" {
+                            let line = v.pointer("/data/line").and_then(|x| x.as_str()).unwrap_or("");
+                            let ev = Event::default().event("log").data(json!({ "line": line }).to_string());
+                            return Some((Ok(ev), (rx, None, false)));
+                        }
+                        if name == "task" {
+                            let st = v.pointer("/data/status").and_then(|x| x.as_str()).unwrap_or("running");
+                            let ev = Event::default().event("status").data(v["data"].to_string());
+                            return Some((Ok(ev), (rx, None, st != "running")));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+    let sse = Sse::new(ev_stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping"));
+    (sse_no_buffer_headers(), sse).into_response()
+}
+
 async fn serve_static_dir_asset(base_dir: &str, path: &str, missing_msg: &str) -> axum::response::Response {
     let clean = path.trim_start_matches('/');
     if clean.is_empty() || clean.contains("..") || clean.contains('\0') {
@@ -2742,15 +2872,54 @@ async fn api_move_ct_volume(
 
 async fn api_clone_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<CloneCtRequest>) -> impl IntoResponse {
     if let Err(e) = require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Allocate").await { return e.into_response(); }
-    let src_c = name.clone();
-    let dst_c = req.name.clone();
-    let tid = req.target_id;
-    let tst = req.target_storage.clone();
-    let res = tokio::task::spawn_blocking(move || clone_container_opts(&src_c, &dst_c, tid, tst.as_deref()))
-        .await
-        .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")));
-    state.tasks.record_instant("ct-clone", &format!("{name}->{}", req.name), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
-    match res {
+    let local_host = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "cerove".into());
+    let remote_target = req.target_node.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != local_host).map(str::to_string);
+    if let Some(ref tgt) = remote_target {
+        if req.linked {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Linked clone requires the same node" }))).into_response();
+        }
+        let known = load_cluster().map(|c| c.nodes.iter().any(|n| n.name == *tgt)).unwrap_or(false);
+        if !known {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Target node '{tgt}' not found in cluster") }))).into_response();
+        }
+    }
+    let final_res = if let Some(ref tgt) = remote_target {
+        match stream_clone_ct_to_peer(&name, &req.name, req.target_id, tgt).await {
+            Ok(Some(msg)) => Ok(msg),
+            Err(e) => Err(e),
+            Ok(None) => {
+                let src_c = name.clone();
+                let dst_c = req.name.clone();
+                let tid = req.target_id;
+                let tst = req.target_storage.clone();
+                let linked = req.linked;
+                match tokio::task::spawn_blocking(move || clone_container_full_opts(&src_c, &dst_c, tid, tst.as_deref(), linked))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")))
+                {
+                    Ok(local_msg) => match migrate_ct_to_peer(&req.name, tgt, false).await {
+                        Ok(mig_msg) => Ok(format!("{local_msg}; {mig_msg}")),
+                        Err(e) => {
+                            let _ = container_action(&req.name, "destroy");
+                            Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    } else {
+        let src_c = name.clone();
+        let dst_c = req.name.clone();
+        let tid = req.target_id;
+        let tst = req.target_storage.clone();
+        let linked = req.linked;
+        tokio::task::spawn_blocking(move || clone_container_full_opts(&src_c, &dst_c, tid, tst.as_deref(), linked))
+            .await
+            .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")))
+    };
+    state.tasks.record_instant("ct-clone", &format!("{name}->{}", req.name), &final_res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match final_res {
         Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -3319,6 +3488,7 @@ async fn api_update_user(
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))).into_response();
     }
     let need_cur = req.current_password.is_some()
+        || req.sync_linux_pam
         || (!info.is_admin() && (req.password.as_deref().is_some_and(|p| !p.is_empty()) || req.enable_totp.is_some()));
     if need_cur {
         let cur = req.current_password.as_deref().unwrap_or("");
@@ -3326,6 +3496,7 @@ async fn api_update_user(
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "Current password verification required for self-update" }))).into_response();
         }
     }
+    let linux_pam_synced = req.sync_linux_pam && req.password.as_deref().is_some_and(|p| !p.is_empty());
     let revoke_target = req.enabled == Some(false) || req.password.as_deref().map(|p| !p.is_empty()).unwrap_or(false) || req.role.is_some();
     match update_user(&username, req) {
         Ok((user, totp_secret, recovery_codes)) => {
@@ -3333,7 +3504,7 @@ async fn api_update_user(
                 state.auth.revoke_user_sessions(&username).await;
             }
             state.tasks.record_instant("user-update", &user.username, &Ok(())).await;
-            Json(json!({ "data": user, "totp_secret": totp_secret, "recovery_codes": recovery_codes })).into_response()
+            Json(json!({ "data": user, "totp_secret": totp_secret, "recovery_codes": recovery_codes, "linux_pam_synced": linux_pam_synced })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -3439,13 +3610,69 @@ async fn api_clone_vm(
     if let Err(e) = require_priv(&state, &headers, &format!("/vms/{id}"), "VM.Clone").await {
         return e.into_response();
     }
-    let res = clone_vm_full_opts(id, &req.name, req.target_id, req.linked.unwrap_or(false), req.target_storage.as_deref());
+    let linked = req.linked.unwrap_or(false);
+    let local_host = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "cerove".into());
+    let remote_target = req.target_node.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != local_host).map(str::to_string);
+    if let Some(ref tgt) = remote_target {
+        if linked {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Linked clone requires the same node" }))).into_response();
+        }
+        let known = load_cluster().map(|c| c.nodes.iter().any(|n| n.name == *tgt)).unwrap_or(false);
+        if !known {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Target node '{tgt}' not found in cluster") }))).into_response();
+        }
+    }
+    let final_res = if let Some(ref tgt) = remote_target {
+        match stream_clone_vm_to_peer(id, &req.name, req.target_id, req.target_storage.as_deref(), tgt).await {
+            Ok(Some((vm, msg))) => Ok((vm, Some(tgt.clone()), Some(msg))),
+            Err(e) => Err(e),
+            Ok(None) => {
+                let res = if !linked && read_running_pid(id).is_some() {
+                    clone_vm_online_opts(id, &req.name, req.target_id, req.target_storage.as_deref()).await
+                } else {
+                    let name = req.name.clone();
+                    let tid = req.target_id;
+                    let tst = req.target_storage.clone();
+                    tokio::task::spawn_blocking(move || clone_vm_full_opts(id, &name, tid, linked, tst.as_deref()))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("vm-clone task panicked: {e}")))
+                };
+                match res {
+                    Ok(vm) => match migrate_vm_to_peer(vm.config.id, tgt, false).await {
+                        Ok(mig_msg) => Ok((vm, Some(tgt.clone()), Some(mig_msg))),
+                        Err(e) => {
+                            let _ = delete_vm(vm.config.id);
+                            Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    } else {
+        let res = if !linked && read_running_pid(id).is_some() {
+            clone_vm_online_opts(id, &req.name, req.target_id, req.target_storage.as_deref()).await
+        } else {
+            let name = req.name.clone();
+            let tid = req.target_id;
+            let tst = req.target_storage.clone();
+            tokio::task::spawn_blocking(move || clone_vm_full_opts(id, &name, tid, linked, tst.as_deref()))
+                .await
+                .unwrap_or_else(|e| Err(format!("vm-clone task panicked: {e}")))
+        };
+        res.map(|vm| (vm, None, None))
+    };
     state
         .tasks
-        .record_instant("vm-clone", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .record_instant("vm-clone", &format!("vm/{id}"), &final_res.as_ref().map(|_| ()).map_err(|e| e.clone()))
         .await;
-    match res {
-        Ok(vm) => (StatusCode::CREATED, Json(json!({ "data": vm }))).into_response(),
+    match final_res {
+        Ok((vm, tgt, mig_msg)) => {
+            let mut body = json!({ "data": vm });
+            if let Some(t) = tgt { body["target_node"] = json!(t); }
+            if let Some(m) = mig_msg { body["message"] = json!(m); }
+            (StatusCode::CREATED, Json(body)).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -4247,9 +4474,25 @@ async fn api_ceph_osd(
     }
 }
 
+async fn quorum_write_gate_mw(req: Request<Body>, next: Next) -> Response {
+    if is_quorum_gated_mutation(req.method().as_str(), req.uri().path()) {
+        let check = tokio::task::spawn_blocking(ensure_cluster_write_quorum)
+            .await
+            .unwrap_or_else(|e| Err(format!("Quorum gate task failed: {e}")));
+        if let Err(msg) = check {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": msg, "code": "CLUSTER_NOT_QUORATE", "config_mode": "ro" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
 async fn api_quorum_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": quorum_status() })).into_response()
+    Json(json!({ "data": quorum_status(), "config": cluster_config_state() })).into_response()
 }
 
 async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -6054,6 +6297,193 @@ async fn api_save_fw_options(State(state): State<AppState>, headers: HeaderMap, 
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match save_fw_options(req) {
         Ok(opts) => Json(json!({ "ok": true, "data": opts })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WafListEntryReq {
+    value: String,
+    comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WafEventsQuery {
+    limit: Option<usize>,
+    action: Option<String>,
+    risk: Option<String>,
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WafBanReq {
+    ip: String,
+    comment: Option<String>,
+    sync_nft: Option<bool>,
+}
+
+async fn api_waf_overview(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::waf::get_overview() })).into_response()
+}
+
+async fn api_waf_config(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({
+        "data": cero_core::waf::get_config(),
+        "status": cero_core::waf::get_runtime_status(),
+        "stats": cero_core::waf::get_stats(),
+        "temp_bans": cero_core::waf::list_temp_bans(),
+    })).into_response()
+}
+
+async fn api_waf_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafSettingsUpdate>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::update_settings(req) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg, "status": cero_core::waf::get_runtime_status() })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_toggles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafRuleToggles>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::update_toggles(req) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_upsert_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafCustomRuleRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::upsert_custom_rule(req) {
+        Ok(cfg) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::delete_custom_rule(&id) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_upsert_site(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafSiteRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::upsert_site(req) {
+        Ok(cfg) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_site(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::delete_site(&id) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_add_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+    Json(req): Json<WafListEntryReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::add_list_entry(&kind, &req.value, req.comment.as_deref().unwrap_or("")) {
+        Ok(cfg) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind, id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::delete_list_entry(&kind, &id) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WafEventsQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let limit = q.limit.unwrap_or(200);
+    let action = q.action.as_deref().unwrap_or("all");
+    let risk = q.risk.as_deref().unwrap_or("all");
+    let needle = q.q.as_deref().unwrap_or("");
+    Json(json!({ "data": cero_core::waf::read_events(limit, action, risk, needle) })).into_response()
+}
+
+async fn api_waf_clear_events(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::clear_events() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_ban(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WafBanReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::ban_ip_with_firewall(
+        &req.ip,
+        req.comment.as_deref().unwrap_or("Banned from WAF"),
+        req.sync_nft.unwrap_or(true),
+    ) {
+        Ok((cfg, nft_synced, nft_error)) => Json(json!({
+            "ok": true,
+            "data": cfg,
+            "nft_synced": nft_synced,
+            "nft_error": nft_error,
+        })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_temp_ban(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ip): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::remove_temp_ban(&ip) {
+        Ok(list) => Json(json!({ "ok": true, "temp_bans": list })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

@@ -17,6 +17,21 @@ setRenderMainCallback(renderMain);
 setConsoleRenderMain(renderMain);
 window.uiConfirmId = uiConfirmId;
 
+function syncQuorumBanner() {
+  const el = $("#quorum-ro-banner");
+  if (!el) return;
+  const cfg = state.quorumConfig;
+  if (!cfg || cfg.config_mode !== "ro") { el.hidden = true; el.textContent = ""; return; }
+  const isId = state.uiLang === "id";
+  const votes = `${cfg.expected_votes || 0}/${cfg.total_nodes || 0}`;
+  const ver = cfg.config_version ? `v${cfg.config_version}` : "-";
+  const reason = (cfg.read_only_reason || "").trim().replace(/\.$/, "");
+  el.textContent = isId
+    ? `Mode Read-Only (${votes}, ${ver}): ${reason || "quorum cluster hilang"}. Perubahan konfigurasi ditolak (HTTP 503).`
+    : `Read-Only (${votes}, ${ver}): ${reason || "cluster quorum lost"}. Config writes return HTTP 503.`;
+  el.hidden = false;
+}
+
 async function refreshAll(silent = false) {
   if (silent && state.refreshing) return;
   const reqEpoch = getAuthEpoch();
@@ -46,16 +61,22 @@ async function refreshAll(silent = false) {
         api("/storage/pools").catch(() => ({ data: [] })),
         api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
         api("/cluster/peers").catch(() => null),
+        api("/cluster/quorum").catch(() => null),
       );
     }
     const coreRes = await Promise.all(coreCalls);
-    const [vms, cts, tasks, pools, hist, cpeers] = coreRes;
+    const [vms, cts, tasks, pools, hist, cpeers, qres] = coreRes;
     if (reqEpoch !== getAuthEpoch()) return;
     if (doSlow) {
       state.lastSlowPollMs = nowMs;
       if (cpeers) {
         state.clusterPeers = cpeers.data || [];
         try { sessionStorage.setItem("cero-cluster-peers", JSON.stringify(state.clusterPeers)); } catch {}
+      }
+      if (qres) {
+        state.quorum = qres.data || null;
+        state.quorumConfig = qres.config || null;
+        syncQuorumBanner();
       }
       state.tasks = tasks?.data || [];
       state.pools = pools?.data || [];
@@ -169,16 +190,18 @@ async function refreshLazyTabs(force = false) {
 }
 
 const SLOW_POLL_MS = 10000;
-const VOLATILE_TABS = new Set(["summary", "syslog", "accesslog", "updates", "ceph", "services"]);
+const VOLATILE_TABS = new Set(["summary", "syslog", "accesslog", "updates", "ceph", "services", "waf"]);
 
 function currentTabKey() {
   const extra = state.tab === "sdn"
     ? (state.sdnSubTab || "")
-    : state.tab === "ceph"
-      ? (state.cephSubTab || "")
-      : state.tab === "backup"
-        ? (state.scopeType === "vm" ? (state.vmBakStorage || "local") : state.scopeType === "ct" ? (state.ctBakStorage || "local") : "")
-        : "";
+    : state.tab === "waf"
+      ? (state.wafSubTab || "")
+      : state.tab === "ceph"
+        ? (state.cephSubTab || "")
+        : state.tab === "backup"
+          ? (state.scopeType === "vm" ? (state.vmBakStorage || "local") : state.scopeType === "ct" ? (state.ctBakStorage || "local") : "")
+          : "";
   return `${state.scopeType}:${state.scopeId}:${state.tab}:${extra}`;
 }
 
@@ -188,6 +211,7 @@ function collectLazyFetches(sc, tb) {
     if (tb === "summary") lazy.push(api("/notes").then((r) => { state.notes = r.data || {}; }).catch(() => {}));
     if ((sc === "vm" || sc === "ct") && tb === "summary") {
       lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
+      if (!state.wafConfig) lazy.push(api("/waf/config").then((r) => { if (r.data) state.wafConfig = r.data; }).catch(() => {}));
       if (sc === "vm") {
         const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
         lazy.push(api(`/vms/${state.scopeId}/rrd`).then((r) => {
@@ -229,7 +253,7 @@ function collectLazyFetches(sc, tb) {
     if (sc === "datacenter" && (tb === "summary" || tb === "cluster")) {
       lazy.push(api("/cluster").then((r) => { state.cluster = r.data || null; }).catch(() => {}));
       if (tb === "cluster") {
-        lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; }).catch(() => {}));
+        lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; state.quorumConfig = r.config || null; syncQuorumBanner(); }).catch(() => {}));
         lazy.push(api("/node/certificates").then((r) => { state.tlsCert = r.data || null; }).catch(() => {}));
       }
     }
@@ -247,6 +271,17 @@ function collectLazyFetches(sc, tb) {
       lazy.push(api("/firewall/ipsets").then((r) => { state.fwIpsets = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/options").then((r) => { state.fwOptions = r.data || state.fwOptions; }).catch(() => {}));
       lazy.push(api("/firewall/log").then((r) => { state.fwLog = r.data || []; }).catch(() => {}));
+    }
+    if (sc === "datacenter" && tb === "waf") {
+      const f = state.wafLogFilter || { action: "all", risk: "all", q: "" };
+      const qs = new URLSearchParams({ limit: "300", action: f.action || "all", risk: f.risk || "all", q: f.q || "" });
+      lazy.push(api("/waf/overview").then((r) => { state.wafOverview = r.data || null; }).catch(() => {}));
+      lazy.push(api("/waf/config").then((r) => {
+        if (r.data) state.wafConfig = r.data;
+        if (r.status) state.wafStatus = r.status;
+        if (r.stats) state.wafStats = r.stats;
+      }).catch(() => {}));
+      lazy.push(api(`/waf/events?${qs.toString()}`).then((r) => { state.wafEvents = r.data || []; }).catch(() => {}));
     }
     if ((sc === "vm" || sc === "ct") && tb === "firewall") {
       const fwScope = sc === "vm" ? `vm:${state.scopeId}` : `ct:${state.scopeId}`;
@@ -615,6 +650,8 @@ async function finishTfaLogin(res) {
   if (res.username) state.currentUser = res.username;
   if (res.role) state.currentRole = res.role;
   state.authed = true;
+  api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
+  connectEventStream();
   renderAuth();
   await refreshAll();
   maybeEnterPopoutMode();
@@ -725,7 +762,7 @@ function renderAuth() {
     });
   }
   if ($("#logout-btn")) $("#logout-btn").hidden = !state.authed;
-  if ($("#open-password-btn")) $("#open-password-btn").hidden = !state.authed || state.currentRole === "PVEAuditor";
+  if ($("#open-password-btn")) $("#open-password-btn").hidden = !state.authed || state.currentRole === "PVEAuditor" || Boolean(state.currentExternal);
   const umSep = $("#user-menu .ctx-menu-sep");
   if (umSep) umSep.hidden = !state.authed;
   const pill = $("#user-pill");
@@ -758,7 +795,7 @@ function renderAll(silent = false) {
 }
 
 const VALID_SCOPES = new Set(["datacenter", "node", "localnet", "vm", "ct", "storage", "peernode", "peervm", "peerct", "peerstorage"]);
-const SUBTAB_KEYS = { permissions: "permSubTab", firewall: "fwSubTab", sdn: "sdnSubTab", disks: "diskSubTab", updates: "updatesSubTab", localnet: "localnetSubTab", ceph: "cephSubTab" };
+const SUBTAB_KEYS = { permissions: "permSubTab", firewall: "fwSubTab", waf: "wafSubTab", sdn: "sdnSubTab", disks: "diskSubTab", updates: "updatesSubTab", localnet: "localnetSubTab", ceph: "cephSubTab" };
 
 function saveNavHash() {
   if (document.body.classList.contains("popout-mode")) return;
@@ -804,6 +841,7 @@ function autoConnectTabConsole() {
 }
 
 function renderMain() {
+  syncQuorumBanner();
   const t = state.telemetry;
   const host = t?.hostname || "cerove";
   const toolbar = $("#main-toolbar-actions");
@@ -879,8 +917,52 @@ function renderMain() {
 }
 
 
+function closeTaskStream() {
+  if (state.taskStream) {
+    try { state.taskStream.close(); } catch {}
+    state.taskStream = null;
+  }
+}
+
+function closeEventStream() {
+  if (state.eventStream) {
+    try { state.eventStream.close(); } catch {}
+    state.eventStream = null;
+  }
+  if (state._sseRefreshTimer) {
+    clearTimeout(state._sseRefreshTimer);
+    state._sseRefreshTimer = null;
+  }
+  state.sseConnected = false;
+}
+
+function connectEventStream() {
+  if (!state.authed || typeof EventSource === "undefined" || state.eventStream) return;
+  try {
+    const es = new EventSource("/api/v1/events");
+    state.eventStream = es;
+    es.addEventListener("ready", () => { state.sseConnected = true; });
+    es.addEventListener("task", () => {
+      if (!state.authed || document.hidden || state.uploading) return;
+      if (state._sseRefreshTimer) clearTimeout(state._sseRefreshTimer);
+      state._sseRefreshTimer = setTimeout(() => {
+        state._sseRefreshTimer = null;
+        if (state.authed && !state.openDrawer && !document.querySelector("dialog[open]")) {
+          refreshAll(true);
+        } else if (state.authed) {
+          api("/tasks").then((r) => { state.tasks = r.data || []; renderTasksDock(); }).catch(() => {});
+        }
+      }, 250);
+    });
+    es.onerror = () => { state.sseConnected = false; };
+  } catch {
+    state.sseConnected = false;
+  }
+}
+
 async function openTaskViewer(taskId, taskNode = "") {
   if (state.taskPollTimer) { clearTimeout(state.taskPollTimer); state.taskPollTimer = null; }
+  closeTaskStream();
   const localHost = state.telemetry?.hostname || "cerove";
   const effectiveNode = taskNode || state.activeTaskNode || "";
   const isPeerTask = effectiveNode && effectiveNode !== localHost;
@@ -937,7 +1019,36 @@ async function openTaskViewer(taskId, taskNode = "") {
         if (logBox) logBox.scrollTop = wasAtBottom ? logBox.scrollHeight : prevTop;
       }
       if (tk.status === "running" && modal.open && state.activeTaskId === taskId) {
-        state.taskPollTimer = setTimeout(renderTaskBody, 1500);
+        if (!isPeerTask && typeof EventSource !== "undefined" && (state.taskViewerTab || "output") === "output") {
+          const es = new EventSource(`/api/v1/tasks/${encodeURIComponent(taskId)}/stream`);
+          state.taskStream = es;
+          es.addEventListener("log", (ev) => {
+            if (!modal.open || state.activeTaskId !== taskId) { closeTaskStream(); return; }
+            try {
+              const { line } = JSON.parse(ev.data || "{}");
+              if (!line) return;
+              state.taskLogText = state.taskLogText ? `${state.taskLogText}\n${line}` : line;
+              const box = body.querySelector('[data-scroll-key="tv-log"]');
+              if (box) {
+                const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+                box.textContent = state.taskLogText;
+                if (stick) box.scrollTop = box.scrollHeight;
+              }
+            } catch {}
+          });
+          es.addEventListener("status", () => {
+            closeTaskStream();
+            if (modal.open && state.activeTaskId === taskId) renderTaskBody();
+          });
+          es.onerror = () => {
+            closeTaskStream();
+            if (modal.open && state.activeTaskId === taskId && !state.taskPollTimer) {
+              state.taskPollTimer = setTimeout(renderTaskBody, 1500);
+            }
+          };
+        } else {
+          state.taskPollTimer = setTimeout(renderTaskBody, 1500);
+        }
       } else {
         state.taskPollTimer = null;
       }
@@ -1072,6 +1183,8 @@ function bindEvents() {
       if (loginRes.username) state.currentUser = loginRes.username;
       if (loginRes.role) state.currentRole = loginRes.role;
       state.authed = true;
+      api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
+      connectEventStream();
       renderAuth();
       await refreshAll();
       maybeEnterPopoutMode();
@@ -1093,10 +1206,13 @@ function bindEvents() {
     state.lastCreatedToken = "";
     state.lastTotpSecret = "";
     state.lastRecoveryCodes = [];
+    state.currentExternal = false;
     state.clusterPeers = [];
     try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
     const nEl = $("#login-notice");
     if (nEl) { nEl.textContent = notice; nEl.hidden = !notice; }
+    closeTaskStream();
+    closeEventStream();
     closeActiveConsoles();
     renderAuth();
   };
@@ -1127,10 +1243,15 @@ function bindEvents() {
     if (saveBtn) saveBtn.disabled = true;
     try {
       const uname = state.currentUser || "root";
-      await api(`/users/${encodeURIComponent(uname)}`, "PUT", { current_password: cur, password: next });
+      const syncPam = Boolean($("#cpm-sync-pam")?.checked);
+      await api(`/users/${encodeURIComponent(uname)}`, "PUT", { current_password: cur, password: next, sync_linux_pam: syncPam });
       e.target.reset();
       $("#change-password-modal")?.close();
-      resetClientSession(isId ? "Kata sandi diperbarui. Silakan masuk kembali." : "Password updated. Please sign in again.");
+      resetClientSession(
+        syncPam
+          ? (isId ? "Kata sandi Web & SSH/PAM diperbarui. Silakan masuk kembali." : "Web & Linux SSH/PAM password updated. Please sign in again.")
+          : (isId ? "Kata sandi diperbarui. Silakan masuk kembali." : "Password updated. Please sign in again.")
+      );
       await api("/auth/logout", "POST").catch(() => {});
     } catch (err) {
       showErr(err.message || (isId ? "Gagal mengubah kata sandi." : "Failed to change password."));
@@ -1610,6 +1731,12 @@ function bindEvents() {
     if (e.target.id === "open-password-btn") {
       const form = $("#change-password-form");
       form?.reset();
+      const pamLbl = $("#cpm-sync-pam-label");
+      if (pamLbl) {
+        pamLbl.textContent = state.uiLang === "id"
+          ? "Ikut ubah kata sandi sistem Linux / SSH (PAM)"
+          : "Also update Linux system / SSH password (PAM)";
+      }
       const errEl = $("#cpm-error");
       if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
       $("#change-password-modal")?.showModal();
@@ -2050,6 +2177,10 @@ async function boot() {
   $("#clm-storage")?.addEventListener("change", updateCloneSpaceWarn);
   $("#clm-linked")?.addEventListener("change", updateCloneSpaceWarn);
   $("#mgm-target")?.addEventListener("change", updateMigrateSpaceWarn);
+  $("#task-viewer-modal")?.addEventListener("close", () => {
+    closeTaskStream();
+    if (state.taskPollTimer) { clearTimeout(state.taskPollTimer); state.taskPollTimer = null; }
+  });
   bindEvents();
   initSplitters();
   loadUiPrefs();
@@ -2076,6 +2207,10 @@ async function boot() {
     }
   }).catch(() => {});
   await refreshAll();
+  if (state.authed) {
+    api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
+    connectEventStream();
+  }
   if (maybeEnterPopoutMode()) return;
   if (state.authed) autoConnectTabConsole();
   setInterval(() => {

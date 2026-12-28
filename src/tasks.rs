@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{broadcast, RwLock};
 use tokio::task::AbortHandle;
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -36,6 +36,7 @@ pub struct TaskEntry {
 pub struct TaskStore {
     entries: Arc<RwLock<VecDeque<TaskEntry>>>,
     handles: Arc<RwLock<HashMap<String, AbortHandle>>>,
+    events: broadcast::Sender<String>,
     persist_enabled: bool,
 }
 
@@ -59,11 +60,22 @@ impl TaskStore {
         } else {
             VecDeque::with_capacity(100)
         };
+        let (events, _) = broadcast::channel(256);
         Self {
             entries: Arc::new(RwLock::new(initial)),
             handles: Arc::new(RwLock::new(HashMap::new())),
+            events,
             persist_enabled,
         }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.events.subscribe()
+    }
+
+    pub fn emit(&self, event: &str, data: serde_json::Value) {
+        let msg = serde_json::json!({ "event": event, "data": data }).to_string();
+        let _ = self.events.send(msg);
     }
 
     fn persist_snapshot(&self, guard: &VecDeque<TaskEntry>) {
@@ -105,7 +117,7 @@ impl TaskStore {
             started_at: now,
             finished_at: None,
             output: String::new(),
-            node: host,
+            node: host.clone(),
             user: user.to_string(),
             pid: None,
         };
@@ -115,17 +127,27 @@ impl TaskStore {
         guard.push_front(entry);
         self.persist_snapshot(&guard);
         drop(guard);
+        self.emit("task", serde_json::json!({
+            "id": id,
+            "action": action,
+            "target": target,
+            "status": "running",
+            "node": host,
+            "user": user,
+        }));
         self.append_log(&id, &format!("Task started: {action} on {target} by {user}"));
         id
     }
 
     pub fn append_log(&self, id: &str, line: &str) {
+        let stamped = format!("[{}] {line}", now_secs());
+        self.emit("task-log", serde_json::json!({ "id": id, "line": stamped }));
         if !self.persist_enabled {
             return;
         }
         let _ = fs::create_dir_all(TASKS_DIR);
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(Self::log_path(id)) {
-            let _ = writeln!(f, "[{}] {line}", now_secs());
+            let _ = writeln!(f, "{stamped}");
         }
     }
 
@@ -145,15 +167,25 @@ impl TaskStore {
         self.handles.write().await.remove(id);
         self.append_log(id, &format!("Task {}: {}", if ok { "OK" } else { "ERROR" }, output));
         let mut guard = self.entries.write().await;
+        let mut final_status = if ok { "ok" } else { "error" }.to_string();
         if let Some(entry) = guard.iter_mut().find(|e| e.id == id) {
             if entry.status != "cancelled" {
-                entry.status = if ok { "ok" } else { "error" }.to_string();
+                entry.status = final_status.clone();
+            } else {
+                final_status = entry.status.clone();
             }
             entry.finished_at = Some(now_secs());
-            entry.output = output;
+            entry.output = output.clone();
             entry.pid = None;
         }
         self.persist_snapshot(&guard);
+        drop(guard);
+        self.emit("task", serde_json::json!({
+            "id": id,
+            "status": final_status,
+            "output": output,
+            "finished_at": now_secs(),
+        }));
     }
 
     pub async fn cancel(&self, id: &str) -> Result<String, String> {
@@ -176,6 +208,12 @@ impl TaskStore {
         entry.output = "Task cancelled by user".into();
         self.persist_snapshot(&guard);
         drop(guard);
+        self.emit("task", serde_json::json!({
+            "id": id,
+            "status": "cancelled",
+            "output": "Task cancelled by user",
+            "finished_at": now_secs(),
+        }));
         self.append_log(id, "Task cancelled by user (SIGTERM)");
         Ok(format!("Cancelled {id}"))
     }
@@ -236,5 +274,21 @@ mod tests {
         assert!(jh.await.unwrap_err().is_cancelled());
         let (det, _) = store.get_detail(&id2).await.unwrap();
         assert_eq!(det.status, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn emits_task_and_log_broadcast_events() {
+        let store = TaskStore::new();
+        let mut rx = store.subscribe();
+        let id = store.start("test-sse", "vm-100").await;
+        store.append_log(&id, "step 1");
+        store.finish(&id, true, "done".into()).await;
+        let mut seen = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            seen.push(v["event"].as_str().unwrap().to_string());
+        }
+        assert!(seen.contains(&"task".to_string()));
+        assert!(seen.contains(&"task-log".to_string()));
     }
 }

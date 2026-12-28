@@ -34,6 +34,8 @@ export function renderCtView(t, host, toolbar) {
            ${!isAuditor ? `<details class="btn-menu">
              <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
              <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-ct-clone="${esc(ct.name)}">Clone</button>
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="ct|${ct.ctid || 100}|${esc(ct.name)}">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
                ${ct.protection ? `<div class="ctx-menu-sep" role="separator"></div><div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : ""}
              </div>
@@ -47,6 +49,7 @@ export function renderCtView(t, host, toolbar) {
              <div class="btn-menu-pop" role="menu">
                <button type="button" class="ctx-menu-item" role="menuitem" data-ct-clone="${esc(ct.name)}">Clone</button>
                ${ct.is_template ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-ct-tpl="${esc(ct.name)}">Convert to Template</button>`}
+               <button type="button" class="ctx-menu-item" role="menuitem" data-manage-ha="ct|${ct.ctid || 100}|${esc(ct.name)}">Manage HA</button>
                <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
                <div class="ctx-menu-sep" role="separator"></div>
                ${ct.protection ? `<div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : `<button type="button" class="ctx-menu-item danger" role="menuitem" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`}
@@ -290,6 +293,11 @@ export function renderCtView(t, host, toolbar) {
             <tr><td>Swap usage</td><td>${swapPct}% (${formatBytes(swapUsedB)} of ${ct?.swap_max_mb || 0} MiB)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${swapPct}%"></div></div></td></tr>
             <tr><td>Bootdisk size</td><td>${diskTotalB > 0 ? `${diskPct}% (${formatBytes(diskUsedB)} of <strong>${formatBytes(diskTotalB)}</strong>)<div class="bar" style="margin-top:4px;"><div class="bar-fill" style="width:${diskPct}%"></div></div>` : `<code>${esc(ct?.rootfs_path || `/var/lib/lxc/${state.scopeId}/rootfs`)}</code>`}</td></tr>
             <tr><td>IPs</td><td><code>${ct?.net_mode === "none" ? "-" : esc(ipDisplay)}</code> (<code>${ct?.net_mode === "none" ? "No NIC" : ct?.net_mode === "nat" ? "NAT (ceronat0)" : esc(ct?.bridge || "vmbr0")}</code>)</td></tr>
+            ${(() => {
+              const rawIp = String(ct?.ipv4 || "").split(",")[0].split("/")[0].trim();
+              const hits = rawIp && rawIp !== "-" ? (state.wafConfig?.sites || []).filter((s) => s.enabled && String(s.upstream || "").includes(`://${rawIp}:`)) : [];
+              return `<tr><td>WAF</td><td>${hits.length ? hits.map((s) => `<span class="status-tag ${s.mode === "block" ? "status-running" : "status-paused"}">${esc(s.domain)} (${esc(s.mode)})</span>`).join(" ") : `<span class="muted">Not routed</span>`}</td></tr>`;
+            })()}
           </tbody></table></section>
         ${renderNotesPanel()}
       </div>

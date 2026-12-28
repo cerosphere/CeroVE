@@ -1,0 +1,15 @@
+[Unit]
+Description=Cero VE Standalone Reverse Proxy & WAF Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/cero-ve
+RuntimeDirectory=cero-waf
+ExecStart=/usr/bin/cero-waf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

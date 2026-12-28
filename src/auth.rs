@@ -1813,10 +1813,55 @@ pub struct UpdateUserRequest {
     pub password: Option<String>,
     #[serde(default)]
     pub current_password: Option<String>,
+    #[serde(default)]
+    pub sync_linux_pam: bool,
     pub role: Option<String>,
     pub enabled: Option<bool>,
     pub comment: Option<String>,
     pub enable_totp: Option<bool>,
+}
+
+pub fn validate_pam_password_input(username: &str, password: &str) -> Result<String, String> {
+    let clean = sanitize_tag(username)?;
+    if password.len() < 4 || password.contains('\n') || password.contains('\r') || password.contains('\0') {
+        return Err("Password must be at least 4 characters and single-line without NUL bytes".into());
+    }
+    Ok(clean)
+}
+
+fn set_linux_pam_password(username: &str, password: &str) -> Result<(), String> {
+    use std::io::Write;
+    let clean = validate_pam_password_input(username, password)?;
+    let exists = std::process::Command::new("id")
+        .args(["-u", &clean])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !exists {
+        return Err(format!("Linux user '{clean}' does not exist for PAM sync"));
+    }
+    let mut child = std::process::Command::new("/usr/sbin/chpasswd")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed invoking /usr/sbin/chpasswd: {e}"))?;
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(format!("{clean}:{password}\n").as_bytes())
+            .map_err(|e| format!("Failed writing to chpasswd stdin: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for chpasswd: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Linux PAM password update failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 pub fn verify_local_user_password(username: &str, password: &str) -> bool {
@@ -1838,11 +1883,19 @@ pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, 
         }
         if let Some(ref pass) = req.password {
             if !pass.is_empty() {
-                if pass.len() < 4 || pass.contains('\n') || pass.contains('\r') {
-                    return Err("Password must be at least 4 characters and single-line".into());
-                }
+                validate_pam_password_input("root", pass)?;
                 let hashed = hash_password(pass)?;
-                write_secret_file(std::path::Path::new(AUTH_FILE), &format!("user=root\npass={hashed}\n"))?;
+                if req.sync_linux_pam {
+                    set_linux_pam_password("root", pass)?;
+                }
+                if let Err(e) = write_secret_file(std::path::Path::new(AUTH_FILE), &format!("user=root\npass={hashed}\n")) {
+                    if req.sync_linux_pam {
+                        if let Some(ref old_pw) = req.current_password {
+                            let _ = set_linux_pam_password("root", old_pw);
+                        }
+                    }
+                    return Err(e);
+                }
             } else if req.enable_totp.is_none() {
                 return Err("Password must be at least 4 characters and single-line".into());
             }
@@ -1923,12 +1976,16 @@ pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, 
     if let Some(comment) = req.comment {
         rec.comment = comment;
     }
+    let mut pam_synced_pw: Option<String> = None;
     if let Some(ref pass) = req.password {
         if !pass.is_empty() {
-            if pass.len() < 4 {
-                return Err("Password must be at least 4 characters".into());
+            validate_pam_password_input(&username, pass)?;
+            let hashed = hash_password(pass)?;
+            if req.sync_linux_pam {
+                set_linux_pam_password(&username, pass)?;
+                pam_synced_pw = Some(pass.clone());
             }
-            rec.password = hash_password(pass)?;
+            rec.password = hashed;
         }
     }
     let mut new_totp = None;
@@ -1955,7 +2012,14 @@ pub fn update_user(username: &str, req: UpdateUserRequest) -> Result<(UserView, 
         comment: rec.comment.clone(),
         totp_enabled: rec.totp_secret.is_some(),
     };
-    save_users(&list)?;
+    if let Err(e) = save_users(&list) {
+        if pam_synced_pw.is_some() {
+            if let Some(ref old_pw) = req.current_password {
+                let _ = set_linux_pam_password(&username, old_pw);
+            }
+        }
+        return Err(e);
+    }
     Ok((view, new_totp, plain_recovery))
 }
 
@@ -2289,6 +2353,11 @@ mod tests {
         assert!(validate_ca_cert_path("relative/ca.pem").is_err());
         assert!(validate_ca_cert_path("/etc/ssl/../etc/shadow").is_err());
         assert!(validate_ca_cert_path("-k").is_err());
+        assert_eq!(validate_pam_password_input("root", "lab:pass!").unwrap(), "root");
+        assert!(validate_pam_password_input("root", "abc").is_err());
+        assert!(validate_pam_password_input("root", "bad\nline").is_err());
+        assert!(validate_pam_password_input("root", "bad\0nul").is_err());
+        assert!(validate_pam_password_input("bad user", "labpass!").is_err());
     }
 
     #[test]
@@ -2606,6 +2675,7 @@ enum CborVal {
     Neg(i64),
     Bytes(Vec<u8>),
     Text(String),
+    #[allow(dead_code)]
     Array(Vec<CborVal>),
     Map(Vec<(CborVal, CborVal)>),
     Other,
