@@ -757,6 +757,52 @@ function renderAll(silent = false) {
   }
 }
 
+const VALID_SCOPES = new Set(["datacenter", "node", "localnet", "vm", "ct", "storage", "peernode", "peervm", "peerct", "peerstorage"]);
+const SUBTAB_KEYS = { permissions: "permSubTab", firewall: "fwSubTab", sdn: "sdnSubTab", disks: "diskSubTab", updates: "updatesSubTab", localnet: "localnetSubTab", ceph: "cephSubTab" };
+
+function saveNavHash() {
+  if (document.body.classList.contains("popout-mode")) return;
+  const sc = state.scopeType || "datacenter";
+  const tb = state.tab || "summary";
+  const sk = SUBTAB_KEYS[tb];
+  const st = sk && state[sk] ? String(state[sk]) : "";
+  if (!window.location.hash && sc === "datacenter" && state.scopeId === "datacenter" && tb === "summary" && !st) return;
+  const p = new URLSearchParams({ s: sc, id: String(state.scopeId || ""), t: tb });
+  if (st) p.set("st", st);
+  const next = `#${p.toString()}`;
+  if (window.location.hash !== next) history.replaceState(null, "", next);
+}
+
+function restoreNavHash() {
+  if (!window.location.hash || window.location.hash.length < 2) return;
+  const p = new URLSearchParams(window.location.hash.slice(1));
+  const sc = p.get("s") || "";
+  if (!VALID_SCOPES.has(sc)) return;
+  const id = p.get("id") || (sc === "datacenter" ? "datacenter" : "");
+  if (!id && sc !== "datacenter") return;
+  const tb = p.get("t") || "summary";
+  if (!/^[a-z0-9_-]+$/i.test(tb)) return;
+  state.scopeType = sc;
+  state.scopeId = id;
+  state.tab = tb;
+  const sk = SUBTAB_KEYS[tb];
+  const st = p.get("st");
+  if (sk && st && /^[a-z0-9_-]+$/i.test(st)) state[sk] = st;
+}
+
+function autoConnectTabConsole() {
+  if (state.tab === "shell") {
+    const [pNode, pId] = String(state.scopeId).split("::");
+    const shTgt = state.scopeType === "ct"
+      ? `lxc:${state.scopeId}`
+      : (state.scopeType === "peernode" ? `peer:${state.scopeId}:host` : (state.scopeType === "peerct" ? `peer:${pNode}:lxc:${pId}` : "host"));
+    connectShell(shTgt);
+  } else if (state.tab === "console" && state.scopeType === "vm") {
+    const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+    if (vm && vm.status === "running") connectInlineVnc(vm.id);
+  }
+}
+
 function renderMain() {
   const t = state.telemetry;
   const host = t?.hostname || "cerove";
@@ -780,6 +826,7 @@ function renderMain() {
   const err = state.error ? `<div class="error-inline">${esc(state.error)}</div>` : "";
   const fullHtml = `${err}${html}`;
   state._lastViewKey = viewKey;
+  saveNavHash();
   $("#main-heading").textContent = heading;
 
   if (sameView && state._lastMainHtml === fullHtml) {
@@ -1790,15 +1837,8 @@ function bindEvents() {
       state.editingCtMpIdx = null;
       state.editingCtNicIdx = null;
       renderAll();
-      if (state.tab === "shell") {
-        const [pNode, pId] = String(state.scopeId).split("::");
-        const shTgt = state.scopeType === "ct"
-          ? `lxc:${state.scopeId}`
-          : (state.scopeType === "peernode" ? `peer:${state.scopeId}:host` : (state.scopeType === "peerct" ? `peer:${pNode}:lxc:${pId}` : "host"));
-        connectShell(shTgt);
-      } else if (state.tab === "console" && state.scopeType === "vm") {
-        const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
-        if (vm && vm.status === "running") connectInlineVnc(vm.id);
+      if (state.tab === "shell" || (state.tab === "console" && state.scopeType === "vm")) {
+        autoConnectTabConsole();
       } else {
         await refreshLazyTabs(false);
       }
@@ -2006,6 +2046,7 @@ async function boot() {
   bindEvents();
   initSplitters();
   loadUiPrefs();
+  restoreNavHash();
   if (window.innerWidth <= 900 && localStorage.getItem("cero-dock-collapsed") === null) {
     state.dockCollapsed = true;
     $("#app-shell")?.classList.add("dock-collapsed");
@@ -2029,6 +2070,7 @@ async function boot() {
   }).catch(() => {});
   await refreshAll();
   if (maybeEnterPopoutMode()) return;
+  if (state.authed) autoConnectTabConsole();
   setInterval(() => {
     if (!state.authed || document.hidden || state.uploading || state.openDrawer || document.querySelector("dialog[open]")) return;
     const tag = document.activeElement?.tagName;
