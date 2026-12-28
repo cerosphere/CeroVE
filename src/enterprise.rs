@@ -266,7 +266,9 @@ pub fn bootstrap_ceph_mon(public_network: &str) -> Result<String, String> {
          chmod 600 /var/lib/ceph/bootstrap-osd/ceph.keyring; \
          ceph auth get-or-create mgr.{host} mon 'allow profile mgr' osd 'allow *' mds 'allow *' -o /var/lib/ceph/mgr/ceph-{host}/keyring; \
          chown -R ceph:ceph /var/lib/ceph/mgr/ceph-{host} /var/lib/ceph/bootstrap-osd /var/lib/ceph/bootstrap-mds /var/lib/ceph/bootstrap-mgr || true; \
-         systemctl enable --now ceph-mgr@{host}"
+         systemctl enable --now ceph-mgr@{host}; \
+         ceph mon enable-msgr2 >/dev/null 2>&1 || true; \
+         ceph config set mon auth_allow_insecure_global_id_reclaim false >/dev/null 2>&1 || true"
     );
     let out = Command::new("bash")
         .args(["-c", &script])

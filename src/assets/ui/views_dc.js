@@ -149,10 +149,12 @@ export function renderDatacenterView(t, host, toolbar) {
     } else if (state.tab === "cluster") {
       const c = state.cluster;
       const fp = state.tlsCert?.sha256 || state.tlsCert?.fingerprint || "-";
+      const qcfg = state.quorumConfig;
+      const quorumMeta = qcfg ? ` (${qcfg.config_mode === "ro" ? "RO" : "RW"}, ${qcfg.expected_votes || 0}/${qcfg.total_nodes || 0} votes, v${qcfg.config_version || 0})` : "";
       const quorumLabel = state.quorum
         ? (state.quorum.corosync_installed
-          ? (state.quorum.quorate ? "Corosync Quorate" : "Corosync No Quorum")
-          : `${c?.nodes?.length || 1} node(s) (Built-in Quorum)`)
+          ? (state.quorum.quorate ? `Corosync Quorate${quorumMeta}` : `Corosync No Quorum${quorumMeta}`)
+          : `${c?.nodes?.length || 1} node(s) (Built-in Quorum)${quorumMeta}`)
         : `${c?.nodes?.length || 1} node(s)`;
       const joinEndpoint = `${window.location.protocol}//${window.location.hostname}:${window.location.port || "8006"}`;
       html = `

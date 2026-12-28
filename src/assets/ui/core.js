@@ -35,6 +35,7 @@ export const state = {
   notes: {},
   ceph: null,
   quorum: null,
+  quorumConfig: null,
   realms: [],
   acme: { domain: "", email: "", enabled: false },
   ctSnapshots: [],

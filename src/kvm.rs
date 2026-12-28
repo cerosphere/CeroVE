@@ -3822,7 +3822,16 @@ pub fn clone_vm_full_opts(
     } else {
         return Err(format!("Source disk for VM {source_id} not found"));
     };
-    let mut created_vol_uri = String::new();
+    let mut created_vols: Vec<String> = Vec::new();
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let rollback_clone = |vols: &[String], files: &[PathBuf]| {
+        for v in vols {
+            crate::storage_pools::destroy_block_volume(v);
+        }
+        for f in files {
+            let _ = fs::remove_file(f);
+        }
+    };
     let dst_volume_uri = if let Some(vol_uri) = crate::storage_pools::provision_block_volume(&dst_storage, &format!("vm-{new_id}-disk-0"), src.disk_gb)? {
         if linked {
             crate::storage_pools::destroy_block_volume(&vol_uri);
@@ -3836,7 +3845,7 @@ pub fn clone_vm_full_opts(
             crate::storage_pools::destroy_block_volume(&vol_uri);
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
-        created_vol_uri = vol_uri.clone();
+        created_vols.push(vol_uri.clone());
         vol_uri
     } else {
         if let Some(parent) = dst_disk.parent() {
@@ -3859,9 +3868,9 @@ pub fn clone_vm_full_opts(
             let _ = fs::remove_file(&dst_disk);
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
+        created_files.push(dst_disk.clone());
         String::new()
     };
-    let _ = &created_vol_uri;
     // Clone extra disks too (1:1 Proxmox clone)
     let mut new_meta = Vec::new();
     for (idx, sz_gb) in src.extra_disks.iter().enumerate() {
@@ -3874,28 +3883,46 @@ pub fn clone_vm_full_opts(
         if Path::new(&src_ext_in).exists() || src_blk.is_some() {
             let src_ext_fmt = if src_blk.is_some() { "raw" } else { "qcow2" };
             if let Ok(Some(vol_uri)) = crate::storage_pools::provision_block_volume(&ed_dst_st, &format!("vm-{new_id}-disk-{}", idx + 1), *sz_gb) {
-                let c_out = Command::new("qemu-img")
+                let c_out = match Command::new("qemu-img")
                     .args(["convert", "-f", src_ext_fmt, "-O", "raw", &src_ext_in, &vol_uri])
                     .output()
-                    .map_err(|e| format!("clone extra disk {} failed: {e}", idx + 1))?;
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        crate::storage_pools::destroy_block_volume(&vol_uri);
+                        rollback_clone(&created_vols, &created_files);
+                        return Err(format!("clone extra disk {} failed: {e}", idx + 1));
+                    }
+                };
                 if !c_out.status.success() {
                     crate::storage_pools::destroy_block_volume(&vol_uri);
+                    rollback_clone(&created_vols, &created_files);
                     return Err(String::from_utf8_lossy(&c_out.stderr).trim().to_string());
                 }
+                created_vols.push(vol_uri.clone());
                 new_vol_uri = vol_uri;
             } else {
                 let dst_e = vm_extra_disk_path_for(new_id, idx + 1, &ed_dst_st);
                 if let Some(p) = dst_e.parent() {
                     let _ = fs::create_dir_all(p);
                 }
-                let c_out = Command::new("qemu-img")
+                let c_out = match Command::new("qemu-img")
                     .args(["convert", "-f", src_ext_fmt, "-O", "qcow2", &src_ext_in, &dst_e.to_string_lossy()])
                     .output()
-                    .map_err(|e| format!("clone extra disk {} failed: {e}", idx + 1))?;
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = fs::remove_file(&dst_e);
+                        rollback_clone(&created_vols, &created_files);
+                        return Err(format!("clone extra disk {} failed: {e}", idx + 1));
+                    }
+                };
                 if !c_out.status.success() {
                     let _ = fs::remove_file(&dst_e);
+                    rollback_clone(&created_vols, &created_files);
                     return Err(String::from_utf8_lossy(&c_out.stderr).trim().to_string());
                 }
+                created_files.push(dst_e);
             }
         }
         let base_meta = src.extra_disk_meta.get(idx).cloned().unwrap_or_default();
@@ -3906,7 +3933,11 @@ pub fn clone_vm_full_opts(
             ..base_meta
         });
     }
-    finalize_cloned_vm(&src, source_id, new_id, new_name, dst_storage, new_meta, dst_volume_uri)
+    let res = finalize_cloned_vm(&src, source_id, new_id, new_name, dst_storage, new_meta, dst_volume_uri);
+    if res.is_err() {
+        rollback_clone(&created_vols, &created_files);
+    }
+    res
 }
 
 pub fn add_vm_disk(id: u32, size_gb: u64) -> Result<VmConfig, String> {

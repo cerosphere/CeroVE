@@ -17,6 +17,20 @@ setRenderMainCallback(renderMain);
 setConsoleRenderMain(renderMain);
 window.uiConfirmId = uiConfirmId;
 
+function syncQuorumBanner() {
+  const el = $("#quorum-ro-banner");
+  if (!el) return;
+  const cfg = state.quorumConfig;
+  if (!cfg || cfg.config_mode !== "ro") { el.hidden = true; el.textContent = ""; return; }
+  const isId = state.uiLang === "id";
+  const votes = `${cfg.expected_votes || 0}/${cfg.total_nodes || 0}`;
+  const ver = cfg.config_version ? `v${cfg.config_version}` : "-";
+  el.textContent = isId
+    ? `Mode Read-Only: quorum cluster hilang (${votes}, ${ver}). Perubahan konfigurasi dikunci (HTTP 503). ${cfg.read_only_reason || ""}`.trim()
+    : `Read-Only Mode: cluster quorum lost (${votes}, ${ver}). Configuration writes are locked (HTTP 503). ${cfg.read_only_reason || ""}`.trim();
+  el.hidden = false;
+}
+
 async function refreshAll(silent = false) {
   if (silent && state.refreshing) return;
   const reqEpoch = getAuthEpoch();
@@ -46,16 +60,22 @@ async function refreshAll(silent = false) {
         api("/storage/pools").catch(() => ({ data: [] })),
         api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
         api("/cluster/peers").catch(() => null),
+        api("/cluster/quorum").catch(() => null),
       );
     }
     const coreRes = await Promise.all(coreCalls);
-    const [vms, cts, tasks, pools, hist, cpeers] = coreRes;
+    const [vms, cts, tasks, pools, hist, cpeers, qres] = coreRes;
     if (reqEpoch !== getAuthEpoch()) return;
     if (doSlow) {
       state.lastSlowPollMs = nowMs;
       if (cpeers) {
         state.clusterPeers = cpeers.data || [];
         try { sessionStorage.setItem("cero-cluster-peers", JSON.stringify(state.clusterPeers)); } catch {}
+      }
+      if (qres) {
+        state.quorum = qres.data || null;
+        state.quorumConfig = qres.config || null;
+        syncQuorumBanner();
       }
       state.tasks = tasks?.data || [];
       state.pools = pools?.data || [];
@@ -229,7 +249,7 @@ function collectLazyFetches(sc, tb) {
     if (sc === "datacenter" && (tb === "summary" || tb === "cluster")) {
       lazy.push(api("/cluster").then((r) => { state.cluster = r.data || null; }).catch(() => {}));
       if (tb === "cluster") {
-        lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; }).catch(() => {}));
+        lazy.push(api("/cluster/quorum").then((r) => { state.quorum = r.data || null; state.quorumConfig = r.config || null; syncQuorumBanner(); }).catch(() => {}));
         lazy.push(api("/node/certificates").then((r) => { state.tlsCert = r.data || null; }).catch(() => {}));
       }
     }
@@ -806,6 +826,7 @@ function autoConnectTabConsole() {
 }
 
 function renderMain() {
+  syncQuorumBanner();
   const t = state.telemetry;
   const host = t?.hostname || "cerove";
   const toolbar = $("#main-toolbar-actions");
