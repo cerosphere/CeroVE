@@ -342,7 +342,7 @@ function renderLogsTab() {
         <option value="logged" ${f.action === "logged" ? "selected" : ""}>Logged</option>
       </select></div>
       <div class="field-group" style="margin:0;"><label>Risk Type</label><select name="risk">
-        ${["all", "sqli", "xss", "lfi", "rce", "ssrf", "scanner", "method", "cc", "auto_ban", "bruteforce", "geo_block", "leak", "ip_blacklist", "ua_blacklist", "url_blacklist", "custom"].map((k) => `<option value="${k}" ${f.risk === k ? "selected" : ""}>${k}</option>`).join("")}
+        ${["all", "sqli", "xss", "lfi", "rce", "ssrf", "ssti", "xxe", "nosqli", "jndi", "proto", "upload", "scanner", "method", "cc", "auto_ban", "bruteforce", "geo_block", "leak", "ip_blacklist", "ua_blacklist", "url_blacklist", "custom"].map((k) => `<option value="${k}" ${f.risk === k ? "selected" : ""}>${k}</option>`).join("")}
       </select></div>
       <div class="field-group" style="margin:0;flex:1;"><label>Search IP / Host / URI / Rule</label><input name="q" value="${esc(f.q || "")}" placeholder="Filter events..." /></div>
       <button type="submit" class="btn-primary">Apply Filter</button>
@@ -377,8 +377,10 @@ function renderSettingsTab(cfg, status) {
       <div class="field-group"><label>Brute-Force 401/403 (hits/min)</label><input type="number" name="bruteforce_threshold" min="1" max="1000" value="${Number(cfg?.bruteforce_threshold ?? 10)}" /></div>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="bruteforce_enabled" value="1" ${cfg?.bruteforce_enabled !== false ? "checked" : ""} /> Detect POST Login Brute-Force (upstream 401/403 auto-ban)</label>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="auto_ban_sync_nft" value="1" ${cfg?.auto_ban_sync_nft ? "checked" : ""} /> Sync Temporary Auto-Bans to nftables +waf_ban</label>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="challenge_on_cc" value="1" ${cfg?.challenge_on_cc ? "checked" : ""} /> Send JS Proof-of-Visit Challenge to Browsers on CC Rate Limit</label>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="alerts_enabled" value="1" ${cfg?.alerts_enabled ? "checked" : ""} /> Send Auto-Ban &amp; Response-Leak Alerts to Cero VE Notifications</label>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="tls_enabled" value="1" ${cfg?.tls_enabled ? "checked" : ""} /> Enable Standalone HTTPS / TLS Termination (rustls)</label>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="tls_use_cero_cert" value="1" ${cfg?.tls_use_cero_cert ? "checked" : ""} /> Reuse Cero VE ACME Certificate (<code>/etc/cero-ve/tls/cert.pem</code>, auto-reloads on renew)</label>
       <div class="field-group"><label>TLS Cert Path (PEM)</label><input name="tls_cert_path" value="${esc(cfg?.tls_cert_path || "")}" placeholder="/etc/cero-ve/tls.crt" /></div>
       <div class="field-group"><label>TLS Key Path (PEM)</label><input name="tls_key_path" value="${esc(cfg?.tls_key_path || "")}" placeholder="/etc/cero-ve/tls.key" /></div>
       <div class="field-group" style="grid-column:1 / -1;"><label>Offline GeoIP CSV Path (optional, format: <code>cidr,country_code,country_name,lat,lon</code>)</label><input name="geoip_csv_path" value="${esc(cfg?.geoip_csv_path || "")}" placeholder="/var/lib/cero-ve/geoip.csv" /></div>
@@ -662,7 +664,9 @@ export async function handleWafSubmit(e, formId, ctx) {
         blocked_countries: String(fd.get("blocked_countries") || "").split(",").map((s) => s.trim()).filter(Boolean),
         alerts_enabled: fd.get("alerts_enabled") === "1",
         alert_cooldown_secs: Number(fd.get("alert_cooldown_secs") || 60),
+        challenge_on_cc: fd.get("challenge_on_cc") === "1",
         tls_enabled: fd.get("tls_enabled") === "1",
+        tls_use_cero_cert: fd.get("tls_use_cero_cert") === "1",
         tls_cert_path: String(fd.get("tls_cert_path") || "").trim(),
         tls_key_path: String(fd.get("tls_key_path") || "").trim(),
         geoip_csv_path: String(fd.get("geoip_csv_path") || "").trim(),

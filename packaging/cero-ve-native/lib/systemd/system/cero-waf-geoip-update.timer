@@ -1,0 +1,10 @@
+[Unit]
+Description=Monthly Cero WAF offline GeoIP update
+
+[Timer]
+OnCalendar=monthly
+RandomizedDelaySec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
