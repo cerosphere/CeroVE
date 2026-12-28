@@ -25,9 +25,10 @@ function syncQuorumBanner() {
   const isId = state.uiLang === "id";
   const votes = `${cfg.expected_votes || 0}/${cfg.total_nodes || 0}`;
   const ver = cfg.config_version ? `v${cfg.config_version}` : "-";
+  const reason = (cfg.read_only_reason || "").trim().replace(/\.$/, "");
   el.textContent = isId
-    ? `Mode Read-Only: quorum cluster hilang (${votes}, ${ver}). Perubahan konfigurasi dikunci (HTTP 503). ${cfg.read_only_reason || ""}`.trim()
-    : `Read-Only Mode: cluster quorum lost (${votes}, ${ver}). Configuration writes are locked (HTTP 503). ${cfg.read_only_reason || ""}`.trim();
+    ? `Mode Read-Only (${votes}, ${ver}): ${reason || "quorum cluster hilang"}. Perubahan konfigurasi ditolak (HTTP 503).`
+    : `Read-Only (${votes}, ${ver}): ${reason || "cluster quorum lost"}. Config writes return HTTP 503.`;
   el.hidden = false;
 }
 
