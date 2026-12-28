@@ -251,6 +251,17 @@ export function getContextTabs() {
           { key: "firewall", label: "Log", subKey: "fwSubTab", subVal: "log" },
         ],
       },
+      {
+        key: "waf", label: "WAF", subKey: "wafSubTab", subVal: "overview",
+        children: [
+          { key: "waf", label: "Overview", subKey: "wafSubTab", subVal: "overview" },
+          { key: "waf", label: "Sites", subKey: "wafSubTab", subVal: "sites" },
+          { key: "waf", label: "Rules", subKey: "wafSubTab", subVal: "rules" },
+          { key: "waf", label: "IP / UA / URL", subKey: "wafSubTab", subVal: "lists" },
+          { key: "waf", label: "Attack Logs", subKey: "wafSubTab", subVal: "logs" },
+          { key: "waf", label: "Settings", subKey: "wafSubTab", subVal: "settings" },
+        ],
+      },
       { key: "metrics", label: "Metric Server" },
       { key: "mappings", label: "Resource Mappings" },
       { key: "cpumodels", label: "CPU Models" },

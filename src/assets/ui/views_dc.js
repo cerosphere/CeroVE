@@ -1,5 +1,6 @@
 import { computePruneSim, esc, formatBytes, formatDateTime, formatTabTitle, formatTime, formatUptime, pct, renderFwRuleForm, renderFwRuleRows, renderNotesPanel, renderTableFilter, renderTagPills, sortArrow, sortRows, state } from "./core.js";
 import { renderRingGauge } from "./charts.js";
+import { renderWafView } from "./views_waf.js";
 
 export function renderDatacenterView(t, host, toolbar) {
   let heading = `${state.scopeType.toUpperCase()} - ${state.tab}`;
@@ -336,6 +337,8 @@ export function renderDatacenterView(t, host, toolbar) {
           <tbody>${state.fwGroups.map((g) => `<tr><td><strong>${esc(g.name)}</strong></td><td><code>${(g.rules && g.rules.length) ? esc(g.rules.map((gr) => `${gr.action} ${gr.protocol}:${gr.ports}`).join(", ")) : `${esc(g.protocol)}:${esc(g.ports)}`}</code></td><td><button type="button" class="btn-danger btn-xs" data-fwgroup-del="${esc(g.name)}">Delete</button></td></tr>`).join("") || `<tr><td colspan="3">No security groups.</td></tr>`}</tbody></table></div></section>` : ""}
         ${fsub === "log" ? `<section class="panel"><div class="panel-head"><h2>Firewall Log (kernel / nftables)</h2></div>
           <div class="shell-box" data-scroll-key="dc-fwlog" style="height:240px;">${esc((state.fwLog || []).join("\n") || "No kernel firewall drop logs recorded.")}</div></section>` : ""}`;
+    } else if (state.tab === "waf") {
+      html = renderWafView();
     } else if (state.tab === "backup") {
       const simRows = computePruneSim(state.pruneSim || {});
       html = `

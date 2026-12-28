@@ -1,8 +1,10 @@
 import { $, api, b64uToBytes, bytesToB64u, esc, flash, getNotesKey, state, uiAlert, uiConfirm, uiConfirmId, uiPrompt } from "./core.js";
 import { renderContextNav } from "./tree.js";
+import { handleWafClick, handleWafSubmit } from "./views_waf.js";
 
 export async function handleDcClick(e, ctx) {
   const { refreshAll, renderMain, renderAll, openTaskViewer, openCreateVmModal, openCreateCtModal, renderTplCatalog } = ctx;
+  if (await handleWafClick(e, ctx)) return true;
   const permSub = e.target.closest("[data-perm-sub]");
     if (permSub) {
       state.permSubTab = permSub.dataset.permSub;
@@ -1396,5 +1398,6 @@ export async function handleDcSubmit(e, formId, ctx) {
       return true;
       return true;
     }
+  if (await handleWafSubmit(e, formId, ctx)) return true;
   return false;
 }

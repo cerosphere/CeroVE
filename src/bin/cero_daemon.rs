@@ -698,6 +698,18 @@ async fn main() {
         .route("/api/v1/firewall/groups/{name}", delete(api_del_fw_group))
         .route("/api/v1/firewall/log", get(api_fw_log))
         .route("/api/v1/firewall/{id}", put(api_update_fw).delete(api_delete_fw))
+        .route("/api/v1/waf/overview", get(api_waf_overview))
+        .route("/api/v1/waf/config", get(api_waf_config))
+        .route("/api/v1/waf/settings", put(api_waf_settings))
+        .route("/api/v1/waf/rules/toggles", put(api_waf_toggles))
+        .route("/api/v1/waf/rules/custom", post(api_waf_upsert_rule))
+        .route("/api/v1/waf/rules/custom/{id}", delete(api_waf_delete_rule))
+        .route("/api/v1/waf/sites", post(api_waf_upsert_site))
+        .route("/api/v1/waf/sites/{id}", delete(api_waf_delete_site))
+        .route("/api/v1/waf/lists/{kind}", post(api_waf_add_list))
+        .route("/api/v1/waf/lists/{kind}/{id}", delete(api_waf_delete_list))
+        .route("/api/v1/waf/events", get(api_waf_events).delete(api_waf_clear_events))
+        .route("/api/v1/waf/ban", post(api_waf_ban))
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
         .route("/api/v1/sdn/ipam/allocate", post(api_sdn_ipam_allocate))
@@ -850,6 +862,8 @@ async fn main() {
         .route("/api/v1/storage/snippets/{name}", get(api_read_snippet).delete(api_delete_snippet))
         .layer(middleware::from_fn(quorum_write_gate_mw))
         .with_state(state);
+
+    tokio::spawn(cero_core::waf::run_waf_proxy_loop());
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -6282,6 +6296,180 @@ async fn api_save_fw_options(State(state): State<AppState>, headers: HeaderMap, 
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match save_fw_options(req) {
         Ok(opts) => Json(json!({ "ok": true, "data": opts })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WafListEntryReq {
+    value: String,
+    comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WafEventsQuery {
+    limit: Option<usize>,
+    action: Option<String>,
+    risk: Option<String>,
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WafBanReq {
+    ip: String,
+    comment: Option<String>,
+    sync_nft: Option<bool>,
+}
+
+async fn api_waf_overview(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::waf::get_overview() })).into_response()
+}
+
+async fn api_waf_config(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({
+        "data": cero_core::waf::get_config(),
+        "status": cero_core::waf::get_runtime_status(),
+        "stats": cero_core::waf::get_stats(),
+    })).into_response()
+}
+
+async fn api_waf_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafSettingsUpdate>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::update_settings(req) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg, "status": cero_core::waf::get_runtime_status() })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_toggles(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafRuleToggles>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::update_toggles(req) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_upsert_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafCustomRuleRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::upsert_custom_rule(req) {
+        Ok(cfg) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_rule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::delete_custom_rule(&id) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_upsert_site(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<cero_core::waf::WafSiteRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::upsert_site(req) {
+        Ok(cfg) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_site(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::delete_site(&id) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_add_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+    Json(req): Json<WafListEntryReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::add_list_entry(&kind, &req.value, req.comment.as_deref().unwrap_or("")) {
+        Ok(cfg) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": cfg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((kind, id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::delete_list_entry(&kind, &id) {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WafEventsQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let limit = q.limit.unwrap_or(200);
+    let action = q.action.as_deref().unwrap_or("all");
+    let risk = q.risk.as_deref().unwrap_or("all");
+    let needle = q.q.as_deref().unwrap_or("");
+    Json(json!({ "data": cero_core::waf::read_events(limit, action, risk, needle) })).into_response()
+}
+
+async fn api_waf_clear_events(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::clear_events() {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_ban(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WafBanReq>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::ban_ip_with_firewall(
+        &req.ip,
+        req.comment.as_deref().unwrap_or("Banned from WAF"),
+        req.sync_nft.unwrap_or(true),
+    ) {
+        Ok((cfg, nft_synced, nft_error)) => Json(json!({
+            "ok": true,
+            "data": cfg,
+            "nft_synced": nft_synced,
+            "nft_error": nft_error,
+        })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

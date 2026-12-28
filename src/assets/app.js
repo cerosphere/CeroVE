@@ -190,16 +190,18 @@ async function refreshLazyTabs(force = false) {
 }
 
 const SLOW_POLL_MS = 10000;
-const VOLATILE_TABS = new Set(["summary", "syslog", "accesslog", "updates", "ceph", "services"]);
+const VOLATILE_TABS = new Set(["summary", "syslog", "accesslog", "updates", "ceph", "services", "waf"]);
 
 function currentTabKey() {
   const extra = state.tab === "sdn"
     ? (state.sdnSubTab || "")
-    : state.tab === "ceph"
-      ? (state.cephSubTab || "")
-      : state.tab === "backup"
-        ? (state.scopeType === "vm" ? (state.vmBakStorage || "local") : state.scopeType === "ct" ? (state.ctBakStorage || "local") : "")
-        : "";
+    : state.tab === "waf"
+      ? (state.wafSubTab || "")
+      : state.tab === "ceph"
+        ? (state.cephSubTab || "")
+        : state.tab === "backup"
+          ? (state.scopeType === "vm" ? (state.vmBakStorage || "local") : state.scopeType === "ct" ? (state.ctBakStorage || "local") : "")
+          : "";
   return `${state.scopeType}:${state.scopeId}:${state.tab}:${extra}`;
 }
 
@@ -268,6 +270,17 @@ function collectLazyFetches(sc, tb) {
       lazy.push(api("/firewall/ipsets").then((r) => { state.fwIpsets = r.data || []; }).catch(() => {}));
       lazy.push(api("/firewall/options").then((r) => { state.fwOptions = r.data || state.fwOptions; }).catch(() => {}));
       lazy.push(api("/firewall/log").then((r) => { state.fwLog = r.data || []; }).catch(() => {}));
+    }
+    if (sc === "datacenter" && tb === "waf") {
+      const f = state.wafLogFilter || { action: "all", risk: "all", q: "" };
+      const qs = new URLSearchParams({ limit: "300", action: f.action || "all", risk: f.risk || "all", q: f.q || "" });
+      lazy.push(api("/waf/overview").then((r) => { state.wafOverview = r.data || null; }).catch(() => {}));
+      lazy.push(api("/waf/config").then((r) => {
+        if (r.data) state.wafConfig = r.data;
+        if (r.status) state.wafStatus = r.status;
+        if (r.stats) state.wafStats = r.stats;
+      }).catch(() => {}));
+      lazy.push(api(`/waf/events?${qs.toString()}`).then((r) => { state.wafEvents = r.data || []; }).catch(() => {}));
     }
     if ((sc === "vm" || sc === "ct") && tb === "firewall") {
       const fwScope = sc === "vm" ? `vm:${state.scopeId}` : `ct:${state.scopeId}`;
@@ -781,7 +794,7 @@ function renderAll(silent = false) {
 }
 
 const VALID_SCOPES = new Set(["datacenter", "node", "localnet", "vm", "ct", "storage", "peernode", "peervm", "peerct", "peerstorage"]);
-const SUBTAB_KEYS = { permissions: "permSubTab", firewall: "fwSubTab", sdn: "sdnSubTab", disks: "diskSubTab", updates: "updatesSubTab", localnet: "localnetSubTab", ceph: "cephSubTab" };
+const SUBTAB_KEYS = { permissions: "permSubTab", firewall: "fwSubTab", waf: "wafSubTab", sdn: "sdnSubTab", disks: "diskSubTab", updates: "updatesSubTab", localnet: "localnetSubTab", ceph: "cephSubTab" };
 
 function saveNavHash() {
   if (document.body.classList.contains("popout-mode")) return;
