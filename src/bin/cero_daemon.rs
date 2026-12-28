@@ -710,6 +710,7 @@ async fn main() {
         .route("/api/v1/waf/lists/{kind}/{id}", delete(api_waf_delete_list))
         .route("/api/v1/waf/events", get(api_waf_events).delete(api_waf_clear_events))
         .route("/api/v1/waf/ban", post(api_waf_ban))
+        .route("/api/v1/waf/temp-bans/{ip}", delete(api_waf_delete_temp_ban))
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
         .route("/api/v1/sdn/ipam/allocate", post(api_sdn_ipam_allocate))
@@ -863,7 +864,7 @@ async fn main() {
         .layer(middleware::from_fn(quorum_write_gate_mw))
         .with_state(state);
 
-    tokio::spawn(cero_core::waf::run_waf_proxy_loop());
+    tokio::spawn(cero_core::waf::run_waf_proxy_loop_managed());
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
@@ -6332,6 +6333,7 @@ async fn api_waf_config(State(state): State<AppState>, headers: HeaderMap) -> im
         "data": cero_core::waf::get_config(),
         "status": cero_core::waf::get_runtime_status(),
         "stats": cero_core::waf::get_stats(),
+        "temp_bans": cero_core::waf::list_temp_bans(),
     })).into_response()
 }
 
@@ -6470,6 +6472,18 @@ async fn api_waf_ban(
             "nft_synced": nft_synced,
             "nft_error": nft_error,
         })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_delete_temp_ban(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(ip): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::waf::remove_temp_ban(&ip) {
+        Ok(list) => Json(json!({ "ok": true, "temp_bans": list })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

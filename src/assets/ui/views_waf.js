@@ -9,7 +9,8 @@ const BUILTIN_RULES = [
   ["ssrf", "SSRF Metadata", "169.254.169.254, metadata.google.internal, 100.100.100.200"],
   ["scanner_ua", "Scanner User-Agent", "sqlmap, nikto, acunetix, nessus, masscan, nuclei, wpscan"],
   ["bad_methods", "Dangerous Methods", "TRACE, TRACK, DEBUG (returns HTTP 405)"],
-  ["cc_limit", "CC / Rate Limit", "Per-site requests/minute per client IP (returns HTTP 429)"],
+  ["cc_limit", "CC / Rate Limit", "Per-site sliding-window RPM per client IP (returns HTTP 429)"],
+  ["response_leak_check", "Response Leak Check", "Block/log leaked SQLSTATE, PHP Fatal, tracebacks, private keys"],
 ];
 
 const LIST_DEFS = [
@@ -40,7 +41,8 @@ function renderStatusStrip(cfg, status) {
   return `<div class="waf-status-strip">
     <div class="waf-status-meta">
       <span class="status-tag ${stateCls}">${esc(stateLbl)}</span>
-      <span>Listen: <code>${esc(status?.listen_addr || cfg?.listen_addr || "0.0.0.0:8088")}</code></span>
+      <span>Mode: <code>${esc(status?.mode === "standalone" ? "cero-waf" : "embedded")}</code></span>
+      <span>Listen: <code>${esc(status?.tls_enabled ? "https://" : "http://")}${esc(status?.listen_addr || cfg?.listen_addr || "0.0.0.0:8088")}</code></span>
       <span>Default: <code>${esc((cfg?.default_mode || "log").toUpperCase())}</code></span>
       <span class="muted-text">${esc(geoLbl)}</span>
       ${err ? `<span class="waf-inline-err">${esc(err)}</span>` : ""}
@@ -150,17 +152,34 @@ function renderTopBars(title, items, emptyText) {
   </section>`;
 }
 
+function renderTempBans(bans) {
+  if (!Array.isArray(bans) || !bans.length) return "";
+  return `<section class="panel">
+    <div class="panel-head"><h2>Active Temporary Auto-Bans (${bans.length})</h2></div>
+    <div class="table-wrap"><table><thead><tr><th>IP</th><th>Trigger</th><th>Hits</th><th>Expires</th><th>Action</th></tr></thead>
+    <tbody>${bans.map((b) => `<tr>
+      <td><code>${esc(b.ip)}</code></td>
+      <td>${esc(b.reason)}</td>
+      <td>${fmtCount(b.hits)}</td>
+      <td>${esc(formatTime(b.expires_at))}</td>
+      <td><button type="button" class="btn-secondary btn-xs" data-waf-temp-unban="${esc(b.ip)}">Release</button></td>
+    </tr>`).join("")}</tbody></table></div>
+  </section>`;
+}
+
 function renderOverviewTab(cfg, ov) {
   const status = ov?.status || state.wafStatus || { running: false, listen_addr: cfg?.listen_addr || "0.0.0.0:8088", last_error: "", geoip_loaded: 0 };
   const recent = ov?.recent_events || [];
+  const tempBans = ov?.temp_bans || [];
   return `${renderStatusStrip(cfg, status)}
     <div class="waf-kpi-grid">
       <div class="metric-block"><div class="metric-label"><span>Total Requests</span></div><div class="metric-value">${fmtCount(ov?.total_requests)}</div></div>
       <div class="metric-block"><div class="metric-label"><span>Blocked</span></div><div class="metric-value waf-num-danger">${fmtCount(ov?.blocked_requests)}</div></div>
       <div class="metric-block"><div class="metric-label"><span>Logged (Dry-Run)</span></div><div class="metric-value waf-num-warn">${fmtCount(ov?.logged_requests)}</div></div>
       <div class="metric-block"><div class="metric-label"><span>Protected Sites</span></div><div class="metric-value">${fmtCount(ov?.active_sites)} / ${fmtCount(ov?.total_sites)}</div></div>
-      <div class="metric-block"><div class="metric-label"><span>Banned IPs</span></div><div class="metric-value">${fmtCount(ov?.banned_ips)}</div></div>
+      <div class="metric-block"><div class="metric-label"><span>Banned IPs</span></div><div class="metric-value">${fmtCount(ov?.banned_ips)}${tempBans.length ? ` <span class="muted-text">(+${tempBans.length})</span>` : ""}</div></div>
     </div>
+    ${renderTempBans(tempBans)}
     <div class="waf-grid-2">
       ${renderHourlyChart(ov?.hourly_24h)}
       ${renderGeoMap(ov, cfg)}
@@ -194,7 +213,10 @@ function renderSitesTab(cfg) {
           <option value="off" ${ed?.mode === "off" ? "selected" : ""}>Off (Bypass)</option>
         </select></div>
         <div class="field-group" style="margin:0;"><label>Rate Limit (RPM)</label><input class="in-num" type="number" name="rate_limit_rpm" min="1" max="100000" value="${Number(ed?.rate_limit_rpm || cfg?.default_rate_limit_rpm || 120)}" /></div>
-        <div class="field-group" style="margin:0;"><label>Max Body (MiB)</label><input class="in-num" type="number" name="max_body_mb" min="1" max="64" value="${Number(ed?.max_body_mb || cfg?.default_max_body_mb || 16)}" /></div>
+        <div class="field-group" style="margin:0;"><label>Max Body (MiB)</label><input class="in-num" type="number" name="max_body_mb" min="1" max="1024" value="${Number(ed?.max_body_mb || cfg?.default_max_body_mb || 16)}" /></div>
+        <div class="field-group" style="margin:0;"><label>Disabled Rules (comma)</label><input name="disabled_rules" placeholder="sqli,xss" value="${esc((ed?.disabled_rules || []).join(","))}" /></div>
+        <div class="field-group" style="margin:0;"><label>Allow Paths (comma wildcard)</label><input name="allow_paths" placeholder="/admin/editor*" value="${esc((ed?.allow_paths || []).join(","))}" /></div>
+        <div class="field-group" style="margin:0;"><label>Blocked Countries (ISO-2)</label><input name="blocked_countries" placeholder="CN,RU" value="${esc((ed?.blocked_countries || []).join(","))}" /></div>
         <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional note" value="${esc(ed?.comment || "")}" /></div>
         <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" ${ed ? (ed.enabled ? "checked" : "") : "checked"} /> Enabled</label>
         <button type="submit" class="btn-primary">${ed ? "Update Site" : "Add Site"}</button>
@@ -320,7 +342,7 @@ function renderLogsTab() {
         <option value="logged" ${f.action === "logged" ? "selected" : ""}>Logged</option>
       </select></div>
       <div class="field-group" style="margin:0;"><label>Risk Type</label><select name="risk">
-        ${["all", "sqli", "xss", "lfi", "rce", "ssrf", "scanner", "method", "cc", "ip_blacklist", "ua_blacklist", "url_blacklist", "custom"].map((k) => `<option value="${k}" ${f.risk === k ? "selected" : ""}>${k}</option>`).join("")}
+        ${["all", "sqli", "xss", "lfi", "rce", "ssrf", "scanner", "method", "cc", "auto_ban", "geo_block", "leak", "ip_blacklist", "ua_blacklist", "url_blacklist", "custom"].map((k) => `<option value="${k}" ${f.risk === k ? "selected" : ""}>${k}</option>`).join("")}
       </select></div>
       <div class="field-group" style="margin:0;flex:1;"><label>Search IP / Host / URI / Rule</label><input name="q" value="${esc(f.q || "")}" placeholder="Filter events..." /></div>
       <button type="submit" class="btn-primary">Apply Filter</button>
@@ -342,11 +364,20 @@ function renderSettingsTab(cfg, status) {
         <option value="block" ${cfg?.default_mode === "block" ? "selected" : ""}>Block</option>
       </select></div>
       <div class="field-group"><label>Default Rate Limit (RPM)</label><input type="number" name="default_rate_limit_rpm" min="1" max="100000" value="${Number(cfg?.default_rate_limit_rpm || 120)}" /></div>
-      <div class="field-group"><label>Default Max Body (MiB)</label><input type="number" name="default_max_body_mb" min="1" max="64" value="${Number(cfg?.default_max_body_mb || 16)}" /></div>
+      <div class="field-group"><label>Default Max Body (MiB, streamed &gt;64 KiB)</label><input type="number" name="default_max_body_mb" min="1" max="1024" value="${Number(cfg?.default_max_body_mb || 16)}" /></div>
       <div class="field-group"><label>Block HTTP Status</label><select name="block_status">
         ${[403, 400, 406, 429, 444].map((c) => `<option value="${c}" ${Number(cfg?.block_status || 403) === c ? "selected" : ""}>${c}${c === 444 ? " (Close Socket)" : ""}</option>`).join("")}
       </select></div>
       <div class="field-group"><label>Max Retained Events</label><input type="number" name="max_events" min="100" max="20000" value="${Number(cfg?.max_events || 2000)}" /></div>
+      <div class="field-group"><label>Auto-Ban Threshold (hits/min, 0=off)</label><input type="number" name="auto_ban_threshold" min="0" max="10000" value="${Number(cfg?.auto_ban_threshold ?? 10)}" /></div>
+      <div class="field-group"><label>Auto-Ban Duration (min)</label><input type="number" name="auto_ban_minutes" min="1" max="1440" value="${Number(cfg?.auto_ban_minutes || 15)}" /></div>
+      <div class="field-group"><label>Max Concurrent Connections</label><input type="number" name="max_concurrent_conns" min="16" max="4096" value="${Number(cfg?.max_concurrent_conns || 256)}" /></div>
+      <div class="field-group"><label>Blocked Countries (ISO-2, comma)</label><input name="blocked_countries" value="${esc((cfg?.blocked_countries || []).join(","))}" placeholder="e.g. CN,RU" /></div>
+      <div class="field-group"><label>Alert Cooldown (sec)</label><input type="number" name="alert_cooldown_secs" min="10" max="3600" value="${Number(cfg?.alert_cooldown_secs || 60)}" /></div>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="alerts_enabled" value="1" ${cfg?.alerts_enabled ? "checked" : ""} /> Send Auto-Ban &amp; Response-Leak Alerts to Cero VE Notifications</label>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="tls_enabled" value="1" ${cfg?.tls_enabled ? "checked" : ""} /> Enable Standalone HTTPS / TLS Termination (rustls)</label>
+      <div class="field-group"><label>TLS Cert Path (PEM)</label><input name="tls_cert_path" value="${esc(cfg?.tls_cert_path || "")}" placeholder="/etc/cero-ve/tls.crt" /></div>
+      <div class="field-group"><label>TLS Key Path (PEM)</label><input name="tls_key_path" value="${esc(cfg?.tls_key_path || "")}" placeholder="/etc/cero-ve/tls.key" /></div>
       <div class="field-group" style="grid-column:1 / -1;"><label>Offline GeoIP CSV Path (optional, format: <code>cidr,country_code,country_name,lat,lon</code>)</label><input name="geoip_csv_path" value="${esc(cfg?.geoip_csv_path || "")}" placeholder="/var/lib/cero-ve/geoip.csv" /></div>
       <div class="field-group" style="grid-column:1 / -1;"><label>Trusted Proxy CIDRs (one per line)</label><textarea name="trusted_proxies" rows="5">${esc(proxies)}</textarea></div>
       <div class="action-row" style="grid-column:1 / -1;">
@@ -439,6 +470,16 @@ export async function handleWafClick(e, ctx) {
     } catch (err) { await uiAlert("Ban IP Failed", err.message); }
     return true;
   }
+  const tempUnban = e.target.closest("[data-waf-temp-unban]");
+  if (tempUnban) {
+    const ip = tempUnban.dataset.wafTempUnban;
+    try {
+      await api(`/waf/temp-bans/${encodeURIComponent(ip)}`, "DELETE");
+      flash(`Released temporary ban for ${ip}.`);
+      await reloadWafState(renderMain);
+    } catch (err) { await uiAlert("Release Ban Failed", err.message); }
+    return true;
+  }
   const editSiteBtn = e.target.closest("[data-waf-site-edit]");
   if (editSiteBtn) {
     const site = (state.wafConfig?.sites || []).find((s) => s.id === editSiteBtn.dataset.wafSiteEdit);
@@ -521,6 +562,9 @@ export async function handleWafSubmit(e, formId, ctx) {
         mode: String(fd.get("mode") || "log"),
         rate_limit_rpm: Number(fd.get("rate_limit_rpm") || 120),
         max_body_mb: Number(fd.get("max_body_mb") || 16),
+        disabled_rules: String(fd.get("disabled_rules") || "").split(",").map((s) => s.trim()).filter(Boolean),
+        allow_paths: String(fd.get("allow_paths") || "").split(",").map((s) => s.trim()).filter(Boolean),
+        blocked_countries: String(fd.get("blocked_countries") || "").split(",").map((s) => s.trim()).filter(Boolean),
         comment: String(fd.get("comment") || "").trim(),
         enabled: fd.get("enabled") === "1",
       });
@@ -606,6 +650,15 @@ export async function handleWafSubmit(e, formId, ctx) {
         default_max_body_mb: Number(fd.get("default_max_body_mb") || 16),
         block_status: Number(fd.get("block_status") || 403),
         max_events: Number(fd.get("max_events") || 2000),
+        auto_ban_threshold: Number(fd.get("auto_ban_threshold") ?? 10),
+        auto_ban_minutes: Number(fd.get("auto_ban_minutes") || 15),
+        max_concurrent_conns: Number(fd.get("max_concurrent_conns") || 256),
+        blocked_countries: String(fd.get("blocked_countries") || "").split(",").map((s) => s.trim()).filter(Boolean),
+        alerts_enabled: fd.get("alerts_enabled") === "1",
+        alert_cooldown_secs: Number(fd.get("alert_cooldown_secs") || 60),
+        tls_enabled: fd.get("tls_enabled") === "1",
+        tls_cert_path: String(fd.get("tls_cert_path") || "").trim(),
+        tls_key_path: String(fd.get("tls_key_path") || "").trim(),
         geoip_csv_path: String(fd.get("geoip_csv_path") || "").trim(),
         trusted_proxies: trusted,
       });

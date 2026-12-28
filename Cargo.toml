@@ -18,6 +18,10 @@ name = "cero-daemon"
 path = "src/bin/cero_daemon.rs"
 
 [[bin]]
+name = "cero-waf"
+path = "src/bin/cero_waf.rs"
+
+[[bin]]
 name = "cero-statd"
 path = "src/bin/cero_statd.rs"
 
