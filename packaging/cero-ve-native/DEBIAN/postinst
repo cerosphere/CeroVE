@@ -52,7 +52,7 @@ if command -v systemctl >/dev/null 2>&1; then
   printf 'USE_LXC_BRIDGE="false"\n' > /etc/default/lxc-net
   systemctl disable lxc-net.service 2>/dev/null || true
   systemctl enable lxcfs.service 2>/dev/null || true
-  systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service cero-guests.service cero-banner.service || true
+  systemctl enable cero-daemon.service cero-proxy.service cero-statd.service cero-ha.service cero-guests.service cero-waf.service cero-banner.service || true
   if [ ! -s /var/lib/cero-ve/cluster.json ]; then
     systemctl disable corosync.service 2>/dev/null || true
   fi
@@ -68,7 +68,7 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
     /usr/sbin/cero-banner >/dev/null 2>&1 || true
     # --no-block ensures dpkg finishes cleanly before cero-daemon restarts (prevents dpkg interrupted when upgrading from Web UI/Shell)
-    systemctl restart --no-block cero-daemon.service cero-statd.service cero-ha.service cero-proxy.service || true
+    systemctl restart --no-block cero-daemon.service cero-statd.service cero-ha.service cero-proxy.service cero-waf.service || true
   fi
 fi
 

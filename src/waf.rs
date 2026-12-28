@@ -112,6 +112,9 @@ fn default_auto_ban_threshold() -> u32 {
 fn default_auto_ban_minutes() -> u32 {
     15
 }
+fn default_bruteforce_threshold() -> u32 {
+    10
+}
 fn default_max_conns() -> usize {
     256
 }
@@ -192,6 +195,12 @@ pub struct WafConfig {
     pub auto_ban_threshold: u32,
     #[serde(default = "default_auto_ban_minutes")]
     pub auto_ban_minutes: u32,
+    #[serde(default)]
+    pub auto_ban_sync_nft: bool,
+    #[serde(default = "default_true")]
+    pub bruteforce_enabled: bool,
+    #[serde(default = "default_bruteforce_threshold")]
+    pub bruteforce_threshold: u32,
     #[serde(default = "default_max_conns")]
     pub max_concurrent_conns: usize,
     #[serde(default)]
@@ -232,6 +241,9 @@ impl Default for WafConfig {
             max_events: default_max_events(),
             auto_ban_threshold: default_auto_ban_threshold(),
             auto_ban_minutes: default_auto_ban_minutes(),
+            auto_ban_sync_nft: false,
+            bruteforce_enabled: true,
+            bruteforce_threshold: default_bruteforce_threshold(),
             max_concurrent_conns: default_max_conns(),
             blocked_countries: Vec::new(),
             alerts_enabled: false,
@@ -280,6 +292,8 @@ pub struct WafStats {
     pub logged_requests: u64,
     pub per_site_requests: BTreeMap<String, u64>,
     pub per_site_blocked: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub reset_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -626,6 +640,9 @@ pub struct WafSettingsUpdate {
     pub max_events: Option<usize>,
     pub auto_ban_threshold: Option<u32>,
     pub auto_ban_minutes: Option<u32>,
+    pub auto_ban_sync_nft: Option<bool>,
+    pub bruteforce_enabled: Option<bool>,
+    pub bruteforce_threshold: Option<u32>,
     pub max_concurrent_conns: Option<usize>,
     pub blocked_countries: Option<Vec<String>>,
     pub alerts_enabled: Option<bool>,
@@ -673,6 +690,15 @@ pub fn update_settings(req: WafSettingsUpdate) -> Result<WafConfig, String> {
     }
     if let Some(v) = req.auto_ban_minutes {
         cfg.auto_ban_minutes = v.clamp(1, 1440);
+    }
+    if let Some(v) = req.auto_ban_sync_nft {
+        cfg.auto_ban_sync_nft = v;
+    }
+    if let Some(v) = req.bruteforce_enabled {
+        cfg.bruteforce_enabled = v;
+    }
+    if let Some(v) = req.bruteforce_threshold {
+        cfg.bruteforce_threshold = v.clamp(1, 1000);
     }
     if let Some(v) = req.max_concurrent_conns {
         cfg.max_concurrent_conns = v.clamp(16, 4096);
@@ -1344,7 +1370,58 @@ pub fn remove_temp_ban(ip: &str) -> Result<Vec<WafTempBan>, String> {
     if let Ok(mut strikes) = st.strikes.lock() {
         strikes.remove(target);
     }
+    let cfg = get_config();
+    if cfg.auto_ban_sync_nft {
+        sync_waf_ban_nft(&cfg, &disk);
+    }
     Ok(list_temp_bans())
+}
+
+fn sync_waf_ban_nft(cfg: &WafConfig, temp_bans: &HashMap<String, WafTempBan>) {
+    let now = now_secs();
+    let mut cidrs: Vec<String> = cfg.lists.ip_black.iter().map(|e| e.value.clone()).collect();
+    for b in temp_bans.values() {
+        if b.expires_at > now && !cidrs.contains(&b.ip) {
+            cidrs.push(b.ip.clone());
+        }
+    }
+    if cidrs.is_empty() {
+        if crate::firewall::list_ipsets().iter().any(|s| s.name == WAF_BAN_IPSET) {
+            let _ = crate::firewall::delete_ipset(WAF_BAN_IPSET);
+            let _ = crate::firewall::apply_nftables();
+        }
+        return;
+    }
+    if crate::firewall::add_ipset(WAF_BAN_IPSET, &cidrs, "Cero VE WAF banned IPs").is_ok() {
+        let ipset_ref = format!("+{WAF_BAN_IPSET}");
+        let listen_port = cfg.listen_addr.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(8088);
+        let mut ports = vec![80u16, 443u16];
+        if !ports.contains(&listen_port) {
+            ports.push(listen_port);
+        }
+        let port_spec = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
+        let has_rule = crate::firewall::list_rules().iter().any(|r| {
+            r.action == "DROP" && r.target_ip == ipset_ref && r.direction == "IN"
+        });
+        if !has_rule {
+            let _ = crate::firewall::add_rule(crate::firewall::AddFirewallRuleRequest {
+                scope: Some("datacenter".into()),
+                target_ip: Some(ipset_ref),
+                iface: None,
+                security_group: None,
+                macro_name: None,
+                direction: "IN".into(),
+                action: "DROP".into(),
+                protocol: "tcp".into(),
+                port: Some(port_spec),
+                src_ip: None,
+                src_port: None,
+                log_level: Some("nolog".into()),
+                comment: Some("Cero VE WAF banned IPs".into()),
+            });
+        }
+        let _ = crate::firewall::apply_nftables();
+    }
 }
 
 fn parse_cidr_v4(spec: &str) -> Option<(u32, u32)> {
@@ -1615,13 +1692,13 @@ pub fn evaluate_request(
         }
     }
     if cfg.rules.lfi && !site_rule_disabled(site, "lfi") {
-        const LFI: &[&str] = &["../", "..\\", "/etc/passwd", "/etc/shadow", "/proc/self/environ", "php://filter", "php://input", "file:///"];
+        const LFI: &[&str] = &["../", "..\\", "\0", "%00", "/etc/passwd", "/etc/shadow", "/proc/self/environ", "php://filter", "php://input", "file:///"];
         if let Some(s) = LFI.iter().find(|s| combined.contains(*s)) {
             return WafDecision { action: eff_action, risk_type: "lfi".into(), rule_id: "builtin-lfi".into(), rule_name: format!("Path traversal / LFI ({s})"), status_code: cfg.block_status };
         }
     }
     if cfg.rules.sqli && !site_rule_disabled(site, "sqli") {
-        const SQLI: &[&str] = &["union select", "union all select", " or 1=1", "' or '", "1' or '1'='1", "sleep(", "benchmark(", "waitfor delay", "information_schema", "load_file(", "into outfile", "xp_cmdshell"];
+        const SQLI: &[&str] = &["union select", "union all select", " or 1=1", "' or '", "1' or '1'='1", "sleep(", "benchmark(", "waitfor delay", "information_schema", "load_file(", "into outfile", "xp_cmdshell", "drop table ", "alter table "];
         if let Some(s) = SQLI.iter().find(|s| combined.contains(*s)) {
             return WafDecision { action: eff_action, risk_type: "sqli".into(), rule_id: "builtin-sqli".into(), rule_name: format!("SQL injection pattern ({s})"), status_code: cfg.block_status };
         }
@@ -1633,7 +1710,7 @@ pub fn evaluate_request(
         }
     }
     if cfg.rules.rce && !site_rule_disabled(site, "rce") {
-        const RCE: &[&str] = &["; cat /etc", ";cat /etc", "| cat /etc", "|cat /etc", "; id", "| id", "&& whoami", "&&whoami", "; whoami", ";whoami", "; uname", ";uname", "| bash", "|bash", "/bin/sh -c", "/bin/bash -c", "nc -e ", "powershell -enc"];
+        const RCE: &[&str] = &["; cat /etc", ";cat /etc", "| cat /etc", "|cat /etc", "; id", "| id", "&& whoami", "&&whoami", "; whoami", ";whoami", "; uname", ";uname", "| bash", "|bash", "/bin/sh -c", "/bin/bash -c", "nc -e ", "powershell -enc", "shell_exec(", "passthru(", "base64_decode("];
         if let Some(s) = RCE.iter().find(|s| combined.contains(*s)) {
             return WafDecision { action: eff_action, risk_type: "rce".into(), rule_id: "builtin-rce".into(), rule_name: format!("Command injection ({s})"), status_code: cfg.block_status };
         }
@@ -1705,8 +1782,12 @@ pub fn clear_events() -> Result<(), String> {
     let st = shared();
     let _g = st.events_lock.lock().map_err(|_| "lock poisoned")?;
     let _ = fs::remove_file(WAF_EVENTS_FILE);
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_else(|_| now_secs());
     if let Ok(mut s) = st.stats.lock() {
-        *s = WafStats::default();
+        *s = WafStats { reset_epoch: epoch, ..Default::default() };
         save_stats_disk(&s);
     }
     Ok(())
@@ -1879,6 +1960,27 @@ pub async fn run_waf_standalone() {
                 let disk = load_temp_bans_disk();
                 if let Ok(mut b) = watcher_st.temp_bans.lock() {
                     *b = disk;
+                }
+            }
+            // Cross-process Clear Logs sync via reset_epoch
+            let disk_stats = load_stats_disk();
+            if let Ok(mut s) = watcher_st.stats.lock() {
+                if disk_stats.reset_epoch != s.reset_epoch && disk_stats.reset_epoch > s.reset_epoch {
+                    *s = disk_stats;
+                }
+            }
+            // Expire temp bans and resync nftables only when an entry expired
+            let now = now_secs();
+            let expired_snapshot = watcher_st.temp_bans.lock().ok().and_then(|mut b| {
+                let before = b.len();
+                b.retain(|_, v| v.expires_at > now);
+                if b.len() != before { Some(b.clone()) } else { None }
+            });
+            if let Some(remaining) = expired_snapshot {
+                save_temp_bans_disk(&remaining);
+                let cfg = get_config();
+                if cfg.auto_ban_sync_nft {
+                    sync_waf_ban_nft(&cfg, &remaining);
                 }
             }
             if let Ok(mut rt) = watcher_st.runtime.lock() {
@@ -2233,6 +2335,9 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
         if let Some(ban) = maybe_ban {
             if let Ok(bans) = st.temp_bans.lock() {
                 save_temp_bans_disk(&bans);
+                if cfg.auto_ban_sync_nft {
+                    sync_waf_ban_nft(&cfg, &bans);
+                }
             }
             if cfg.alerts_enabled {
                 let send = st
@@ -2356,7 +2461,11 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
         }
     }
 
-    if cfg.rules.response_leak_check && !is_ws && site.mode != "off" && !site_rule_disabled(&site, "leak") {
+    let inspect_resp = !is_ws
+        && site.mode != "off"
+        && ((cfg.rules.response_leak_check && !site_rule_disabled(&site, "leak"))
+            || (cfg.bruteforce_enabled && method.eq_ignore_ascii_case("POST") && !site_rule_disabled(&site, "bruteforce")));
+    if inspect_resp {
         let mut rbuf = Vec::with_capacity(8192);
         let mut rtmp = [0u8; 4096];
         let head_end = loop {
@@ -2375,11 +2484,64 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
             }
         };
         if let Some(pos) = head_end {
-            let rhead = String::from_utf8_lossy(&rbuf[..pos]).to_ascii_lowercase();
+            let rhead_raw = String::from_utf8_lossy(&rbuf[..pos]);
+            let status_code = rhead_raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(200);
+            if cfg.bruteforce_enabled
+                && method.eq_ignore_ascii_case("POST")
+                && matches!(status_code, 401 | 403)
+                && !is_whitelisted_ip
+                && !site_rule_disabled(&site, "bruteforce")
+            {
+                let maybe_bf = if let (Ok(mut strikes), Ok(mut bans)) = (st.strikes.lock(), st.temp_bans.lock()) {
+                    record_strike_and_maybe_autoban(
+                        &mut strikes,
+                        &mut bans,
+                        &client_ip,
+                        "bruteforce",
+                        cfg.bruteforce_threshold,
+                        cfg.auto_ban_minutes,
+                        now,
+                    )
+                } else {
+                    None
+                };
+                if let Some(ban) = maybe_bf {
+                    if let Ok(bans) = st.temp_bans.lock() {
+                        save_temp_bans_disk(&bans);
+                        if cfg.auto_ban_sync_nft {
+                            sync_waf_ban_nft(&cfg, &bans);
+                        }
+                    }
+                    let ev = WafEvent {
+                        ts: now,
+                        client_ip: client_ip.clone(),
+                        country: geo_hit.as_ref().map(|g| g.country_code.clone()).unwrap_or_default(),
+                        country_name: geo_hit.as_ref().map(|g| g.country_name.clone()).unwrap_or_default(),
+                        lat: geo_hit.as_ref().map(|g| g.lat),
+                        lon: geo_hit.as_ref().map(|g| g.lon),
+                        host: host.clone(),
+                        method: method.into(),
+                        uri: uri.chars().take(512).collect(),
+                        risk_type: "bruteforce".into(),
+                        rule_id: "builtin-bruteforce".into(),
+                        rule_name: format!("POST brute-force ({}x HTTP {status_code})", ban.hits),
+                        action: "blocked".into(),
+                        site_id: site.id.clone(),
+                        ua: String::new(),
+                    };
+                    record_event(ev, cfg.max_events);
+                }
+            }
+            let rhead = rhead_raw.to_ascii_lowercase();
             let is_text = rhead.contains("content-type: text/")
                 || rhead.contains("content-type: application/json")
                 || rhead.contains("content-type: application/xml");
-            if is_text {
+            if cfg.rules.response_leak_check && !site_rule_disabled(&site, "leak") && is_text {
                 let target_preview = pos + 4 + 8192;
                 while rbuf.len() < target_preview {
                     match tokio::time::timeout(Duration::from_millis(120), upstream.read(&mut rtmp)).await {

@@ -342,7 +342,7 @@ function renderLogsTab() {
         <option value="logged" ${f.action === "logged" ? "selected" : ""}>Logged</option>
       </select></div>
       <div class="field-group" style="margin:0;"><label>Risk Type</label><select name="risk">
-        ${["all", "sqli", "xss", "lfi", "rce", "ssrf", "scanner", "method", "cc", "auto_ban", "geo_block", "leak", "ip_blacklist", "ua_blacklist", "url_blacklist", "custom"].map((k) => `<option value="${k}" ${f.risk === k ? "selected" : ""}>${k}</option>`).join("")}
+        ${["all", "sqli", "xss", "lfi", "rce", "ssrf", "scanner", "method", "cc", "auto_ban", "bruteforce", "geo_block", "leak", "ip_blacklist", "ua_blacklist", "url_blacklist", "custom"].map((k) => `<option value="${k}" ${f.risk === k ? "selected" : ""}>${k}</option>`).join("")}
       </select></div>
       <div class="field-group" style="margin:0;flex:1;"><label>Search IP / Host / URI / Rule</label><input name="q" value="${esc(f.q || "")}" placeholder="Filter events..." /></div>
       <button type="submit" class="btn-primary">Apply Filter</button>
@@ -364,7 +364,7 @@ function renderSettingsTab(cfg, status) {
         <option value="block" ${cfg?.default_mode === "block" ? "selected" : ""}>Block</option>
       </select></div>
       <div class="field-group"><label>Default Rate Limit (RPM)</label><input type="number" name="default_rate_limit_rpm" min="1" max="100000" value="${Number(cfg?.default_rate_limit_rpm || 120)}" /></div>
-      <div class="field-group"><label>Default Max Body (MiB, streamed &gt;64 KiB)</label><input type="number" name="default_max_body_mb" min="1" max="1024" value="${Number(cfg?.default_max_body_mb || 16)}" /></div>
+      <div class="field-group"><label title="Streamed above 64 KiB">Max Body (MiB)</label><input type="number" name="default_max_body_mb" min="1" max="1024" value="${Number(cfg?.default_max_body_mb || 16)}" /></div>
       <div class="field-group"><label>Block HTTP Status</label><select name="block_status">
         ${[403, 400, 406, 429, 444].map((c) => `<option value="${c}" ${Number(cfg?.block_status || 403) === c ? "selected" : ""}>${c}${c === 444 ? " (Close Socket)" : ""}</option>`).join("")}
       </select></div>
@@ -374,6 +374,9 @@ function renderSettingsTab(cfg, status) {
       <div class="field-group"><label>Max Concurrent Connections</label><input type="number" name="max_concurrent_conns" min="16" max="4096" value="${Number(cfg?.max_concurrent_conns || 256)}" /></div>
       <div class="field-group"><label>Blocked Countries (ISO-2, comma)</label><input name="blocked_countries" value="${esc((cfg?.blocked_countries || []).join(","))}" placeholder="e.g. CN,RU" /></div>
       <div class="field-group"><label>Alert Cooldown (sec)</label><input type="number" name="alert_cooldown_secs" min="10" max="3600" value="${Number(cfg?.alert_cooldown_secs || 60)}" /></div>
+      <div class="field-group"><label>Brute-Force 401/403 (hits/min)</label><input type="number" name="bruteforce_threshold" min="1" max="1000" value="${Number(cfg?.bruteforce_threshold ?? 10)}" /></div>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="bruteforce_enabled" value="1" ${cfg?.bruteforce_enabled !== false ? "checked" : ""} /> Detect POST Login Brute-Force (upstream 401/403 auto-ban)</label>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="auto_ban_sync_nft" value="1" ${cfg?.auto_ban_sync_nft ? "checked" : ""} /> Sync Temporary Auto-Bans to nftables +waf_ban</label>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="alerts_enabled" value="1" ${cfg?.alerts_enabled ? "checked" : ""} /> Send Auto-Ban &amp; Response-Leak Alerts to Cero VE Notifications</label>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="tls_enabled" value="1" ${cfg?.tls_enabled ? "checked" : ""} /> Enable Standalone HTTPS / TLS Termination (rustls)</label>
       <div class="field-group"><label>TLS Cert Path (PEM)</label><input name="tls_cert_path" value="${esc(cfg?.tls_cert_path || "")}" placeholder="/etc/cero-ve/tls.crt" /></div>
@@ -652,6 +655,9 @@ export async function handleWafSubmit(e, formId, ctx) {
         max_events: Number(fd.get("max_events") || 2000),
         auto_ban_threshold: Number(fd.get("auto_ban_threshold") ?? 10),
         auto_ban_minutes: Number(fd.get("auto_ban_minutes") || 15),
+        auto_ban_sync_nft: fd.get("auto_ban_sync_nft") === "1",
+        bruteforce_enabled: fd.get("bruteforce_enabled") === "1",
+        bruteforce_threshold: Number(fd.get("bruteforce_threshold") || 10),
         max_concurrent_conns: Number(fd.get("max_concurrent_conns") || 256),
         blocked_countries: String(fd.get("blocked_countries") || "").split(",").map((s) => s.trim()).filter(Boolean),
         alerts_enabled: fd.get("alerts_enabled") === "1",

@@ -3168,6 +3168,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/security.json", "/etc/cero-ve/security.json"),
         ("/etc/cero-ve/tokens.json", "/etc/cero-ve/tokens.json"),
         ("/etc/cero-ve/notifications.json", "/etc/cero-ve/notifications.json"),
+        ("/etc/cero-ve/waf-config.json", "/etc/cero-ve/waf-config.json"),
         ("/etc/cero-ve/metric-server.json", "/etc/cero-ve/metric-server.json"),
         ("/etc/cero-ve/replication.json", "/etc/cero-ve/replication.json"),
         ("/var/lib/cero-ve/datacenter.json", "/var/lib/cero-ve/datacenter.json"),

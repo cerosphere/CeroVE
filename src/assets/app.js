@@ -211,6 +211,7 @@ function collectLazyFetches(sc, tb) {
     if (tb === "summary") lazy.push(api("/notes").then((r) => { state.notes = r.data || {}; }).catch(() => {}));
     if ((sc === "vm" || sc === "ct") && tb === "summary") {
       lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
+      if (!state.wafConfig) lazy.push(api("/waf/config").then((r) => { if (r.data) state.wafConfig = r.data; }).catch(() => {}));
       if (sc === "vm") {
         const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
         lazy.push(api(`/vms/${state.scopeId}/rrd`).then((r) => {
