@@ -19,31 +19,55 @@ export function renderVmView(t, host, toolbar) {
       const isRunning = vm.status === "running";
       const isPaused = vm.status === "paused";
       const isHibernated = vm.status === "hibernated";
+      const isAuditor = (state.currentRole || "Administrator") === "PVEAuditor";
+      const caretSvg = `<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>`;
       toolbar.innerHTML = (isRunning || isPaused)
-        ? `<span class="btn-split">
-             <button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+        ? `${isPaused && !isAuditor ? `<button type="button" class="btn-primary btn-sm" data-vm-act="resume" data-vm-id="${vm.id}">Resume</button>` : ""}
+           ${!isAuditor ? `<span class="btn-split">
+             <button type="button" class="btn-danger btn-sm" data-vm-act="shutdown" data-vm-id="${vm.id}">Shutdown</button>
              <details class="btn-menu">
-               <summary class="btn-primary btn-sm btn-menu-caret" aria-label="Console options">▾</summary>
-               <div class="btn-menu-pop">
-                 <button type="button" class="ctx-menu-item" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">noVNC</button>
-                 <button type="button" class="ctx-menu-item" data-vm-serial="${vm.id}">xterm.js (Serial0)</button>
-                 <button type="button" class="ctx-menu-item" data-popout-vnc="${vm.id}">Pop-out noVNC</button>
+               <summary class="btn-danger btn-sm btn-menu-caret" aria-label="Power options">${caretSvg}</summary>
+               <div class="btn-menu-pop" role="menu">
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-act="reset" data-vm-id="${vm.id}">Reset</button>
+                 ${isPaused ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-vm-act="pause" data-vm-id="${vm.id}">Pause</button>`}
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-act="hibernate" data-vm-id="${vm.id}">Hibernate</button>
+                 <div class="ctx-menu-sep" role="separator"></div>
+                 <button type="button" class="ctx-menu-item danger" role="menuitem" data-vm-act="stop" data-vm-id="${vm.id}">Stop</button>
                </div>
              </details>
            </span>
-           <button type="button" class="btn-secondary btn-sm" data-edit-tags="vm|${vm.id}">Tags</button>
-           ${isPaused ? `<button type="button" class="btn-primary btn-sm" data-vm-act="resume" data-vm-id="${vm.id}">Resume</button>` : `<button type="button" class="btn-secondary btn-sm" data-vm-act="pause" data-vm-id="${vm.id}">Pause</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-vm-act="reset" data-vm-id="${vm.id}">Reset</button>
-           <button type="button" class="btn-secondary btn-sm" data-vm-act="hibernate" data-vm-id="${vm.id}">Hibernate</button>
-           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="1">Migrate</button>
-           <button type="button" class="btn-danger btn-sm" data-vm-act="shutdown" data-vm-id="${vm.id}">Shutdown</button>
-           <button type="button" class="btn-danger btn-sm" data-vm-act="stop" data-vm-id="${vm.id}">Stop</button>`
-        : `${vm.is_template ? "" : `<button type="button" class="btn-primary btn-sm" data-vm-act="start" data-vm-id="${vm.id}">${isHibernated ? "Resume" : "Start"}</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-edit-tags="vm|${vm.id}">Tags</button>
-           <button type="button" class="btn-secondary btn-sm" data-vm-clone="${vm.id}">Clone</button>
-           ${vm.is_template ? `<span class="status-tag status-running">Template</span>` : `<button type="button" class="btn-secondary btn-sm" data-vm-tpl="${vm.id}">Convert to Template</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="0">Migrate</button>
-           ${vm.protection ? `<span class="tag-pill" title="Protected against removal">${ico("lock", "ico-sm")} Protected</span>` : `<button type="button" class="btn-danger btn-sm" data-vm-del="${vm.id}">Remove</button>`}`;
+           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="1">Migrate</button>` : ""}
+           <span class="btn-split">
+             <button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+             <details class="btn-menu">
+               <summary class="btn-primary btn-sm btn-menu-caret" aria-label="Console options">${caretSvg}</summary>
+               <div class="btn-menu-pop" role="menu">
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">noVNC</button>
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-serial="${vm.id}">xterm.js (Serial0)</button>
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-popout-vnc="${vm.id}">Pop-out noVNC</button>
+               </div>
+             </details>
+           </span>
+           ${!isAuditor ? `<details class="btn-menu">
+             <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
+             <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
+               ${vm.protection ? `<div class="ctx-menu-sep" role="separator"></div><div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : ""}
+             </div>
+           </details>` : ""}`
+        : `${!isAuditor && !vm.is_template ? `<button type="button" class="btn-primary btn-sm" data-vm-act="start" data-vm-id="${vm.id}">${isHibernated ? "Resume" : "Start"}</button>` : ""}
+           ${!isAuditor ? `<button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="0">Migrate</button>` : ""}
+           ${vm.is_template ? `<span class="status-tag status-running">Template</span>` : ""}
+           ${!isAuditor ? `<details class="btn-menu">
+             <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
+             <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-vm-clone="${vm.id}">Clone</button>
+               ${vm.is_template ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-vm-tpl="${vm.id}">Convert to Template</button>`}
+               <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
+               <div class="ctx-menu-sep" role="separator"></div>
+               ${vm.protection ? `<div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : `<button type="button" class="ctx-menu-item danger" role="menuitem" data-vm-del="${vm.id}">Remove</button>`}
+             </div>
+           </details>` : ""}`;
 
       if (state.tab === "summary") {
         const vmStore = vm.storage || "local";
@@ -189,8 +213,8 @@ export function renderVmView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Sockets</label><input name="sockets" type="number" min="1" max="4" value="${vm.sockets || 1}" /></div>
             <div class="field-group" style="margin:0;"><label>Cores</label><input name="cores" type="number" min="1" max="128" value="${vm.cores}" /></div>
             <div class="field-group" style="margin:0;"><label>CPU Type</label><select name="cpu_type">${getCpuModelOptions(vm.cpu_type).map((c) => `<option value="${esc(c)}" ${vm.cpu_type === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
-            <div class="field-group" style="margin:0;"><label>CPU Limit (0=unlim)</label><input name="cpu_limit" type="number" min="0" max="128" step="0.5" value="${vm.cpu_limit || 0}" style="width:90px;" /></div>
-            <div class="field-group" style="margin:0;"><label>CPU Units</label><input name="cpu_units" type="number" min="8" max="10000" value="${vm.cpu_units || 1024}" style="width:90px;" /></div>
+            <div class="field-group" style="margin:0;"><label>CPU Limit (0=unlim)</label><input class="in-num" name="cpu_limit" type="number" min="0" max="128" step="0.5" value="${vm.cpu_limit || 0}" /></div>
+            <div class="field-group" style="margin:0;"><label>CPU Units</label><input class="in-num" name="cpu_units" type="number" min="8" max="10000" value="${vm.cpu_units || 1024}" /></div>
             <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
             <div class="field-group" style="margin:0;"><label>Balloon Min (MiB)</label><input name="balloon_min_mb" type="number" min="0" step="128" value="${vm.balloon_min_mb || 0}" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="numa" value="1" ${vm.numa ? "checked" : ""} /> NUMA</label>
@@ -198,8 +222,8 @@ export function renderVmView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>Network Mode (net0)</label><select name="net_mode"><option value="bridge" ${(vm.net_mode || "bridge") === "bridge" ? "selected" : ""}>Bridge (LAN)</option><option value="nat" ${vm.net_mode === "nat" ? "selected" : ""}>NAT (User-mode)</option><option value="none" ${vm.net_mode === "none" ? "selected" : ""}>None (No NIC)</option></select></div>
             <div class="field-group" style="margin:0;"><label>Bridge (net0)</label><select name="bridge">${bridges.map((b) => `<option value="${esc(b)}" ${vm.bridge === b ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>net0 NIC Model</label><select name="nic_model">${["virtio","e1000","vmxnet3","rtl8139"].map((m) => `<option value="${m}" ${(vm.nic_model || "virtio") === m ? "selected" : ""}>${m}</option>`).join("")}</select></div>
-            <div class="field-group" style="margin:0;"><label>net0 VLAN (0=none)</label><input name="vlan" type="number" min="0" max="4094" value="${vm.vlan || 0}" style="width:86px;" /></div>
-            <div class="field-group" style="margin:0;"><label>net0 Rate (MB/s)</label><input name="net0_rate_mbps" type="number" min="0" value="${vm.net0_rate_mbps || 0}" style="width:86px;" /></div>
+            <div class="field-group" style="margin:0;"><label>net0 VLAN (0=none)</label><input class="in-num" name="vlan" type="number" min="0" max="4094" value="${vm.vlan || 0}" /></div>
+            <div class="field-group" style="margin:0;"><label>net0 Rate (MB/s)</label><input class="in-num" name="net0_rate_mbps" type="number" min="0" value="${vm.net0_rate_mbps || 0}" /></div>
             <div class="field-group" style="margin:0;"><label>net0 MAC</label><input name="mac_addr" value="${esc(vm.mac_addr || "")}" placeholder="auto" /></div>
             <div class="field-group" style="margin:0;"><label>CD/DVD (ISO)</label><select name="iso"><option value="">None</option>${state.isos.map((i) => `<option value="${esc(i.name)}" ${vm.iso === i.name ? "selected" : ""}>${esc(i.name)}</option>`).join("")}</select></div>
             <div class="field-group" style="margin:0;"><label>Extra NICs (comma)</label><input name="extra_nics" value="${esc((vm.extra_nics || []).join(","))}" placeholder="vmbr1,vnet100" /></div>
@@ -353,8 +377,8 @@ export function renderVmView(t, host, toolbar) {
           <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
             <div class="action-row" style="flex-wrap:wrap;gap:6px;">
               <strong style="font-size:0.8rem;">Incremental (CBT / QMP Dirty Bitmap):</strong>
-              <input id="vm-cbt-dev" value="drive0" placeholder="drive0" aria-label="Block device" style="width:100px;min-height:28px;padding:0 6px;" />
-              <input id="vm-cbt-bm" value="cbt0" placeholder="cbt0" aria-label="Bitmap name" style="width:100px;min-height:28px;padding:0 6px;" />
+              <input id="vm-cbt-dev" class="in-compact" value="drive0" placeholder="drive0" aria-label="Block device" />
+              <input id="vm-cbt-bm" class="in-compact" value="cbt0" placeholder="cbt0" aria-label="Bitmap name" />
               <button type="button" class="btn-secondary btn-xs" data-vm-cbt="${vm.id}|add">Add Bitmap</button>
               <button type="button" class="btn-secondary btn-xs" data-vm-cbt="${vm.id}|clear">Clear</button>
               <button type="button" class="btn-secondary btn-xs" data-vm-cbt="${vm.id}|remove">Remove</button>

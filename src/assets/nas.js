@@ -333,27 +333,27 @@ function renderLanding() {
   const volCards = st.volumes
     .map((v) => {
       const pct = v.total_bytes ? Math.min(100, Math.round((v.used_bytes * 100) / v.total_bytes)) : 0;
-      const meta = [v.kind === "smb" ? "SMB share" : v.kind, v.fstype].filter(Boolean).join(" · ");
+      const meta = [v.kind === "smb" ? T("SMB share", "Share SMB") : v.kind, v.fstype].filter(Boolean).join(" · ");
       return `<button type="button" class="fm-vol" data-open-dir="${esc(v.path)}" title="${esc(v.path)}">
         <span class="fm-vol-ic">${ICO.disk}</span>
         <span class="fm-vol-t"><b>${esc(v.name)}</b><span>${esc(meta || v.path)}</span></span>
         <span class="fm-vol-m"><i style="width:${pct}%"></i></span>
-        <span class="fm-vol-cap mono">${v.total_bytes ? `${fmtBytes(v.used_bytes)} / ${fmtBytes(v.total_bytes)}` : "not mounted"}</span>
+        <span class="fm-vol-cap mono">${v.total_bytes ? `${fmtBytes(v.used_bytes)} / ${fmtBytes(v.total_bytes)}` : T("not mounted", "belum di-mount")}</span>
       </button>`;
     })
     .join("");
   return `
     <section class="card">
       <div class="card-head">
-        <h2>Shared folders</h2>
+        <h2>${T("Shared folders", "Folder bersama")}</h2>
         <span class="sp"></span>
-        <span class="mono dim">${activeCount ? `${activeCount} sharing` : "No shares"}</span>
+        <span class="mono dim">${activeCount ? `${activeCount} ${T("sharing", "dibagikan")}` : T("No shares", "Belum ada share")}</span>
       </div>
       <div class="card-body">
         <div class="fm-vols">
           <button type="button" class="fm-vol fm-vol-add" id="landing-manage-btn">
             <span class="fm-vol-ic">${ICO.share}</span>
-            <span class="fm-vol-t"><b>Manage folders</b><span>${activeCount ? `${activeCount} sharing` : "No shares"} · SMB shares</span></span>
+            <span class="fm-vol-t"><b>${T("Manage folders", "Kelola folder")}</b><span>${activeCount ? `${activeCount} ${T("sharing", "dibagikan")}` : T("No shares", "Belum ada share")} · ${T("SMB shares", "Share SMB")}</span></span>
             <span class="fm-vol-cap mono">SMB</span>
           </button>
         </div>
@@ -361,13 +361,13 @@ function renderLanding() {
     </section>
     <section class="card">
       <div class="card-head">
-        <h2>Storage</h2>
+        <h2>${T("Storage", "Penyimpanan")}</h2>
         <span class="sp"></span>
-        <span class="mono dim">${st.volumes.length} volume${st.volumes.length === 1 ? "" : "s"}</span>
+        <span class="mono dim">${st.volumes.length} volume${st.volumes.length === 1 || st.lang === "id" ? "" : "s"}</span>
       </div>
       <div class="card-body">
         ${st.err ? `<div class="err-box">${esc(st.err)}</div>` : ""}
-        ${st.loading ? `<div class="empty-state">Loading volumes...</div>` : volCards ? `<div class="fm-vols">${volCards}</div>` : `<div class="empty-state"><strong>No volumes found</strong>Mount a disk or add an SMB share in Manage folders.</div>`}
+        ${st.loading ? `<div class="empty-state">${T("Loading volumes...", "Memuat volume...")}</div>` : volCards ? `<div class="fm-vols">${volCards}</div>` : `<div class="empty-state"><strong>${T("No volumes found", "Tidak ada volume ditemukan")}</strong>${T("Mount a disk or add an SMB share in Manage folders.", "Mount disk atau tambah share SMB di Kelola folder.")}</div>`}
       </div>
     </section>`;
 }
@@ -406,9 +406,9 @@ function renderEntries() {
         const pinned = st.pins.includes(e.path);
         const sel = st.selected.has(e.path);
         const on = st.menuPath === e.path;
-        return `<div class="fm-tile ${sel ? "selected" : ""}" data-entry-path="${esc(e.path)}">
-          <input type="checkbox" class="fm-sel" data-sel="${esc(e.path)}" ${sel ? "checked" : ""} aria-label="Select ${esc(e.name)}" />
-          <button type="button" class="fm-kebab ${on ? "on" : ""}" data-kebab="${esc(e.path)}" title="Actions" aria-label="Actions for ${esc(e.name)}" aria-haspopup="menu" aria-expanded="${on}">${ICO.more}</button>
+        return `<div class="fm-tile ${sel ? "selected" : ""}" draggable="${st.view === "browse" ? "true" : "false"}" data-entry-path="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}">
+          <input type="checkbox" class="fm-sel" data-sel="${esc(e.path)}" ${sel ? "checked" : ""} aria-label="${T("Select", "Pilih")} ${esc(e.name)}" />
+          <button type="button" class="fm-kebab ${on ? "on" : ""}" data-kebab="${esc(e.path)}" title="${T("Actions", "Aksi")}" aria-label="${T("Actions for", "Aksi untuk")} ${esc(e.name)}" aria-haspopup="menu" aria-expanded="${on}">${ICO.more}</button>
           <button type="button" class="fm-tile-open" data-entry-open="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}" data-ext="${esc(e.ext)}" title="${esc(e.name)}">
             <span class="fm-tile-icw">${e.is_dir ? SVG_FOLDER(52) : SVG_FILE(52)}${pinned ? `<span class="fm-pin-dot" title="Pinned">*</span>` : ""}</span>
             <span class="fm-tile-name">${esc(e.name)}</span>
@@ -422,24 +422,24 @@ function renderEntries() {
     .map((e) => {
       const sel = st.selected.has(e.path);
       const on = st.menuPath === e.path;
-      return `<tr class="fm-row ${sel ? "selected" : ""}" data-entry-path="${esc(e.path)}">
-        <td><input type="checkbox" data-sel="${esc(e.path)}" ${sel ? "checked" : ""} aria-label="Select ${esc(e.name)}" /></td>
+      return `<tr class="fm-row ${sel ? "selected" : ""}" draggable="${st.view === "browse" ? "true" : "false"}" data-entry-path="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}">
+        <td><input type="checkbox" data-sel="${esc(e.path)}" ${sel ? "checked" : ""} aria-label="${T("Select", "Pilih")} ${esc(e.name)}" /></td>
         <td><button type="button" class="row-name-btn" data-entry-open="${esc(e.path)}" data-is-dir="${e.is_dir ? "1" : "0"}" data-ext="${esc(e.ext)}">${e.is_dir ? SVG_FOLDER(22) : SVG_FILE(22)}<span>${esc(e.name)}</span></button></td>
         <td class="mono">${e.is_dir ? "-" : fmtBytes(e.size)}</td>
         <td class="dim">${esc(fmtDate(e.modified))}</td>
-        <td style="text-align:right"><button type="button" class="fm-kebab ${on ? "on" : ""}" data-kebab="${esc(e.path)}" title="Actions" aria-label="Actions for ${esc(e.name)}" aria-haspopup="menu" aria-expanded="${on}">${ICO.more}</button></td>
+        <td style="text-align:right"><button type="button" class="fm-kebab ${on ? "on" : ""}" data-kebab="${esc(e.path)}" title="${T("Actions", "Aksi")}" aria-label="${T("Actions for", "Aksi untuk")} ${esc(e.name)}" aria-haspopup="menu" aria-expanded="${on}">${ICO.more}</button></td>
       </tr>`;
     })
     .join("")}</tbody></table></div>`;
 }
 
 function renderTrash() {
-  if (st.loading) return `<div class="empty-state">Loading trash...</div>`;
+  if (st.loading) return `<div class="empty-state">${T("Loading trash...", "Memuat sampah...")}</div>`;
   if (st.err) return `<div class="card-body"><div class="err-box">${esc(st.err)}</div></div>`;
   if (!st.trash.length) {
-    return `<div class="empty-state"><strong>Trash is empty</strong>Deleted items from this volume appear here.</div>`;
+    return `<div class="empty-state"><strong>${T("Trash is empty", "Tempat sampah kosong")}</strong>${T("Deleted items from this volume appear here.", "Item yang dihapus dari volume ini muncul di sini.")}</div>`;
   }
-  return `<div class="tbl-wrap"><table><thead><tr><th>Name</th><th>Original path</th><th>Size</th><th>Deleted</th><th style="text-align:right">Actions</th></tr></thead><tbody>${st.trash
+  return `<div class="tbl-wrap"><table><thead><tr><th>${T("Name", "Nama")}</th><th>${T("Original path", "Path asal")}</th><th>${T("Size", "Ukuran")}</th><th>${T("Deleted", "Dihapus")}</th><th style="text-align:right">${T("Actions", "Aksi")}</th></tr></thead><tbody>${st.trash
     .map(
       (t) => `<tr>
       <td><strong>${esc(t.name)}</strong></td>
@@ -447,8 +447,8 @@ function renderTrash() {
       <td class="mono">${t.is_dir ? "Folder" : fmtBytes(t.size)}</td>
       <td class="dim">${esc(fmtDate(t.deleted_at))}</td>
       <td style="text-align:right"><div class="row-acts">
-        <button type="button" class="btn xs primary" data-restore="${esc(t.id)}">Restore</button>
-        <button type="button" class="btn xs danger-outline" data-purge="${esc(t.id)}" data-name="${esc(t.name)}">Delete</button>
+        <button type="button" class="btn xs primary" data-restore="${esc(t.id)}">${T("Restore", "Pulihkan")}</button>
+        <button type="button" class="btn xs danger-outline" data-purge="${esc(t.id)}" data-name="${esc(t.name)}">${T("Delete", "Hapus")}</button>
       </div></td>
     </tr>`
     )
@@ -483,6 +483,7 @@ function renderBrowser() {
     ${st.view !== "trash" && st.selected.size ? `<div class="fm-selbar" id="fm-selbar">
       <span>${st.selected.size} ${T("selected", "dipilih")}</span>
       <span class="sp"></span>
+      <button type="button" class="btn ghost sm" id="fm-sel-copy">${T("Copy to...", "Salin ke...")}</button>
       <button type="button" class="btn ghost sm" id="fm-sel-move">${T("Move to...", "Pindah ke...")}</button>
       <button type="button" class="btn danger sm" id="fm-sel-trash">${T("Move to Trash", "Ke Sampah")}</button>
       <button type="button" class="btn ghost sm" id="fm-sel-clear">${T("Clear", "Batal")}</button>
@@ -513,10 +514,10 @@ function renderShares() {
   const shareRows = items
     .map((it) => {
       const sh = (s.shares || []).find((x) => String(x.path || "").replace(/\/+$/, "") === it.path);
-      let badge = `<span class="tag-status unshared"><i class="dot"></i>Unshared</span>`;
-      if (sh && !it.mounted) badge = `<span class="tag-status lost"><i class="dot"></i>Lost</span>`;
-      else if (sh) badge = `<span class="tag-status sharing"><i class="dot"></i>Sharing</span>`;
-      const access = sh ? (sh.guest_ok ? "Public (Guest)" : `Private · ${sh.read_only ? "RO" : "R/W"}`) : "-";
+      let badge = `<span class="tag-status unshared"><i class="dot"></i>${T("Unshared", "Belum dibagikan")}</span>`;
+      if (sh && !it.mounted) badge = `<span class="tag-status lost"><i class="dot"></i>${T("Lost", "Terputus")}</span>`;
+      else if (sh) badge = `<span class="tag-status sharing"><i class="dot"></i>${T("Sharing", "Dibagikan")}</span>`;
+      const access = sh ? (sh.guest_ok ? T("Public (Guest)", "Publik (Tamu)") : `${T("Private", "Privat")} · ${sh.read_only ? "RO" : "R/W"}`) : "-";
       const memberList = sh
         ? sh.guest_ok
           ? ["Guest"]
@@ -532,10 +533,10 @@ function renderShares() {
         <td>${esc(access)}</td>
         <td>${chips || `<span class="dim">-</span>`}</td>
         <td style="text-align:right"><div class="row-acts">
-          <button type="button" class="btn xs ghost" data-open-dir="${esc(it.path)}">Files</button>
-          ${sh ? `<button type="button" class="btn xs ghost" data-edit-share="${esc(sh.name)}">Edit</button>
-            <button type="button" class="btn xs danger-outline" data-del-share="${esc(sh.name)}">Remove</button>`
-            : `<button type="button" class="btn xs primary" data-new-share-path="${esc(it.path)}" data-new-share-name="${esc(it.name)}">Share</button>`}
+          <button type="button" class="btn xs ghost" data-open-dir="${esc(it.path)}">${T("Files", "File")}</button>
+          ${sh ? `<button type="button" class="btn xs ghost" data-edit-share="${esc(sh.name)}">${T("Edit", "Ubah")}</button>
+            <button type="button" class="btn xs danger-outline" data-del-share="${esc(sh.name)}">${T("Remove", "Hapus")}</button>`
+            : `<button type="button" class="btn xs primary" data-new-share-path="${esc(it.path)}" data-new-share-name="${esc(it.name)}">${T("Share", "Bagikan")}</button>`}
         </div></td>
       </tr>`;
     })
@@ -544,30 +545,30 @@ function renderShares() {
     .map(
       (u) => `<tr>
       <td><strong>${esc(u)}</strong></td>
-      <td><span class="tag-status sharing"><i class="dot"></i>Active</span></td>
+      <td><span class="tag-status sharing"><i class="dot"></i>${T("Active", "Aktif")}</span></td>
       <td style="text-align:right"><div class="row-acts">
-        <button type="button" class="btn xs ghost" data-reset-user="${esc(u)}">Reset Password</button>
-        <button type="button" class="btn xs danger-outline" data-del-user="${esc(u)}">Remove</button>
+        <button type="button" class="btn xs ghost" data-reset-user="${esc(u)}">${T("Reset Password", "Reset Kata Sandi")}</button>
+        <button type="button" class="btn xs danger-outline" data-del-user="${esc(u)}">${T("Remove", "Hapus")}</button>
       </div></td>
     </tr>`
     )
     .join("");
   return `
     <div class="fm-share-head">
-      <button type="button" class="tab-pill on" id="btn-add-share">Share via samba</button>
-      <button type="button" class="tab-pill" id="btn-add-user">+ SMB User</button>
+      <button type="button" class="tab-pill on" id="btn-add-share">${T("Share via samba", "Bagikan via Samba")}</button>
+      <button type="button" class="tab-pill" id="btn-add-user">${T("+ SMB User", "+ User SMB")}</button>
       <span class="sp"></span>
-      <span class="tag-status ${s.active ? "sharing" : "lost"}"><i class="dot"></i>${s.installed ? (s.active ? "Samba Active" : "Samba Stopped") : "Not Installed"}</span>
-      ${s.installed ? "" : `<button type="button" class="btn primary sm" id="btn-install-samba">Install Samba</button>`}
+      <span class="tag-status ${s.active ? "sharing" : "lost"}"><i class="dot"></i>${s.installed ? (s.active ? T("Samba Active", "Samba Aktif") : T("Samba Stopped", "Samba Berhenti")) : T("Not Installed", "Belum Terpasang")}</span>
+      ${s.installed ? "" : `<button type="button" class="btn primary sm" id="btn-install-samba">${T("Install Samba", "Pasang Samba")}</button>`}
     </div>
     ${st.err ? `<div class="err-box">${esc(st.err)}</div>` : ""}
     <section class="card">
-      <div class="card-head"><h2>Shared folders (SMB)</h2><span class="sp"></span><span class="mono dim">${items.length} item${items.length === 1 ? "" : "s"}</span></div>
-      <div class="tbl-wrap"><table><thead><tr><th>Name</th><th>Status</th><th>Access</th><th>Members</th><th style="text-align:right">Actions</th></tr></thead><tbody>${shareRows || `<tr><td colspan="5" class="empty-state">No folders or shares yet.</td></tr>`}</tbody></table></div>
+      <div class="card-head"><h2>${T("Shared folders (SMB)", "Folder bersama (SMB)")}</h2><span class="sp"></span><span class="mono dim">${items.length} item${items.length === 1 || st.lang === "id" ? "" : "s"}</span></div>
+      <div class="tbl-wrap"><table><thead><tr><th>${T("Name", "Nama")}</th><th>Status</th><th>${T("Access", "Akses")}</th><th>${T("Members", "Anggota")}</th><th style="text-align:right">${T("Actions", "Aksi")}</th></tr></thead><tbody>${shareRows || `<tr><td colspan="5" class="empty-state">${T("No folders or shares yet.", "Belum ada folder atau share.")}</td></tr>`}</tbody></table></div>
     </section>
     <section class="card">
-      <div class="card-head"><h2>SMB Users (Windows / Mac Authentication)</h2><span class="sp"></span><span class="mono dim">${(s.users || []).length} user${(s.users || []).length === 1 ? "" : "s"}</span></div>
-      <div class="tbl-wrap"><table><thead><tr><th>Username</th><th>Status</th><th style="text-align:right">Actions</th></tr></thead><tbody>${userRows || `<tr><td colspan="3" class="empty-state">No private SMB users created.</td></tr>`}</tbody></table></div>
+      <div class="card-head"><h2>${T("SMB Users (Windows / Mac Authentication)", "User SMB (Autentikasi Windows / Mac)")}</h2><span class="sp"></span><span class="mono dim">${(s.users || []).length} ${T("user", "user")}${(s.users || []).length === 1 || st.lang === "id" ? "" : "s"}</span></div>
+      <div class="tbl-wrap"><table><thead><tr><th>${T("Username", "Nama pengguna")}</th><th>Status</th><th style="text-align:right">${T("Actions", "Aksi")}</th></tr></thead><tbody>${userRows || `<tr><td colspan="3" class="empty-state">${T("No private SMB users created.", "Belum ada user SMB privat.")}</td></tr>`}</tbody></table></div>
     </section>`;
 }
 
@@ -595,11 +596,13 @@ function openItemMenu(path, rect = null, pt = null, triggerBtn = null) {
   const mi = (label, act, cls = "") => `<button type="button" class="fm-mi ${cls}" role="menuitem" data-mi-act="${act}" data-mi-path="${esc(e.path)}">${label}</button>`;
   const sep = `<div class="fm-mi-sep" role="separator"></div>`;
   const parts = [
-    e.is_dir ? "" : `<a class="fm-mi" role="menuitem" href="${dlUrl}">Download</a>`,
-    mi("Copy path", "copypath"),
+    e.is_dir ? "" : `<a class="fm-mi" role="menuitem" href="${dlUrl}">${T("Download", "Unduh")}</a>`,
+    mi(T("Copy path", "Salin path"), "copypath"),
     sep,
     e.is_dir ? mi(pinned ? T("Unpin from sidebar", "Lepas pin") : T("Pin to sidebar", "Sematkan"), "pin", pinned ? "on" : "") : "",
     mi(T("Rename", "Ubah nama"), "rename"),
+    mi(T("Duplicate", "Duplikat"), "duplicate"),
+    mi(T("Copy to...", "Salin ke..."), "copy"),
     mi(T("Move to...", "Pindah ke..."), "move"),
     e.is_dir ? mi(T("Share via SMB", "Bagikan via SMB"), "share") : "",
     sep,
@@ -660,6 +663,30 @@ async function runItemMenuAct(act, path) {
     openShareDlg(null, e.path, basename(e.path).replace(/[^A-Za-z0-9._-]+/g, "_"));
     return;
   }
+  if (act === "duplicate") {
+    try {
+      await api("/files/copy", "POST", { path: e.path });
+      toast(T(`Duplicated '${e.name}'.`, `'${e.name}' diduplikat.`));
+      if (st.view === "search") await runSearch();
+      else await openDir(st.path, false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+    return;
+  }
+  if (act === "copy") {
+    const dest = await askPrompt(T("Copy item", "Salin item"), T("Destination folder path", "Path folder tujuan"), st.path, T("Copy", "Salin"));
+    if (!dest) return;
+    try {
+      await api("/files/copy", "POST", { path: e.path, dest_dir: dest });
+      toast(T(`Copied '${e.name}'.`, `'${e.name}' disalin.`));
+      if (st.view === "search") await runSearch();
+      else await openDir(st.path, false);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+    return;
+  }
   if (act === "move") {
     const dest = await askPrompt(T("Move item", "Pindah item"), T("Destination folder path", "Path folder tujuan"), st.path, T("Move", "Pindah"));
     if (!dest) return;
@@ -714,6 +741,22 @@ async function runItemMenuAct(act, path) {
   }
 }
 
+function setNasDrawer(open) {
+  const side = $("#fm-side");
+  const bd = $("#nas-backdrop");
+  if (!side) return;
+  if (open) {
+    side.innerHTML = renderSidebar();
+    side.hidden = false;
+    requestAnimationFrame(() => side.classList.add("open"));
+  } else {
+    side.classList.remove("open");
+    if (st.view === "volumes") side.hidden = true;
+  }
+  if (bd) bd.hidden = !open;
+  $("#menu-btn")?.setAttribute("aria-expanded", String(open));
+}
+
 function render() {
   closeItemMenu();
   const shell = $("#fm-shell");
@@ -721,8 +764,8 @@ function render() {
   const main = $("#fm-main");
   const landing = st.view === "volumes";
   shell.classList.toggle("solo", landing);
-  side.hidden = landing;
-  if (!landing) side.innerHTML = renderSidebar();
+  side.innerHTML = renderSidebar();
+  side.hidden = landing && !side.classList.contains("open");
   if (landing) main.innerHTML = renderLanding();
   else if (st.view === "shares") main.innerHTML = renderShares();
   else main.innerHTML = renderBrowser();
@@ -940,23 +983,25 @@ function renderUploadDock() {
   const totalBytes = UP_JOBS.reduce((a, j) => a + (j.size || 0), 0);
   const sentBytes = UP_JOBS.reduce((a, j) => a + Math.min(j.size || 0, j.sent || 0), 0);
   const ovPct = totalBytes ? Math.min(100, Math.round((sentBytes * 100) / totalBytes)) : 0;
-  const title = active ? `Uploading ${active} file${active === 1 ? "" : "s"} (${ovPct}%)` : `Uploads complete (${doneCnt}/${UP_JOBS.length})`;
+  const title = active
+    ? T(`Uploading ${active} file${active === 1 ? "" : "s"} (${ovPct}%)`, `Mengunggah ${active} file (${ovPct}%)`)
+    : T(`Uploads complete (${doneCnt}/${UP_JOBS.length})`, `Unggahan selesai (${doneCnt}/${UP_JOBS.length})`);
   const rows = UP_COLLAPSED
     ? ""
     : `<div class="up-dock-list">${UP_JOBS.map((j) => {
         const pct = j.size ? Math.min(100, Math.round((Math.min(j.size, j.sent) * 100) / j.size)) : (j.status === "done" ? 100 : 0);
         const sp = upSpeed(j);
         const statusTxt =
-          j.status === "done" ? "Done" :
-          j.status === "cancel" ? "Cancelled" :
-          j.status === "error" ? `<span class="up-row-err">${esc(j.error || "Failed")}</span>` :
-          j.status === "queued" ? "Queued" :
+          j.status === "done" ? T("Done", "Selesai") :
+          j.status === "cancel" ? T("Cancelled", "Dibatalkan") :
+          j.status === "error" ? `<span class="up-row-err">${esc(j.error || T("Failed", "Gagal"))}</span>` :
+          j.status === "queued" ? T("Queued", "Antre") :
           `${fmtBytes(j.sent)} / ${fmtBytes(j.size)}${sp ? ` · ${fmtBytes(sp)}/s` : ""}`;
         const actBtn =
           j.status === "active" || j.status === "queued"
-            ? `<button type="button" class="up-x" data-up-cancel="${esc(j.localId)}">Cancel</button>`
+            ? `<button type="button" class="up-x" data-up-cancel="${esc(j.localId)}">${T("Cancel", "Batal")}</button>`
             : j.status === "error"
-              ? `<button type="button" class="up-x" data-up-retry="${esc(j.localId)}">Retry</button><button type="button" class="up-x" data-up-dismiss="${esc(j.localId)}">&times;</button>`
+              ? `<button type="button" class="up-x" data-up-retry="${esc(j.localId)}">${T("Retry", "Ulang")}</button><button type="button" class="up-x" data-up-dismiss="${esc(j.localId)}">&times;</button>`
               : `<button type="button" class="up-x" data-up-dismiss="${esc(j.localId)}">&times;</button>`;
         return `<div class="up-row ${j.status}" data-up-id="${esc(j.localId)}">
           <div class="up-row-top">
@@ -970,8 +1015,8 @@ function renderUploadDock() {
   dock.innerHTML = `<div class="up-dock-head">
     <span>${esc(title)}</span>
     <span class="sp"></span>
-    <button type="button" class="up-x" id="up-toggle">${UP_COLLAPSED ? "Show" : "Hide"}</button>
-    ${active ? "" : `<button type="button" class="up-x" id="up-clear">Clear</button>`}
+    <button type="button" class="up-x" id="up-toggle">${UP_COLLAPSED ? T("Show", "Tampil") : T("Hide", "Sembunyi")}</button>
+    ${active ? "" : `<button type="button" class="up-x" id="up-clear">${T("Clear", "Bersih")}</button>`}
   </div>${rows}`;
   document.documentElement.style.setProperty("--up-dock-h", `${dock.offsetHeight}px`);
 }
@@ -1205,19 +1250,65 @@ function openFolderMenu(pt) {
   }, 0);
 }
 
+let dragSrcPaths = [];
+
 function bindDropzone() {
   const dz = $("#fm-dropzone");
   if (!dz || st.view !== "browse") return;
   dz.ondragover = (e) => {
     e.preventDefault();
-    dz.classList.add("drop-over");
+    if (!dragSrcPaths.length) dz.classList.add("drop-over");
   };
   dz.ondragleave = () => dz.classList.remove("drop-over");
   dz.ondrop = (e) => {
     e.preventDefault();
     dz.classList.remove("drop-over");
+    if (dragSrcPaths.length) {
+      dragSrcPaths = [];
+      return;
+    }
     uploadFiles(e.dataTransfer?.files);
   };
+  dz.querySelectorAll("[draggable='true'][data-entry-path]").forEach((el) => {
+    const p = el.dataset.entryPath;
+    const isDir = el.dataset.isDir === "1";
+    el.ondragstart = (e) => {
+      dragSrcPaths = st.selected.has(p) && st.selected.size ? Array.from(st.selected) : [p];
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", dragSrcPaths.join("\n"));
+      el.classList.add("dragging");
+    };
+    el.ondragend = () => {
+      dragSrcPaths = [];
+      el.classList.remove("dragging");
+      dz.querySelectorAll(".drop-target").forEach((x) => x.classList.remove("drop-target"));
+    };
+    if (isDir) {
+      el.ondragover = (e) => {
+        if (!dragSrcPaths.length || dragSrcPaths.includes(p)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = "move";
+        el.classList.add("drop-target");
+      };
+      el.ondragleave = () => el.classList.remove("drop-target");
+      el.ondrop = async (e) => {
+        if (!dragSrcPaths.length || dragSrcPaths.includes(p)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        el.classList.remove("drop-target");
+        const batch = dragSrcPaths.slice();
+        dragSrcPaths = [];
+        let moved = 0;
+        for (const sp of batch) {
+          try { await api("/files/move", "POST", { path: sp, dest_dir: p }); moved += 1; } catch (err) { toast(err.message, "err"); }
+        }
+        st.selected.clear();
+        if (moved) toast(T(`Moved ${moved} item(s) to '${basename(p)}'.`, `${moved} item dipindahkan ke '${basename(p)}'.`));
+        await openDir(st.path, false);
+      };
+    }
+  });
 }
 
 document.addEventListener("click", async (e) => {
@@ -1313,6 +1404,17 @@ document.addEventListener("click", async (e) => {
     st.selected.clear();
     return render();
   }
+  if (e.target.id === "fm-sel-copy") {
+    const dest = await askPrompt(T("Copy selected", "Salin pilihan"), T("Destination folder path", "Path folder tujuan"), st.path, T("Copy", "Salin"));
+    if (!dest) return;
+    let copied = 0;
+    for (const p of Array.from(st.selected)) {
+      try { await api("/files/copy", "POST", { path: p, dest_dir: dest }); copied += 1; } catch (err) { toast(err.message, "err"); }
+    }
+    st.selected.clear();
+    if (copied) toast(T(`Copied ${copied} item(s).`, `${copied} item disalin.`));
+    return st.view === "search" ? runSearch() : openDir(st.path, false);
+  }
   if (e.target.id === "fm-sel-move") {
     const dest = await askPrompt(T("Move selected", "Pindah pilihan"), T("Destination folder path", "Path folder tujuan"), st.path, T("Move", "Pindah"));
     if (!dest) return;
@@ -1342,14 +1444,13 @@ document.addEventListener("click", async (e) => {
     return;
   }
   if (e.target.closest("#menu-btn")) {
-    const side = $("#fm-side");
-    const open = side.classList.toggle("open");
-    $("#menu-btn").setAttribute("aria-expanded", String(open));
+    setNasDrawer(!$("#fm-side")?.classList.contains("open"));
     return;
   }
-  if (e.target.closest("#nav-home")) return goHome();
-  if (e.target.closest("#nav-shares") || e.target.closest("#landing-manage-btn")) return openShares();
-  if (e.target.closest("#nav-trash")) return openTrash();
+  if (e.target.closest("#nas-backdrop")) { setNasDrawer(false); return; }
+  if (e.target.closest("#nav-home")) { setNasDrawer(false); return goHome(); }
+  if (e.target.closest("#nav-shares") || e.target.closest("#landing-manage-btn")) { setNasDrawer(false); return openShares(); }
+  if (e.target.closest("#nav-trash")) { setNasDrawer(false); return openTrash(); }
   if (e.target.closest("#fm-search-btn")) return runSearch();
   if (e.target.closest("#fm-back") && st.hi > 0) {
     st.hi -= 1;
@@ -1397,7 +1498,7 @@ document.addEventListener("click", async (e) => {
   const openDirEl = e.target.closest("[data-open-dir]");
   if (openDirEl) {
     e.preventDefault();
-    $("#fm-side").classList.remove("open");
+    setNasDrawer(false);
     return openDir(openDirEl.dataset.openDir);
   }
   const entryBtn = e.target.closest("[data-entry-open]");
@@ -1527,6 +1628,9 @@ document.addEventListener("input", (e) => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("#fm-side")?.classList.contains("open")) {
+    setNasDrawer(false);
+  }
   if (e.key === "Enter" && e.target.id === "fm-q") {
     e.preventDefault();
     runSearch();

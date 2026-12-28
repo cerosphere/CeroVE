@@ -22,6 +22,8 @@ async function refreshAll(silent = false) {
   const reqEpoch = getAuthEpoch();
   state.refreshing = true;
   try {
+    const nowMs = Date.now();
+    const doSlow = !silent || !state.lastSlowPollMs || (nowMs - state.lastSlowPollMs >= SLOW_POLL_MS);
     // Fast core endpoints only (~10ms) so login and 2.5s polling stay instant & ultra-low CPU
     const node = await api("/node/telemetry");
     if (reqEpoch !== getAuthEpoch()) return;
@@ -37,20 +39,28 @@ async function refreshAll(silent = false) {
     state.telemetry = node.telemetry;
     state.disks = node.disks || [];
 
-    const [vms, cts, tasks, pools, hist, cpeers] = await Promise.all([
-      api("/vms"),
-      api("/containers"),
-      api("/tasks"),
-      api("/storage/pools").catch(() => ({ data: [] })),
-      api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
-      api("/cluster/peers").catch(() => null),
-    ]);
-    if (reqEpoch !== getAuthEpoch()) return;
-    if (cpeers) {
-      state.clusterPeers = cpeers.data || [];
-      try { sessionStorage.setItem("cero-cluster-peers", JSON.stringify(state.clusterPeers)); } catch {}
+    const coreCalls = [api("/vms"), api("/containers")];
+    if (doSlow) {
+      coreCalls.push(
+        api("/tasks"),
+        api("/storage/pools").catch(() => ({ data: [] })),
+        api(`/node/history?range=${encodeURIComponent(state.historyRange || "hour")}`).catch(() => ({ data: [] })),
+        api("/cluster/peers").catch(() => null),
+      );
     }
-    const nowMs = Date.now();
+    const coreRes = await Promise.all(coreCalls);
+    const [vms, cts, tasks, pools, hist, cpeers] = coreRes;
+    if (reqEpoch !== getAuthEpoch()) return;
+    if (doSlow) {
+      state.lastSlowPollMs = nowMs;
+      if (cpeers) {
+        state.clusterPeers = cpeers.data || [];
+        try { sessionStorage.setItem("cero-cluster-peers", JSON.stringify(state.clusterPeers)); } catch {}
+      }
+      state.tasks = tasks?.data || [];
+      state.pools = pools?.data || [];
+      state.history = hist?.data || [];
+    }
     state.vms = vms.data || [];
     for (const v of state.vms) {
       const h = (state.vmHistory[v.id] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
@@ -111,10 +121,7 @@ async function refreshAll(silent = false) {
       h.io.push(ioKbps);
       if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.net.shift(); h.io.shift(); }
     }
-    state.tasks = tasks.data || [];
-    state.pools = pools.data || [];
-    state.history = hist.data || [];
-    if ((state.clusterPeers || []).length && (Date.now() - (state.lastClusterTasksMs || 0) > 10000 || !silent)) {
+    if ((state.clusterPeers || []).length && (Date.now() - (state.lastClusterTasksMs || 0) > SLOW_POLL_MS || !silent)) {
       state.lastClusterTasksMs = Date.now();
       api("/cluster/tasks").then((r) => {
         state.clusterTasks = r.data || [];
@@ -124,10 +131,60 @@ async function refreshAll(silent = false) {
       state.clusterTasks = [];
     }
 
-    // Lazy-load tab-specific endpoints only when that tab is active (avoids 14x systemctl spawns every 2.5s)
-    const sc = state.scopeType;
-    const tb = state.tab;
-    const lazy = [];
+    const tabKey = currentTabKey();
+    const tabChanged = tabKey !== state.lastTabFetchKey;
+    const volatileDue = VOLATILE_TABS.has(state.tab) && (nowMs - (state.lastTabFetchMs || 0) >= (state.tab === "updates" && state.upgrading ? 3000 : SLOW_POLL_MS));
+    if (!silent || tabChanged || volatileDue) {
+      const lazy = collectLazyFetches(state.scopeType, state.tab);
+      state.lastTabFetchKey = tabKey;
+      state.lastTabFetchMs = nowMs;
+      if (lazy.length) await Promise.all(lazy);
+      if (reqEpoch !== getAuthEpoch()) return;
+    }
+
+    if (!silent) state.error = "";
+    renderAuth();
+    renderAll(silent);
+  } catch (err) {
+    if (reqEpoch === getAuthEpoch() && err.message !== "AUTH_REQUIRED" && !silent) {
+      state.error = err.message;
+      renderMain();
+    }
+  } finally {
+    if (reqEpoch === getAuthEpoch()) state.refreshing = false;
+  }
+}
+
+async function refreshLazyTabs(force = false) {
+  if (!state.authed) return;
+  const tabKey = currentTabKey();
+  if (!force && tabKey === state.lastTabFetchKey) return;
+  const reqEpoch = getAuthEpoch();
+  const lazy = collectLazyFetches(state.scopeType, state.tab);
+  state.lastTabFetchKey = tabKey;
+  state.lastTabFetchMs = Date.now();
+  if (lazy.length) await Promise.all(lazy);
+  if (reqEpoch !== getAuthEpoch() || currentTabKey() !== tabKey) return;
+  renderMain();
+}
+
+const SLOW_POLL_MS = 10000;
+const VOLATILE_TABS = new Set(["summary", "syslog", "accesslog", "updates", "ceph", "services"]);
+
+function currentTabKey() {
+  const extra = state.tab === "sdn"
+    ? (state.sdnSubTab || "")
+    : state.tab === "ceph"
+      ? (state.cephSubTab || "")
+      : state.tab === "backup"
+        ? (state.scopeType === "vm" ? (state.vmBakStorage || "local") : state.scopeType === "ct" ? (state.ctBakStorage || "local") : "")
+        : "";
+  return `${state.scopeType}:${state.scopeId}:${state.tab}:${extra}`;
+}
+
+function collectLazyFetches(sc, tb) {
+  // Lazy-load tab-specific endpoints only when that tab is active (avoids 14x systemctl spawns every 2.5s)
+  const lazy = [];
     if (tb === "summary") lazy.push(api("/notes").then((r) => { state.notes = r.data || {}; }).catch(() => {}));
     if ((sc === "vm" || sc === "ct") && tb === "summary") {
       lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
@@ -370,20 +427,7 @@ async function refreshAll(silent = false) {
     if (sc === "storage" && tb === "cttemplates") {
       lazy.push(api(`/storage/lxc-templates${storageQS()}`).then((r) => { state.lxcTemplates = r.data || []; state.localTemplates = r.local || []; }).catch(() => {}));
     }
-    if (lazy.length) await Promise.all(lazy);
-    if (reqEpoch !== getAuthEpoch()) return;
-
-    if (!silent) state.error = "";
-    renderAuth();
-    renderAll(silent);
-  } catch (err) {
-    if (reqEpoch === getAuthEpoch() && err.message !== "AUTH_REQUIRED" && !silent) {
-      state.error = err.message;
-      renderMain();
-    }
-  } finally {
-    if (reqEpoch === getAuthEpoch()) state.refreshing = false;
-  }
+    return lazy;
 }
 
 function syncLoginRealmUi() {
@@ -681,6 +725,9 @@ function renderAuth() {
     });
   }
   if ($("#logout-btn")) $("#logout-btn").hidden = !state.authed;
+  if ($("#open-password-btn")) $("#open-password-btn").hidden = !state.authed || state.currentRole === "PVEAuditor";
+  const umSep = $("#user-menu .ctx-menu-sep");
+  if (umSep) umSep.hidden = !state.authed;
   const pill = $("#user-pill");
   if (pill) {
     const host = state.telemetry?.hostname || "cerove";
@@ -710,24 +757,87 @@ function renderAll(silent = false) {
   }
 }
 
+const VALID_SCOPES = new Set(["datacenter", "node", "localnet", "vm", "ct", "storage", "peernode", "peervm", "peerct", "peerstorage"]);
+const SUBTAB_KEYS = { permissions: "permSubTab", firewall: "fwSubTab", sdn: "sdnSubTab", disks: "diskSubTab", updates: "updatesSubTab", localnet: "localnetSubTab", ceph: "cephSubTab" };
+
+function saveNavHash() {
+  if (document.body.classList.contains("popout-mode")) return;
+  const sc = state.scopeType || "datacenter";
+  const tb = state.tab || "summary";
+  const sk = SUBTAB_KEYS[tb];
+  const st = sk && state[sk] ? String(state[sk]) : "";
+  if (!window.location.hash && sc === "datacenter" && state.scopeId === "datacenter" && tb === "summary" && !st) return;
+  const p = new URLSearchParams({ s: sc, id: String(state.scopeId || ""), t: tb });
+  if (st) p.set("st", st);
+  const next = `#${p.toString()}`;
+  if (window.location.hash !== next) history.replaceState(null, "", next);
+}
+
+function restoreNavHash() {
+  if (!window.location.hash || window.location.hash.length < 2) return;
+  const p = new URLSearchParams(window.location.hash.slice(1));
+  const sc = p.get("s") || "";
+  if (!VALID_SCOPES.has(sc)) return;
+  const id = p.get("id") || (sc === "datacenter" ? "datacenter" : "");
+  if (!id && sc !== "datacenter") return;
+  const tb = p.get("t") || "summary";
+  if (!/^[a-z0-9_-]+$/i.test(tb)) return;
+  state.scopeType = sc;
+  state.scopeId = id;
+  state.tab = tb;
+  const sk = SUBTAB_KEYS[tb];
+  const st = p.get("st");
+  if (sk && st && /^[a-z0-9_-]+$/i.test(st)) state[sk] = st;
+}
+
+function autoConnectTabConsole() {
+  if (state.tab === "shell") {
+    const [pNode, pId] = String(state.scopeId).split("::");
+    const shTgt = state.scopeType === "ct"
+      ? `lxc:${state.scopeId}`
+      : (state.scopeType === "peernode" ? `peer:${state.scopeId}:host` : (state.scopeType === "peerct" ? `peer:${pNode}:lxc:${pId}` : "host"));
+    connectShell(shTgt);
+  } else if (state.tab === "console" && state.scopeType === "vm") {
+    const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+    if (vm && vm.status === "running") connectInlineVnc(vm.id);
+  }
+}
+
 function renderMain() {
   const t = state.telemetry;
   const host = t?.hostname || "cerove";
   const toolbar = $("#main-toolbar-actions");
-  toolbar.innerHTML = "";
+  const nextTb = document.createElement("div");
   let res;
-  if (state.scopeType === "datacenter") res = renderDatacenterView(t, host, toolbar);
-  else if (state.scopeType === "node" || state.scopeType === "localnet") res = renderNodeView(t, host, toolbar);
-  else if (state.scopeType === "vm") res = renderVmView(t, host, toolbar);
-  else if (state.scopeType === "ct") res = renderCtView(t, host, toolbar);
-  else if (state.scopeType === "peernode" || state.scopeType === "peervm" || state.scopeType === "peerct") res = renderPeerView(t, host, toolbar);
-  else res = renderStorageView(t, host, toolbar);
+  if (state.scopeType === "datacenter") res = renderDatacenterView(t, host, nextTb);
+  else if (state.scopeType === "node" || state.scopeType === "localnet") res = renderNodeView(t, host, nextTb);
+  else if (state.scopeType === "vm") res = renderVmView(t, host, nextTb);
+  else if (state.scopeType === "ct") res = renderCtView(t, host, nextTb);
+  else if (state.scopeType === "peernode" || state.scopeType === "peervm" || state.scopeType === "peerct") res = renderPeerView(t, host, nextTb);
+  else res = renderStorageView(t, host, nextTb);
+  if (nextTb.innerHTML !== toolbar.dataset.lastHtml && !toolbar.querySelector("details.btn-menu[open]")) {
+    toolbar.innerHTML = nextTb.innerHTML;
+    toolbar.dataset.lastHtml = nextTb.innerHTML;
+  }
   const { html, heading } = res;
 
   const mainEl = $("#main-content");
-  const viewKey = `${state.scopeType}:${state.scopeId}:${state.tab}`;
+  const viewKey = `${state.scopeType}:${state.scopeId}:${state.tab}:${state.uiLang || "en"}`;
   const sameView = state._lastViewKey === viewKey;
   const savedMainTop = sameView ? mainEl.scrollTop : 0;
+  const savedWinX = sameView ? window.scrollX : 0;
+  const savedWinY = sameView ? window.scrollY : 0;
+  const err = state.error ? `<div class="error-inline">${esc(state.error)}</div>` : "";
+  const fullHtml = `${err}${html}`;
+  state._lastViewKey = viewKey;
+  saveNavHash();
+  $("#main-heading").textContent = heading;
+
+  if (sameView && state._lastMainHtml === fullHtml) {
+    applyDomI18n(toolbar);
+    return;
+  }
+
   const savedBoxes = {};
   if (sameView) {
     mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
@@ -738,21 +848,10 @@ function renderMain() {
       };
     });
   }
-  state._lastViewKey = viewKey;
-  $("#main-heading").textContent = heading;
-  const err = state.error ? `<div class="error-inline">${esc(state.error)}</div>` : "";
-  mainEl.innerHTML = `${err}${html}`;
-  if (sameView) {
-    mainEl.scrollTop = savedMainTop;
-    mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
-      const s = savedBoxes[el.dataset.scrollKey];
-      if (!s) return;
-      el.scrollTop = el.dataset.autoFollow === "1" && s.atBottom ? el.scrollHeight : s.top;
-      el.scrollLeft = s.left;
-    });
-  } else {
-    mainEl.scrollTop = 0;
-  }
+  const prevMainH = sameView ? mainEl.offsetHeight : 0;
+  if (prevMainH > 0) mainEl.style.minHeight = `${prevMainH}px`;
+  state._lastMainHtml = fullHtml;
+  mainEl.innerHTML = fullHtml;
   syncVmNetModeFields($("#edit-vm-form"));
   syncCtNetModeFields($("#ct-edit-form"));
   enhanceDataTables(mainEl);
@@ -761,6 +860,22 @@ function renderMain() {
   applyDomI18n(toolbar);
   const dock = $("#pve-tasks-dock");
   if (dock) applyDomI18n(dock);
+  mainEl.style.minHeight = "";
+  if (sameView) {
+    mainEl.scrollTop = savedMainTop;
+    mainEl.querySelectorAll("[data-scroll-key]").forEach((el) => {
+      const s = savedBoxes[el.dataset.scrollKey];
+      if (!s) return;
+      el.scrollTop = el.dataset.autoFollow === "1" && s.atBottom ? el.scrollHeight : s.top;
+      el.scrollLeft = s.left;
+    });
+    if (window.scrollY !== savedWinY || window.scrollX !== savedWinX) {
+      window.scrollTo(savedWinX, savedWinY);
+    }
+  } else {
+    mainEl.scrollTop = 0;
+    if (window.innerWidth <= 900) window.scrollTo(0, 0);
+  }
 }
 
 
@@ -934,6 +1049,7 @@ function bindEvents() {
       return;
     }
     $("#login-error").hidden = true;
+    if ($("#login-notice")) { $("#login-notice").textContent = ""; $("#login-notice").hidden = true; }
     clearLoginInvalid();
     const uname = String(fd.get("username") || "root").trim();
     setLoginBusy(true);
@@ -966,7 +1082,7 @@ function bindEvents() {
     }
   });
 
-  $("#logout-btn").addEventListener("click", async () => {
+  const resetClientSession = (notice = "") => {
     bumpAuthEpoch();
     state.refreshing = false;
     state.authChecked = true;
@@ -979,9 +1095,48 @@ function bindEvents() {
     state.lastRecoveryCodes = [];
     state.clusterPeers = [];
     try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
+    const nEl = $("#login-notice");
+    if (nEl) { nEl.textContent = notice; nEl.hidden = !notice; }
     closeActiveConsoles();
     renderAuth();
+  };
+
+  $("#logout-btn").addEventListener("click", async () => {
+    resetClientSession();
     await api("/auth/logout", "POST").catch(() => {});
+  });
+
+  $("#change-password-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const isId = state.uiLang === "id";
+    const errEl = $("#cpm-error");
+    const saveBtn = $("#cpm-save-btn");
+    const cur = $("#cpm-cur")?.value || "";
+    const next = $("#cpm-new")?.value || "";
+    const conf = $("#cpm-confirm")?.value || "";
+    const showErr = (msg) => { if (errEl) { errEl.textContent = msg; errEl.hidden = !msg; } };
+    showErr("");
+    if (next.length < 4) {
+      showErr(isId ? "Kata sandi minimal 4 karakter." : "Password must be at least 4 characters.");
+      return;
+    }
+    if (next !== conf) {
+      showErr(isId ? "Konfirmasi kata sandi tidak cocok." : "New passwords do not match.");
+      return;
+    }
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const uname = state.currentUser || "root";
+      await api(`/users/${encodeURIComponent(uname)}`, "PUT", { current_password: cur, password: next });
+      e.target.reset();
+      $("#change-password-modal")?.close();
+      resetClientSession(isId ? "Kata sandi diperbarui. Silakan masuk kembali." : "Password updated. Please sign in again.");
+      await api("/auth/logout", "POST").catch(() => {});
+    } catch (err) {
+      showErr(err.message || (isId ? "Gagal mengubah kata sandi." : "Failed to change password."));
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
   });
 
   document.addEventListener("keydown", (e) => {
@@ -1040,6 +1195,12 @@ function bindEvents() {
     if (e.key === "Escape") {
       if ($("#vnc-modal")?.open && getActiveRfb()) return;
       clearActiveRfb();
+      const openMenus = [...document.querySelectorAll("details.btn-menu[open]")];
+      if (openMenus.length) {
+        const last = openMenus[openMenus.length - 1];
+        openMenus.forEach((d) => { d.open = false; });
+        last.querySelector("summary")?.focus();
+      }
       const pop = $("#global-search-popover");
       if (pop) pop.hidden = true;
       const menu = $("#tree-ctx-menu");
@@ -1258,16 +1419,12 @@ function bindEvents() {
     }
   });
 
-  document.addEventListener("contextmenu", (e) => {
-    const item = e.target.closest(".tree-item[data-scope], .tree-item-btn[data-scope]");
+  function openTreeCtxMenu(sc, id, clientX, clientY) {
     const menu = $("#tree-ctx-menu");
-    if (!item || !["datacenter", "node", "peernode", "vm", "ct", "peervm", "peerct", "storage"].includes(item.dataset.scope)) {
-      menu.hidden = true;
+    if (!menu || !["datacenter", "node", "peernode", "vm", "ct", "peervm", "peerct", "storage"].includes(sc)) {
+      if (menu) menu.hidden = true;
       return;
     }
-    e.preventDefault();
-    const sc = item.dataset.scope;
-    const id = item.dataset.id;
     const role = state.currentRole || "Administrator";
     const isAuditor = role === "PVEAuditor";
     const isAdmin = role === "Administrator" || role === "PVEAdmin";
@@ -1365,10 +1522,21 @@ function bindEvents() {
              ${ct.protection ? "" : `<div class="ctx-menu-sep"></div><button type="button" class="ctx-menu-item danger" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`}` : ""}`;
       }
     }
-    menu.style.left = `${Math.min(e.clientX, window.innerWidth - 190)}px`;
-    menu.style.top = `${Math.min(e.clientY, window.innerHeight - 240)}px`;
+    menu.style.left = `${Math.max(8, Math.min(clientX, window.innerWidth - 190))}px`;
+    menu.style.top = `${Math.max(8, Math.min(clientY, window.innerHeight - 240))}px`;
     menu.hidden = false;
     menu.querySelector("button.ctx-menu-item")?.focus();
+  }
+
+  document.addEventListener("contextmenu", (e) => {
+    const item = e.target.closest(".tree-item[data-scope], .tree-item-btn[data-scope]");
+    const menu = $("#tree-ctx-menu");
+    if (!item || !["datacenter", "node", "peernode", "vm", "ct", "peervm", "peerct", "storage"].includes(item.dataset.scope)) {
+      if (menu) menu.hidden = true;
+      return;
+    }
+    e.preventDefault();
+    openTreeCtxMenu(item.dataset.scope, item.dataset.id, e.clientX, e.clientY);
   });
 
   document.addEventListener("input", (e) => {
@@ -1405,8 +1573,21 @@ function bindEvents() {
   });
 
   document.addEventListener("click", async (e) => {
+    const kb = e.target.closest("[data-tree-menu]");
+    if (kb) {
+      const raw = kb.dataset.treeMenu || "";
+      const sep = raw.indexOf("|");
+      if (sep >= 0) {
+        const r = kb.getBoundingClientRect();
+        openTreeCtxMenu(raw.slice(0, sep), raw.slice(sep + 1), r.left, r.bottom + 4);
+      }
+      return;
+    }
     const ctxMenu = $("#tree-ctx-menu");
     if (ctxMenu && !ctxMenu.hidden) ctxMenu.hidden = true;
+    document.querySelectorAll("details.btn-menu[open]").forEach((d) => {
+      if (!d.contains(e.target) || e.target.closest(".ctx-menu-item")) d.open = false;
+    });
     const searchPop = $("#global-search-popover");
     if (searchPop && !searchPop.hidden && !e.target.closest(".pve-search")) {
       searchPop.hidden = true;
@@ -1424,6 +1605,15 @@ function bindEvents() {
       if ($("#usm-console")) $("#usm-console").value = state.prefConsole || "novnc";
       if ($("#usm-lang")) $("#usm-lang").value = state.uiLang || "en";
       modal?.showModal();
+      return;
+    }
+    if (e.target.id === "open-password-btn") {
+      const form = $("#change-password-form");
+      form?.reset();
+      const errEl = $("#cpm-error");
+      if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+      $("#change-password-modal")?.showModal();
+      $("#cpm-cur")?.focus();
       return;
     }
     if (e.target.id === "usm-save-btn") {
@@ -1641,7 +1831,7 @@ function bindEvents() {
       state.backupFileArchive = "";
       closeTree();
       renderAll();
-      await refreshAll(true);
+      await refreshLazyTabs(false);
       return;
     }
     const tabBtn = e.target.closest("[data-tab]");
@@ -1654,17 +1844,10 @@ function bindEvents() {
       state.editingCtMpIdx = null;
       state.editingCtNicIdx = null;
       renderAll();
-      if (state.tab === "shell") {
-        const [pNode, pId] = String(state.scopeId).split("::");
-        const shTgt = state.scopeType === "ct"
-          ? `lxc:${state.scopeId}`
-          : (state.scopeType === "peernode" ? `peer:${state.scopeId}:host` : (state.scopeType === "peerct" ? `peer:${pNode}:lxc:${pId}` : "host"));
-        connectShell(shTgt);
-      } else if (state.tab === "console" && state.scopeType === "vm") {
-        const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
-        if (vm && vm.status === "running") connectInlineVnc(vm.id);
+      if (state.tab === "shell" || (state.tab === "console" && state.scopeType === "vm")) {
+        autoConnectTabConsole();
       } else {
-        await refreshAll(true);
+        await refreshLazyTabs(false);
       }
       return;
     }
@@ -1690,7 +1873,7 @@ function bindEvents() {
       state.peerDetailStatus = "loading";
       state.peerDetailError = "";
       renderMain();
-      await refreshAll(true);
+      await refreshLazyTabs(true);
       return;
     }
     if (e.target.closest("[data-open-bulk]")) {
@@ -1842,14 +2025,14 @@ function maybeEnterPopoutMode() {
   $("#main-toolbar")?.setAttribute("hidden", "");
   if (popVnc) {
     document.title = `Cero VE noVNC VM ${popVnc}${popNode ? ` @ ${popNode}` : ""}`;
-    $("#main-content").innerHTML = `<section class="panel" style="padding:10px 12px;"><div class="panel-head" style="margin-bottom:8px;"><h2>VM ${esc(popVnc)} noVNC Console${popNode ? ` (${esc(popNode)})` : ""}</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" id="inline-vnc-cad">Ctrl+Alt+Del</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-clip">Clipboard</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-scale">Scale</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-fs">Fullscreen</button></div></div><div id="inline-vnc-screen" class="vnc-screen" style="height:calc(100vh - 140px);"></div><p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">Connecting to noVNC...</p></section>`;
+    $("#main-content").innerHTML = `<section class="panel" style="padding:10px 12px;"><div class="panel-head" style="margin-bottom:8px;"><h2>VM ${esc(popVnc)} noVNC Console${popNode ? ` (${esc(popNode)})` : ""}</h2><div class="action-row"><button type="button" class="btn-secondary btn-sm" id="inline-vnc-cad">Ctrl+Alt+Del</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-clip">Clipboard</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-scale">Scale</button><button type="button" class="btn-secondary btn-sm" id="inline-vnc-fs">Fullscreen</button></div></div><div id="inline-vnc-screen" class="vnc-screen" style="height:calc(100dvh - 140px);"></div><p class="helper-text" id="inline-vnc-status" style="margin-top:8px;">Connecting to noVNC...</p></section>`;
     connectInlineVnc(Number(popVnc), popNode);
     return true;
   }
   document.title = `Cero VE Console (${popTarget})`;
   $("#main-content").innerHTML = renderShellPane(popTarget);
   const box = $("#shell-output-box");
-  if (box) box.style.height = "calc(100vh - 130px)";
+  if (box) box.style.height = "calc(100dvh - 130px)";
   connectShell(popTarget);
   return true;
 }
@@ -1870,6 +2053,11 @@ async function boot() {
   bindEvents();
   initSplitters();
   loadUiPrefs();
+  restoreNavHash();
+  if (window.innerWidth <= 900 && localStorage.getItem("cero-dock-collapsed") === null) {
+    state.dockCollapsed = true;
+    $("#app-shell")?.classList.add("dock-collapsed");
+  }
   renderAll();
   const loginHostEl = $("#login-host");
   if (loginHostEl) loginHostEl.textContent = window.location.hostname || "";
@@ -1889,6 +2077,7 @@ async function boot() {
   }).catch(() => {});
   await refreshAll();
   if (maybeEnterPopoutMode()) return;
+  if (state.authed) autoConnectTabConsole();
   setInterval(() => {
     if (!state.authed || document.hidden || state.uploading || state.openDrawer || document.querySelector("dialog[open]")) return;
     const tag = document.activeElement?.tagName;

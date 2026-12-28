@@ -192,7 +192,7 @@ export function filterTaskList(tasks = []) {
 }
 
 export function renderTableFilter(tbodyId, placeholder = "Filter...") {
-  return `<input type="search" data-table-filter="${esc(tbodyId)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" style="min-height:28px;padding:0 8px;width:185px;" />`;
+  return `<input type="search" class="in-search" data-table-filter="${esc(tbodyId)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" />`;
 }
 
 export function openQuickFormModal(title, html) {
@@ -233,7 +233,15 @@ export function applyUiLang(lang) {
         "open-ct-modal-btn": "Buat CT",
         "open-help-btn": "Bantuan",
         "open-settings-btn": "Setelan",
+        "open-password-btn": "Ubah Kata Sandi",
         "logout-btn": "Keluar",
+        "cpm-title": "Ubah Kata Sandi",
+        "cpm-hint": "Mengubah kata sandi login web Cero VE Anda. Anda akan diminta masuk kembali.",
+        "cpm-cur-label": "Kata Sandi Saat Ini",
+        "cpm-new-label": "Kata Sandi Baru",
+        "cpm-confirm-label": "Konfirmasi Kata Sandi Baru",
+        "cpm-cancel-btn": "Batal",
+        "cpm-save-btn": "Simpan Kata Sandi",
         "toggle-dock-btn": "Buka / Tutup",
         "usm-title": "Setelan Saya",
         "usm-reset-layout-btn": "Reset Tata Letak",
@@ -258,7 +266,15 @@ export function applyUiLang(lang) {
         "open-ct-modal-btn": "Create CT",
         "open-help-btn": "Help",
         "open-settings-btn": "Settings",
+        "open-password-btn": "Change Password",
         "logout-btn": "Logout",
+        "cpm-title": "Change Password",
+        "cpm-hint": "Updates your Cero VE web login password. You will be asked to sign in again.",
+        "cpm-cur-label": "Current Password",
+        "cpm-new-label": "New Password",
+        "cpm-confirm-label": "Confirm New Password",
+        "cpm-cancel-btn": "Cancel",
+        "cpm-save-btn": "Save Password",
         "toggle-dock-btn": "Expand / Collapse",
         "usm-title": "My Settings",
         "usm-reset-layout-btn": "Reset Layout",
@@ -417,6 +433,17 @@ const I18N_ID = {
   "Controllers / FRR": "Kontroler / FRR",
   "CephFS / MDS": "CephFS / MDS",
   "Object / RGW": "Objek / RGW",
+  "Add Bitmap": "Tambah Bitmap",
+  "Incremental Backup": "Backup Inkremental",
+  "Incremental (CBT / QMP Dirty Bitmap):": "Inkremental (CBT / Dirty Bitmap QMP):",
+  "Deep Scrub": "Scrub Mendalam",
+  "Scrub": "Scrub",
+  "Save SIEM": "Simpan SIEM",
+  "SIEM / Syslog UDP Target (RFC 5424, blank = disabled)": "Target SIEM / Syslog UDP (RFC 5424, kosong = nonaktif)",
+  "Set VFs": "Atur VF",
+  "API Spec:": "Spek API:",
+  "OpenAPI 3.1 JSON": "JSON OpenAPI 3.1",
+  "Clear": "Bersihkan",
   "Two-Factor (TFA)": "Dua Faktor (TFA)",
   "API Tokens": "Token API",
   "Realms": "Realm",
@@ -691,6 +718,8 @@ const I18N_ID = {
   "Performance Graphs": "Grafik Performa",
   "Pop-out": "Pisahkan",
   "Pop-out Console": "Konsol Terpisah",
+  "More": "Lainnya",
+  "Protected": "Dilindungi",
   "Private Key (PEM)": "Kunci Privat (PEM)",
   "Upload Custom Certificate": "Unggah Sertifikat Kustom",
   "Download from URL": "Unduh dari URL",
@@ -1403,6 +1432,21 @@ export function enhanceDataTables(root) {
       });
     }
     applyHiddenCols(table, tblKey);
+    const colLabels = ths.map((th) => (th.textContent || "").replace(/[▲▼]/g, "").trim());
+    if (ths.length >= 4) {
+      table.classList.add("resp-cards");
+      tbody.querySelectorAll(":scope > tr").forEach((tr) => {
+        const cells = tr.children;
+        if (cells.length === 1 && cells[0].colSpan > 1) return;
+        for (let i = 0; i < cells.length && i < colLabels.length; i++) {
+          const lbl = colLabels[i];
+          cells[i].dataset.label = lbl;
+          if ((skipLabels.has(lbl.toLowerCase()) || cells[i].querySelector("form")) && cells[i].querySelector("button,a")) {
+            cells[i].classList.add("col-act");
+          }
+        }
+      });
+    }
   });
 }
 
@@ -1451,7 +1495,7 @@ export function renderTaskFilterBar() {
       <option value="ok" ${st === "ok" ? "selected" : ""}>OK</option>
       <option value="error" ${st === "error" ? "selected" : ""}>Errors</option>
     </select>
-    <input id="task-filter-query" type="search" value="${esc(state.taskFilterQuery || "")}" placeholder="Filter action, target, message..." aria-label="Filter tasks" style="min-height:28px;padding:0 8px;width:210px;" />
+    <input id="task-filter-query" type="search" class="in-search" value="${esc(state.taskFilterQuery || "")}" placeholder="Filter action, target, message..." aria-label="Filter tasks" />
   </div>`;
 }
 

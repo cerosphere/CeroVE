@@ -20,7 +20,7 @@ use axum::{
 use futures_util::{stream, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use cero_core::auth::{
@@ -111,9 +111,10 @@ use cero_core::sdn::{
     apply_frr_live, frr_status, list_replication_jobs, list_sdn_ipam, list_vnets, AddReplicationRequest, AddVnetRequest,
 };
 use cero_core::smb::{
-    add_share, cancel_nas_upload, create_nas_dir, delete_nas_entry, delete_share, delete_smb_user,
-    empty_trash, finish_nas_upload, init_nas_upload, install_samba, list_dir_entries,
-    list_file_volumes, list_trash, load_nas_upload, move_nas_entry, nas_upload_offset, rename_nas_entry,
+    add_share, cancel_nas_upload, copy_nas_entry, create_nas_dir, delete_nas_entry, delete_share,
+    delete_smb_user, empty_trash, finish_nas_upload, init_nas_upload, install_samba,
+    list_dir_entries, list_file_volumes, list_trash, load_nas_upload, move_nas_entry,
+    nas_upload_offset, rename_nas_entry,
     resolve_jailed_existing, restore_trash_item, safe_inline_content_type, sanitize_nas_filename,
     search_files, set_smb_user, smb_status, update_share, AddShareRequest, SetSmbUserRequest,
     UpdateShareRequest, UPLOAD_CHUNK_BYTES,
@@ -748,6 +749,7 @@ async fn main() {
         .route("/api/v1/files/mkdir", post(api_files_mkdir))
         .route("/api/v1/files/rename", post(api_files_rename))
         .route("/api/v1/files/move", post(api_files_move))
+        .route("/api/v1/files/copy", post(api_files_copy))
         .route("/api/v1/files/delete", post(api_files_delete))
         .route("/api/v1/files/trash", get(api_files_trash_list))
         .route("/api/v1/files/trash/restore", post(api_files_trash_restore))
@@ -3316,7 +3318,9 @@ async fn api_update_user(
     if !info.is_admin() && !is_self_update {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "Administrator role required" }))).into_response();
     }
-    if !info.is_admin() && (req.password.as_deref().is_some_and(|p| !p.is_empty()) || req.enable_totp.is_some()) {
+    let need_cur = req.current_password.is_some()
+        || (!info.is_admin() && (req.password.as_deref().is_some_and(|p| !p.is_empty()) || req.enable_totp.is_some()));
+    if need_cur {
         let cur = req.current_password.as_deref().unwrap_or("");
         if cur.is_empty() || !cero_core::auth::verify_local_user_password(&username, cur) {
             return (StatusCode::FORBIDDEN, Json(json!({ "error": "Current password verification required for self-update" }))).into_response();
@@ -4859,6 +4863,24 @@ async fn api_files_move(State(state): State<AppState>, headers: HeaderMap, Json(
     }
 }
 
+#[derive(Deserialize)]
+struct FilesCopyReq {
+    path: String,
+    #[serde(default)]
+    dest_dir: Option<String>,
+}
+
+async fn api_files_copy(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesCopyReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let dst_lbl = req.dest_dir.as_deref().unwrap_or("");
+    let res = copy_nas_entry(&req.path, req.dest_dir.as_deref());
+    record_audit(&info.username, "nas-copy", &req.path, res.is_ok(), dst_lbl);
+    match res {
+        Ok(p) => (StatusCode::CREATED, Json(json!({ "ok": true, "path": p }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_files_rename(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<FilesRenameReq>) -> impl IntoResponse {
     let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let res = rename_nas_entry(&req.path, &req.new_name);
@@ -5082,6 +5104,39 @@ async fn api_files_upload_cancel(
     }
 }
 
+fn parse_http_range(raw: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = raw.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') || spec.is_empty() {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let a = a.trim();
+    let b = b.trim();
+    if size == 0 {
+        return Some(Err(()));
+    }
+    if a.is_empty() {
+        let suffix: u64 = b.parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        return Some(Ok((size.saturating_sub(suffix), size - 1)));
+    }
+    let start: u64 = a.parse().ok()?;
+    if start >= size {
+        return Some(Err(()));
+    }
+    let end = if b.is_empty() {
+        size - 1
+    } else {
+        b.parse::<u64>().ok()?.min(size - 1)
+    };
+    if end < start {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end)))
+}
+
 async fn api_files_download(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5100,34 +5155,60 @@ async fn api_files_download(
         Some(c) => (c, format!("inline; filename=\"{safe_name}\"")),
         None => ("application/octet-stream", format!("attachment; filename=\"{safe_name}\"")),
     };
-    let file = match tokio::fs::File::open(&target).await {
+    let mut file = match tokio::fs::File::open(&target).await {
         Ok(f) => f,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
     };
     let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-    let body_stream = stream::unfold(file, |mut f| async move {
-        let mut buf = vec![0u8; 65536];
+    let mut status = StatusCode::OK;
+    let mut remaining = size;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(rh) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        match parse_http_range(rh, size) {
+            Some(Ok((s, e))) => {
+                if let Err(err) = file.seek(std::io::SeekFrom::Start(s)).await {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response();
+                }
+                status = StatusCode::PARTIAL_CONTENT;
+                remaining = e - s + 1;
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes {s}-{e}/{size}")) {
+                    resp_headers.insert(header::CONTENT_RANGE, v);
+                }
+            }
+            Some(Err(())) => {
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                    resp_headers.insert(header::CONTENT_RANGE, v);
+                }
+                return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers, Body::empty()).into_response();
+            }
+            None => {}
+        }
+    }
+    let body_stream = stream::unfold((file, remaining), |(mut f, rem)| async move {
+        if rem == 0 {
+            return None;
+        }
+        let want = rem.min(65536) as usize;
+        let mut buf = vec![0u8; want];
         match f.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<Vec<u8>, std::io::Error>(buf), f))
+                Some((Ok::<Vec<u8>, std::io::Error>(buf), (f, rem.saturating_sub(n as u64))))
             }
-            Err(e) => Some((Err(e), f)),
+            Err(e) => Some((Err(e), (f, 0))),
         }
     });
-    let mut resp_headers = HeaderMap::new();
     resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
     resp_headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     if let Ok(v) = HeaderValue::from_str(&disp) {
         resp_headers.insert(header::CONTENT_DISPOSITION, v);
     }
-    if size > 0 {
-        if let Ok(v) = HeaderValue::from_str(&size.to_string()) {
-            resp_headers.insert(header::CONTENT_LENGTH, v);
-        }
+    if let Ok(v) = HeaderValue::from_str(&remaining.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, v);
     }
-    (resp_headers, Body::from_stream(body_stream)).into_response()
+    (status, resp_headers, Body::from_stream(body_stream)).into_response()
 }
 
 // --- Phase C Enterprise Handlers ---
@@ -6708,5 +6789,18 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p[0]["name"], "node");
         assert_eq!(p[1]["name"], "id");
+    }
+
+    #[test]
+    fn test_parse_http_range() {
+        assert_eq!(parse_http_range("bytes=0-9", 100), Some(Ok((0, 9))));
+        assert_eq!(parse_http_range("bytes=50-", 100), Some(Ok((50, 99))));
+        assert_eq!(parse_http_range("bytes=-10", 100), Some(Ok((90, 99))));
+        assert_eq!(parse_http_range("bytes=90-999", 100), Some(Ok((90, 99))));
+        assert_eq!(parse_http_range("bytes=100-120", 100), Some(Err(())));
+        assert_eq!(parse_http_range("bytes=20-10", 100), Some(Err(())));
+        assert_eq!(parse_http_range("bytes=-0", 100), Some(Err(())));
+        assert_eq!(parse_http_range("bytes=0-1", 0), Some(Err(())));
+        assert_eq!(parse_http_range("bytes=0-1, 4-5", 100), None);
     }
 }

@@ -1,5 +1,17 @@
 import { $, esc, formatTime, ico, pct, renderStorageBar, renderTagPills, state } from "./core.js";
 
+function setHtmlKeepScroll(el, html) {
+  if (!el) return;
+  const key = `${state.uiLang || "en"}:${html}`;
+  if (el._lastScrollKey === key) return;
+  const top = el.scrollTop;
+  const left = el.scrollLeft;
+  el._lastScrollKey = key;
+  el.innerHTML = html;
+  el.scrollTop = top;
+  el.scrollLeft = left;
+}
+
 export function renderTree() {
   const host = state.telemetry?.hostname || "cerove";
   const q = state.search.toLowerCase();
@@ -30,15 +42,17 @@ export function renderTree() {
       ? pct(nd.isLocal ? state.telemetry?.disk_used_bytes : nd.telemetry?.disk_used_bytes, nd.isLocal ? state.telemetry?.disk_total_bytes : nd.telemetry?.disk_total_bytes)
       : 0,
   );
+  const treeKebab = (sc, id) => `<button type="button" class="tree-kebab" data-tree-menu="${esc(sc)}|${esc(id)}" aria-label="Actions for ${esc(id)}" title="Actions">...</button>`;
   const items = [
     `<div class="tree-row ${isActive("datacenter", "datacenter") ? "active" : ""}">
        <button type="button" class="tree-caret" data-toggle-dc="1" aria-expanded="${!state.dcCollapsed}" aria-label="Toggle Datacenter">${ico(state.dcCollapsed ? "chevRight" : "chevDown", "ico-caret")}</button>
        <button type="button" class="tree-item-btn" data-scope="datacenter" data-id="datacenter">${ico("datacenter", "ico-indigo")}<span>Datacenter</span></button>
+       ${treeKebab("datacenter", "datacenter")}
      </div>`,
   ];
 
   if (state.dcCollapsed) {
-    $("#server-tree").innerHTML = items.join("");
+    setHtmlKeepScroll($("#server-tree"), items.join(""));
     return;
   }
 
@@ -154,6 +168,7 @@ export function renderTree() {
       items.push(`<div class="tree-row tree-indent-1 ${isActive(nodeSc, nd.name) && state.tab !== "network" ? "active" : ""}">
         <button type="button" class="tree-caret" data-toggle-node="${esc(nd.name)}" aria-expanded="${!collapsed}" aria-label="Toggle ${esc(nd.name)}">${ico(collapsed ? "chevRight" : "chevDown", "ico-caret")}</button>
         <button type="button" class="tree-item-btn" data-scope="${nodeSc}" data-id="${esc(nd.name)}">${ico("node", nd.online ? "ico-ok" : "ico-muted")}<span>${esc(nd.name)}${nd.online ? "" : " (offline)"}</span></button>
+        ${treeKebab(nodeSc, nd.name)}
       </div>`);
       if (!collapsed) {
         const nVms = (nd.vms || []).filter((v) => matchGuest(v.id, v.name, v.tags));
@@ -166,9 +181,12 @@ export function renderTree() {
           const iconName = g.tpl ? "template" : (g.kind.endsWith("vm") ? "vm" : "ct");
           const iconCls = g.status === "running" ? "ico-ok" : "ico-muted";
           const stBadge = (g.status === "paused" || g.status === "hibernated") ? ` <span class="badge warn">${esc(g.status)}</span>` : "";
-          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(g.kind, g.scopeId) ? "active" : ""}" data-scope="${g.kind}" data-id="${esc(g.scopeId)}">
-            ${ico(iconName, iconCls)}<span>${g.numId} (${esc(g.name)})${stBadge}${renderTagPills(g.tags)}</span>
-          </button>`);
+          items.push(`<div class="tree-row tree-indent-2 ${isActive(g.kind, g.scopeId) ? "active" : ""}">
+            <button type="button" class="tree-item-btn" data-scope="${g.kind}" data-id="${esc(g.scopeId)}">
+              ${ico(iconName, iconCls)}<span>${g.numId} (${esc(g.name)})${stBadge}${renderTagPills(g.tags)}</span>
+            </button>
+            ${treeKebab(g.kind, g.scopeId)}
+          </div>`);
         }
         if (nd.online && (!q || `localnetwork ${nd.name}`.toLowerCase().includes(q))) {
           if (nd.isLocal) {
@@ -184,14 +202,17 @@ export function renderTree() {
         for (const p of nd.pools || []) {
           const stSc = nd.isLocal ? "storage" : "peerstorage";
           const stId = nd.isLocal ? p.id : `${nd.name}::${p.id}`;
-          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(stSc, stId) ? "active" : ""}" data-scope="${stSc}" data-id="${esc(stId)}">
-            ${ico("storage", "ico-muted")}${poolBar(nd, p)}<span>${esc(p.id)} (${esc(nd.name)})</span>
-          </button>`);
+          items.push(`<div class="tree-row tree-indent-2 ${isActive(stSc, stId) ? "active" : ""}">
+            <button type="button" class="tree-item-btn" data-scope="${stSc}" data-id="${esc(stId)}">
+              ${ico("storage", "ico-muted")}${poolBar(nd, p)}<span>${esc(p.id)} (${esc(nd.name)})</span>
+            </button>
+            ${stSc === "storage" ? treeKebab(stSc, stId) : ""}
+          </div>`);
         }
       }
     }
   }
-  $("#server-tree").innerHTML = items.join("");
+  setHtmlKeepScroll($("#server-tree"), items.join(""));
 }
 
 export function getContextTabs() {
@@ -396,7 +417,7 @@ export function renderContextNav() {
     : state.tab === item.key);
   const dataSub = (item) => (item.subKey ? ` data-sub-key="${item.subKey}" data-sub-val="${esc(item.subVal)}"` : "");
   $("#context-header").textContent = labels[state.scopeType] || "Menu";
-  $("#context-nav").innerHTML = tree
+  setHtmlKeepScroll($("#context-nav"), tree
     .map((item) => {
       if (!item.children || !item.children.length) {
         if (item.href) {
@@ -417,7 +438,7 @@ export function renderContextNav() {
         <button type="button" class="tree-caret" data-ctx-toggle="${esc(gKey)}" aria-expanded="${expanded}" aria-label="Toggle ${esc(item.label)}">${ico(expanded ? "chevDown" : "chevRight", "ico-caret")}</button>
       </div>${childHtml}`;
     })
-    .join("");
+    .join(""));
 }
 
 export function renderTasksDock() {
@@ -434,11 +455,11 @@ export function renderTasksDock() {
     const logs = list.slice(0, 20).map(
       (t) => `<tr><td>${formatTime(t.started_at)}</td><td>${esc(t.node || localHost)}</td><td>cero-daemon</td><td><code>${esc(t.action)}</code> on <code>${esc(t.target)}</code> -> ${esc(t.status)} ${esc(t.output || "")}</td></tr>`
     );
-    $("#dock-tasks-body").innerHTML = `
+    setHtmlKeepScroll($("#dock-tasks-body"), `
       <table>
         <thead><tr><th>Time</th><th>Node</th><th>Service</th><th>Log Message</th></tr></thead>
         <tbody>${logs.join("") || `<tr><td colspan="4" style="color:var(--text-muted);">Cluster log is empty.</td></tr>`}</tbody>
-      </table>`;
+      </table>`);
     return;
   }
   const rows = list.slice(0, 15).map(
@@ -452,11 +473,11 @@ export function renderTasksDock() {
       <td>${esc(t.output || "-")}</td>
     </tr>`
   );
-  $("#dock-tasks-body").innerHTML = `
+  setHtmlKeepScroll($("#dock-tasks-body"), `
     <table>
       <thead><tr><th>Time</th><th>Node</th><th>Description</th><th>Target</th><th>Status</th><th>Message</th></tr></thead>
       <tbody>${rows.join("") || `<tr><td colspan="6" style="color:var(--text-muted);">No tasks recorded yet.</td></tr>`}</tbody>
-    </table>`;
+    </table>`);
 }
 
 export function initSplitters() {
