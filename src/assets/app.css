@@ -358,9 +358,13 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
 .btn-split > button:first-child { border-radius: 5px 0 0 5px; }
 .btn-menu { position: relative; display: inline-flex; }
 .btn-menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; }
-.btn-split > .btn-menu > summary { border-left: 1px solid rgba(255,255,255,0.25); border-radius: 0 5px 5px 0; padding: 0 7px; }
+.btn-split > .btn-menu > summary { border-left: 1px solid rgba(255,255,255,0.28); border-radius: 0 5px 5px 0; padding: 0 7px; }
+.btn-split > .btn-menu > summary.btn-secondary { border-left-color: var(--border-control); margin-left: -1px; }
 .btn-menu > summary::-webkit-details-marker { display: none; }
+.btn-menu-more { gap: 5px; }
 .btn-menu-pop { position: absolute; top: calc(100% + 4px); right: 0; min-width: 155px; background: var(--surface); border: 1px solid var(--border); border-radius: 5px; box-shadow: 0 6px 18px rgba(0,0,0,0.16); padding: 4px; z-index: 80; }
+.btn-menu-pop .ctx-menu-item { justify-content: flex-start; white-space: nowrap; }
+.ctx-menu-note { display: flex; align-items: center; gap: 6px; padding: 6px 10px; font-size: 0.8rem; color: var(--text-muted); white-space: nowrap; }
 
 /* Right Main Workspace */
 .pve-main-pane {
@@ -666,6 +670,7 @@ tr[data-task-view]:hover td { background: var(--surface-alt); }
   .tree-item.tree-indent-1 { padding-left: 58px; }
   .tree-item.tree-indent-2 { padding-left: 73px; }
   .btn, .btn-primary, .btn-secondary, .btn-danger, .btn-sm, .btn-xs, .ctx-menu-item, summary.btn-xs { min-height: 44px; padding: 0 12px; }
+  .btn-menu-caret { min-width: 36px; justify-content: center; }
   .icon-btn { min-width: 44px; min-height: 44px; }
 }
 

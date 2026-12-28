@@ -8,21 +8,50 @@ export function renderCtView(t, host, toolbar) {
     const ct = state.containers.find((c) => c.name === state.scopeId);
     heading = `CT ${ct?.ctid || 100} (${state.scopeId}) - ${formatTabTitle(state.tab)}`;
     if (ct) {
+      const isAuditor = (state.currentRole || "Administrator") === "PVEAuditor";
+      const caretSvg = `<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>`;
       toolbar.innerHTML = ct.state === "running"
-        ? `<button type="button" class="btn-secondary btn-sm" id="open-ct-console-btn">Console</button>
-           <button type="button" class="btn-secondary btn-sm" data-popout-shell="lxc:${esc(ct.name)}">Pop-out Console</button>
-           <button type="button" class="btn-secondary btn-sm" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
-           <button type="button" class="btn-secondary btn-sm" data-ct-act="reboot" data-ct-name="${esc(ct.name)}">Reboot</button>
-           <button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(ct.name)}">Migrate</button>
-           <button type="button" class="btn-danger btn-sm" data-ct-act="stop" data-ct-name="${esc(ct.name)}">Shutdown</button>
-           <button type="button" class="btn-danger btn-sm" data-ct-act="kill" data-ct-name="${esc(ct.name)}">Stop</button>`
-        : `${ct.is_template ? "" : `<button type="button" class="btn-primary btn-sm" data-ct-act="start" data-ct-name="${esc(ct.name)}">Start</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
-           <button type="button" class="btn-secondary btn-sm" data-ct-clone="${esc(ct.name)}">Clone</button>
-           <button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(ct.name)}">Migrate</button>
-           ${ct.is_template ? `<span class="status-tag status-running">Template</span>` : `<button type="button" class="btn-secondary btn-sm" data-ct-tpl="${esc(ct.name)}">Convert to Template</button>`}
+        ? `${!isAuditor ? `<button type="button" class="btn-secondary btn-sm" data-ct-act="reboot" data-ct-name="${esc(ct.name)}">Reboot</button>
+           <span class="btn-split">
+             <button type="button" class="btn-danger btn-sm" data-ct-act="stop" data-ct-name="${esc(ct.name)}">Shutdown</button>
+             <details class="btn-menu">
+               <summary class="btn-danger btn-sm btn-menu-caret" aria-label="Power options">${caretSvg}</summary>
+               <div class="btn-menu-pop" role="menu">
+                 <button type="button" class="ctx-menu-item danger" role="menuitem" data-ct-act="kill" data-ct-name="${esc(ct.name)}">Stop</button>
+               </div>
+             </details>
+           </span>
+           <button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(ct.name)}">Migrate</button>` : ""}
+           <span class="btn-split">
+             <button type="button" class="btn-primary btn-sm" id="open-ct-console-btn">Console</button>
+             <details class="btn-menu">
+               <summary class="btn-primary btn-sm btn-menu-caret" aria-label="Console options">${caretSvg}</summary>
+               <div class="btn-menu-pop" role="menu">
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-popout-shell="lxc:${esc(ct.name)}">Pop-out Console</button>
+               </div>
+             </details>
+           </span>
+           ${!isAuditor ? `<details class="btn-menu">
+             <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
+             <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
+               ${ct.protection ? `<div class="ctx-menu-sep" role="separator"></div><div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : ""}
+             </div>
+           </details>` : ""}`
+        : `${!isAuditor && !ct.is_template ? `<button type="button" class="btn-primary btn-sm" data-ct-act="start" data-ct-name="${esc(ct.name)}">Start</button>` : ""}
+           ${!isAuditor ? `<button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(ct.name)}">Migrate</button>` : ""}
            <button type="button" class="btn-secondary btn-sm" id="open-ct-console-btn">Console</button>
-           ${ct.protection ? `<span class="tag-pill" title="Protected against removal">${ico("lock", "ico-sm")} Protected</span>` : `<button type="button" class="btn-danger btn-sm" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`}`;
+           ${ct.is_template ? `<span class="status-tag status-running">Template</span>` : ""}
+           ${!isAuditor ? `<details class="btn-menu">
+             <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
+             <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-ct-clone="${esc(ct.name)}">Clone</button>
+               ${ct.is_template ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-ct-tpl="${esc(ct.name)}">Convert to Template</button>`}
+               <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="ct|${esc(ct.name)}">Tags</button>
+               <div class="ctx-menu-sep" role="separator"></div>
+               ${ct.protection ? `<div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : `<button type="button" class="ctx-menu-item danger" role="menuitem" data-ct-act="destroy" data-ct-name="${esc(ct.name)}">Remove</button>`}
+             </div>
+           </details>` : ""}`;
     }
     if (state.tab === "shell") {
       html = renderShellPane(`lxc:${state.scopeId}`);

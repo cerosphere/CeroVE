@@ -718,6 +718,8 @@ const I18N_ID = {
   "Performance Graphs": "Grafik Performa",
   "Pop-out": "Pisahkan",
   "Pop-out Console": "Konsol Terpisah",
+  "More": "Lainnya",
+  "Protected": "Dilindungi",
   "Private Key (PEM)": "Kunci Privat (PEM)",
   "Upload Custom Certificate": "Unggah Sertifikat Kustom",
   "Download from URL": "Unduh dari URL",

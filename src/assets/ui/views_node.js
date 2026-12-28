@@ -510,15 +510,25 @@ export function renderPeerView(t, host, toolbar) {
       const running = (obj?.status || obj?.state) === "running";
       const base = isVm ? `/api/v1/vms/${pId}` : `/api/v1/containers/${encodeURIComponent(pId)}`;
       heading = `${isVm ? `VM ${pId}` : `CT ${obj?.ctid || 100} (${pId})`} on '${pNode}' - ${formatTabTitle(state.tab)}`;
+      const caretSvg = `<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>`;
+      const isAuditor = (state.currentRole || "Administrator") === "PVEAuditor";
       toolbar.innerHTML = running
-        ? `${isVm ? `<button type="button" class="btn-primary btn-sm" data-vm-vnc="${pId}" data-vm-name="${esc(obj?.name || pId)}" data-vm-node="${esc(pNode)}">Console</button>` : `<button type="button" class="btn-primary btn-sm" data-peer-shell="${esc(pNode)}:lxc:${esc(pId)}">Console</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "reset" : "reboot"}">${isVm ? "Reset" : "Reboot"}</button>
-           ${isVm ? `<button type="button" class="btn-secondary btn-sm" data-vm-migrate="${pId}" data-vm-online="1" data-source-node="${esc(pNode)}">Migrate</button>` : `<button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(pId)}" data-source-node="${esc(pNode)}">Migrate</button>`}
-           <button type="button" class="btn-danger btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "shutdown" : "stop"}">Shutdown</button>
-           <button type="button" class="btn-danger btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "stop" : "kill"}">Stop</button>`
-        : `<button type="button" class="btn-primary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/start">Start</button>
+        ? `${!isAuditor ? `<span class="btn-split">
+             <button type="button" class="btn-danger btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "shutdown" : "stop"}">Shutdown</button>
+             <details class="btn-menu">
+               <summary class="btn-danger btn-sm btn-menu-caret" aria-label="Power options">${caretSvg}</summary>
+               <div class="btn-menu-pop" role="menu">
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "reset" : "reboot"}">${isVm ? "Reset" : "Reboot"}</button>
+                 <div class="ctx-menu-sep" role="separator"></div>
+                 <button type="button" class="ctx-menu-item danger" role="menuitem" data-peer-node="${esc(pNode)}" data-peer-path="${base}/${isVm ? "stop" : "kill"}">Stop</button>
+               </div>
+             </details>
+           </span>
+           ${isVm ? `<button type="button" class="btn-secondary btn-sm" data-vm-migrate="${pId}" data-vm-online="1" data-source-node="${esc(pNode)}">Migrate</button>` : `<button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(pId)}" data-source-node="${esc(pNode)}">Migrate</button>`}` : ""}
+           ${isVm ? `<button type="button" class="btn-primary btn-sm" data-vm-vnc="${pId}" data-vm-name="${esc(obj?.name || pId)}" data-vm-node="${esc(pNode)}">Console</button>` : `<button type="button" class="btn-primary btn-sm" data-peer-shell="${esc(pNode)}:lxc:${esc(pId)}">Console</button>`}`
+        : `${!isAuditor ? `<button type="button" class="btn-primary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/start">Start</button>
            ${isVm ? `<button type="button" class="btn-secondary btn-sm" data-vm-migrate="${pId}" data-vm-online="0" data-source-node="${esc(pNode)}">Migrate</button>` : `<button type="button" class="btn-secondary btn-sm" data-ct-migrate="${esc(pId)}" data-source-node="${esc(pNode)}">Migrate</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/backup">Backup</button>`;
+           <button type="button" class="btn-secondary btn-sm" data-peer-node="${esc(pNode)}" data-peer-path="${base}/backup">Backup</button>` : ""}`;
       if (state.tab === "shell" && !isVm) {
         html = renderShellPane(`peer:${pNode}:lxc:${pId}`);
       } else if (state.tab === "console" && isVm) {

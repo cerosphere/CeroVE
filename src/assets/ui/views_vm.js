@@ -19,31 +19,55 @@ export function renderVmView(t, host, toolbar) {
       const isRunning = vm.status === "running";
       const isPaused = vm.status === "paused";
       const isHibernated = vm.status === "hibernated";
+      const isAuditor = (state.currentRole || "Administrator") === "PVEAuditor";
+      const caretSvg = `<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>`;
       toolbar.innerHTML = (isRunning || isPaused)
-        ? `<span class="btn-split">
-             <button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+        ? `${isPaused && !isAuditor ? `<button type="button" class="btn-primary btn-sm" data-vm-act="resume" data-vm-id="${vm.id}">Resume</button>` : ""}
+           ${!isAuditor ? `<span class="btn-split">
+             <button type="button" class="btn-danger btn-sm" data-vm-act="shutdown" data-vm-id="${vm.id}">Shutdown</button>
              <details class="btn-menu">
-               <summary class="btn-primary btn-sm btn-menu-caret" aria-label="Console options">▾</summary>
-               <div class="btn-menu-pop">
-                 <button type="button" class="ctx-menu-item" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">noVNC</button>
-                 <button type="button" class="ctx-menu-item" data-vm-serial="${vm.id}">xterm.js (Serial0)</button>
-                 <button type="button" class="ctx-menu-item" data-popout-vnc="${vm.id}">Pop-out noVNC</button>
+               <summary class="btn-danger btn-sm btn-menu-caret" aria-label="Power options">${caretSvg}</summary>
+               <div class="btn-menu-pop" role="menu">
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-act="reset" data-vm-id="${vm.id}">Reset</button>
+                 ${isPaused ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-vm-act="pause" data-vm-id="${vm.id}">Pause</button>`}
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-act="hibernate" data-vm-id="${vm.id}">Hibernate</button>
+                 <div class="ctx-menu-sep" role="separator"></div>
+                 <button type="button" class="ctx-menu-item danger" role="menuitem" data-vm-act="stop" data-vm-id="${vm.id}">Stop</button>
                </div>
              </details>
            </span>
-           <button type="button" class="btn-secondary btn-sm" data-edit-tags="vm|${vm.id}">Tags</button>
-           ${isPaused ? `<button type="button" class="btn-primary btn-sm" data-vm-act="resume" data-vm-id="${vm.id}">Resume</button>` : `<button type="button" class="btn-secondary btn-sm" data-vm-act="pause" data-vm-id="${vm.id}">Pause</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-vm-act="reset" data-vm-id="${vm.id}">Reset</button>
-           <button type="button" class="btn-secondary btn-sm" data-vm-act="hibernate" data-vm-id="${vm.id}">Hibernate</button>
-           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="1">Migrate</button>
-           <button type="button" class="btn-danger btn-sm" data-vm-act="shutdown" data-vm-id="${vm.id}">Shutdown</button>
-           <button type="button" class="btn-danger btn-sm" data-vm-act="stop" data-vm-id="${vm.id}">Stop</button>`
-        : `${vm.is_template ? "" : `<button type="button" class="btn-primary btn-sm" data-vm-act="start" data-vm-id="${vm.id}">${isHibernated ? "Resume" : "Start"}</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-edit-tags="vm|${vm.id}">Tags</button>
-           <button type="button" class="btn-secondary btn-sm" data-vm-clone="${vm.id}">Clone</button>
-           ${vm.is_template ? `<span class="status-tag status-running">Template</span>` : `<button type="button" class="btn-secondary btn-sm" data-vm-tpl="${vm.id}">Convert to Template</button>`}
-           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="0">Migrate</button>
-           ${vm.protection ? `<span class="tag-pill" title="Protected against removal">${ico("lock", "ico-sm")} Protected</span>` : `<button type="button" class="btn-danger btn-sm" data-vm-del="${vm.id}">Remove</button>`}`;
+           <button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="1">Migrate</button>` : ""}
+           <span class="btn-split">
+             <button type="button" class="btn-primary btn-sm" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">Console</button>
+             <details class="btn-menu">
+               <summary class="btn-primary btn-sm btn-menu-caret" aria-label="Console options">${caretSvg}</summary>
+               <div class="btn-menu-pop" role="menu">
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-vnc="${vm.id}" data-vm-name="${esc(vm.name)}">noVNC</button>
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-vm-serial="${vm.id}">xterm.js (Serial0)</button>
+                 <button type="button" class="ctx-menu-item" role="menuitem" data-popout-vnc="${vm.id}">Pop-out noVNC</button>
+               </div>
+             </details>
+           </span>
+           ${!isAuditor ? `<details class="btn-menu">
+             <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
+             <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
+               ${vm.protection ? `<div class="ctx-menu-sep" role="separator"></div><div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : ""}
+             </div>
+           </details>` : ""}`
+        : `${!isAuditor && !vm.is_template ? `<button type="button" class="btn-primary btn-sm" data-vm-act="start" data-vm-id="${vm.id}">${isHibernated ? "Resume" : "Start"}</button>` : ""}
+           ${!isAuditor ? `<button type="button" class="btn-secondary btn-sm" data-vm-migrate="${vm.id}" data-vm-online="0">Migrate</button>` : ""}
+           ${vm.is_template ? `<span class="status-tag status-running">Template</span>` : ""}
+           ${!isAuditor ? `<details class="btn-menu">
+             <summary class="btn-secondary btn-sm btn-menu-more" aria-haspopup="menu">More ${caretSvg}</summary>
+             <div class="btn-menu-pop" role="menu">
+               <button type="button" class="ctx-menu-item" role="menuitem" data-vm-clone="${vm.id}">Clone</button>
+               ${vm.is_template ? "" : `<button type="button" class="ctx-menu-item" role="menuitem" data-vm-tpl="${vm.id}">Convert to Template</button>`}
+               <button type="button" class="ctx-menu-item" role="menuitem" data-edit-tags="vm|${vm.id}">Tags</button>
+               <div class="ctx-menu-sep" role="separator"></div>
+               ${vm.protection ? `<div class="ctx-menu-note">${ico("lock", "ico-sm")} Protected</div>` : `<button type="button" class="ctx-menu-item danger" role="menuitem" data-vm-del="${vm.id}">Remove</button>`}
+             </div>
+           </details>` : ""}`;
 
       if (state.tab === "summary") {
         const vmStore = vm.storage || "local";

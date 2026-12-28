@@ -807,14 +807,18 @@ function renderMain() {
   const t = state.telemetry;
   const host = t?.hostname || "cerove";
   const toolbar = $("#main-toolbar-actions");
-  toolbar.innerHTML = "";
+  const nextTb = document.createElement("div");
   let res;
-  if (state.scopeType === "datacenter") res = renderDatacenterView(t, host, toolbar);
-  else if (state.scopeType === "node" || state.scopeType === "localnet") res = renderNodeView(t, host, toolbar);
-  else if (state.scopeType === "vm") res = renderVmView(t, host, toolbar);
-  else if (state.scopeType === "ct") res = renderCtView(t, host, toolbar);
-  else if (state.scopeType === "peernode" || state.scopeType === "peervm" || state.scopeType === "peerct") res = renderPeerView(t, host, toolbar);
-  else res = renderStorageView(t, host, toolbar);
+  if (state.scopeType === "datacenter") res = renderDatacenterView(t, host, nextTb);
+  else if (state.scopeType === "node" || state.scopeType === "localnet") res = renderNodeView(t, host, nextTb);
+  else if (state.scopeType === "vm") res = renderVmView(t, host, nextTb);
+  else if (state.scopeType === "ct") res = renderCtView(t, host, nextTb);
+  else if (state.scopeType === "peernode" || state.scopeType === "peervm" || state.scopeType === "peerct") res = renderPeerView(t, host, nextTb);
+  else res = renderStorageView(t, host, nextTb);
+  if (nextTb.innerHTML !== toolbar.dataset.lastHtml && !toolbar.querySelector("details.btn-menu[open]")) {
+    toolbar.innerHTML = nextTb.innerHTML;
+    toolbar.dataset.lastHtml = nextTb.innerHTML;
+  }
   const { html, heading } = res;
 
   const mainEl = $("#main-content");
@@ -1191,8 +1195,12 @@ function bindEvents() {
     if (e.key === "Escape") {
       if ($("#vnc-modal")?.open && getActiveRfb()) return;
       clearActiveRfb();
-      const um = $("#user-menu");
-      if (um?.open) { um.open = false; $("#user-menu-btn")?.focus(); }
+      const openMenus = [...document.querySelectorAll("details.btn-menu[open]")];
+      if (openMenus.length) {
+        const last = openMenus[openMenus.length - 1];
+        openMenus.forEach((d) => { d.open = false; });
+        last.querySelector("summary")?.focus();
+      }
       const pop = $("#global-search-popover");
       if (pop) pop.hidden = true;
       const menu = $("#tree-ctx-menu");
@@ -1577,10 +1585,9 @@ function bindEvents() {
     }
     const ctxMenu = $("#tree-ctx-menu");
     if (ctxMenu && !ctxMenu.hidden) ctxMenu.hidden = true;
-    const um = $("#user-menu");
-    if (um?.open && (!e.target.closest("#user-menu") || e.target.closest("#user-menu .ctx-menu-item"))) {
-      um.open = false;
-    }
+    document.querySelectorAll("details.btn-menu[open]").forEach((d) => {
+      if (!d.contains(e.target) || e.target.closest(".ctx-menu-item")) d.open = false;
+    });
     const searchPop = $("#global-search-popover");
     if (searchPop && !searchPop.hidden && !e.target.closest(".pve-search")) {
       searchPop.hidden = true;
