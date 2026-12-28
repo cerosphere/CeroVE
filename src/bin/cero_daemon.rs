@@ -13,7 +13,10 @@ use axum::{
         DefaultBodyLimit, Multipart, Path, Query, State,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse,
+    },
     routing::{delete, get, post, put},
     Json, Router,
 };
@@ -653,7 +656,9 @@ async fn main() {
         .route("/api/v1/network/revert", post(api_revert_network))
         .route("/api/v1/network/{name}", put(api_update_interface).delete(api_delete_interface))
         .route("/api/v1/tasks", get(api_list_tasks))
+        .route("/api/v1/events", get(api_events_stream))
         .route("/api/v1/tasks/{id}", get(api_task_detail))
+        .route("/api/v1/tasks/{id}/stream", get(api_task_stream))
         .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
         .route("/api/v1/cluster", get(api_get_cluster))
         .route("/api/v1/cluster/status", get(api_cluster_status))
@@ -1967,6 +1972,108 @@ async fn api_list_tasks(
 ) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": filter_tasks(state.tasks.list().await, &q) })).into_response()
+}
+
+fn sse_no_buffer_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
+    h
+}
+
+async fn api_events_stream(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    let rx = state.tasks.subscribe();
+    let ev_stream = stream::unfold((rx, false), |(mut rx, sent_ready)| async move {
+        if !sent_ready {
+            let ev = Event::default().event("ready").data("{\"ok\":true}");
+            return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, true)));
+        }
+        loop {
+            match rx.recv().await {
+                Ok(raw) => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
+                    let ev_name = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("event"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("message")
+                        .to_string();
+                    let data = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("data"))
+                        .map(|v| v.to_string())
+                        .unwrap_or(raw);
+                    let ev = Event::default().event(ev_name).data(data);
+                    return Some((Ok(ev), (rx, true)));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    let sse = Sse::new(ev_stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping"));
+    (sse_no_buffer_headers(), sse).into_response()
+}
+
+async fn api_task_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await {
+        return e.into_response();
+    }
+    // Subscribe before snapshot so log lines written during lookup are not missed.
+    let rx = state.tasks.subscribe();
+    let Some((entry, lines)) = state.tasks.get_detail(&id).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Task not found" }))).into_response();
+    };
+    let done_initially = entry.status != "running";
+    let snap = json!({ "data": entry, "log": lines }).to_string();
+    let target_id = id.clone();
+    let ev_stream = stream::unfold((rx, Some(snap), done_initially), move |(mut rx, init, done)| {
+        let tid = target_id.clone();
+        async move {
+            if let Some(s) = init {
+                let ev = Event::default().event("snapshot").data(s);
+                return Some((Ok::<Event, std::convert::Infallible>(ev), (rx, None, done)));
+            }
+            if done {
+                return None;
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(raw) => {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { continue; };
+                        let ev_id = v.pointer("/data/id").and_then(|x| x.as_str()).unwrap_or("");
+                        if ev_id != tid {
+                            continue;
+                        }
+                        let name = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                        if name == "task-log" {
+                            let line = v.pointer("/data/line").and_then(|x| x.as_str()).unwrap_or("");
+                            let ev = Event::default().event("log").data(json!({ "line": line }).to_string());
+                            return Some((Ok(ev), (rx, None, false)));
+                        }
+                        if name == "task" {
+                            let st = v.pointer("/data/status").and_then(|x| x.as_str()).unwrap_or("running");
+                            let ev = Event::default().event("status").data(v["data"].to_string());
+                            return Some((Ok(ev), (rx, None, st != "running")));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+    let sse = Sse::new(ev_stream)
+        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)).text("ping"));
+    (sse_no_buffer_headers(), sse).into_response()
 }
 
 async fn serve_static_dir_asset(base_dir: &str, path: &str, missing_msg: &str) -> axum::response::Response {

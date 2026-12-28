@@ -616,6 +616,7 @@ async function finishTfaLogin(res) {
   if (res.role) state.currentRole = res.role;
   state.authed = true;
   api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
+  connectEventStream();
   renderAuth();
   await refreshAll();
   maybeEnterPopoutMode();
@@ -880,8 +881,52 @@ function renderMain() {
 }
 
 
+function closeTaskStream() {
+  if (state.taskStream) {
+    try { state.taskStream.close(); } catch {}
+    state.taskStream = null;
+  }
+}
+
+function closeEventStream() {
+  if (state.eventStream) {
+    try { state.eventStream.close(); } catch {}
+    state.eventStream = null;
+  }
+  if (state._sseRefreshTimer) {
+    clearTimeout(state._sseRefreshTimer);
+    state._sseRefreshTimer = null;
+  }
+  state.sseConnected = false;
+}
+
+function connectEventStream() {
+  if (!state.authed || typeof EventSource === "undefined" || state.eventStream) return;
+  try {
+    const es = new EventSource("/api/v1/events");
+    state.eventStream = es;
+    es.addEventListener("ready", () => { state.sseConnected = true; });
+    es.addEventListener("task", () => {
+      if (!state.authed || document.hidden || state.uploading) return;
+      if (state._sseRefreshTimer) clearTimeout(state._sseRefreshTimer);
+      state._sseRefreshTimer = setTimeout(() => {
+        state._sseRefreshTimer = null;
+        if (state.authed && !state.openDrawer && !document.querySelector("dialog[open]")) {
+          refreshAll(true);
+        } else if (state.authed) {
+          api("/tasks").then((r) => { state.tasks = r.data || []; renderTasksDock(); }).catch(() => {});
+        }
+      }, 250);
+    });
+    es.onerror = () => { state.sseConnected = false; };
+  } catch {
+    state.sseConnected = false;
+  }
+}
+
 async function openTaskViewer(taskId, taskNode = "") {
   if (state.taskPollTimer) { clearTimeout(state.taskPollTimer); state.taskPollTimer = null; }
+  closeTaskStream();
   const localHost = state.telemetry?.hostname || "cerove";
   const effectiveNode = taskNode || state.activeTaskNode || "";
   const isPeerTask = effectiveNode && effectiveNode !== localHost;
@@ -938,7 +983,36 @@ async function openTaskViewer(taskId, taskNode = "") {
         if (logBox) logBox.scrollTop = wasAtBottom ? logBox.scrollHeight : prevTop;
       }
       if (tk.status === "running" && modal.open && state.activeTaskId === taskId) {
-        state.taskPollTimer = setTimeout(renderTaskBody, 1500);
+        if (!isPeerTask && typeof EventSource !== "undefined" && (state.taskViewerTab || "output") === "output") {
+          const es = new EventSource(`/api/v1/tasks/${encodeURIComponent(taskId)}/stream`);
+          state.taskStream = es;
+          es.addEventListener("log", (ev) => {
+            if (!modal.open || state.activeTaskId !== taskId) { closeTaskStream(); return; }
+            try {
+              const { line } = JSON.parse(ev.data || "{}");
+              if (!line) return;
+              state.taskLogText = state.taskLogText ? `${state.taskLogText}\n${line}` : line;
+              const box = body.querySelector('[data-scroll-key="tv-log"]');
+              if (box) {
+                const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+                box.textContent = state.taskLogText;
+                if (stick) box.scrollTop = box.scrollHeight;
+              }
+            } catch {}
+          });
+          es.addEventListener("status", () => {
+            closeTaskStream();
+            if (modal.open && state.activeTaskId === taskId) renderTaskBody();
+          });
+          es.onerror = () => {
+            closeTaskStream();
+            if (modal.open && state.activeTaskId === taskId && !state.taskPollTimer) {
+              state.taskPollTimer = setTimeout(renderTaskBody, 1500);
+            }
+          };
+        } else {
+          state.taskPollTimer = setTimeout(renderTaskBody, 1500);
+        }
       } else {
         state.taskPollTimer = null;
       }
@@ -1074,6 +1148,7 @@ function bindEvents() {
       if (loginRes.role) state.currentRole = loginRes.role;
       state.authed = true;
       api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
+      connectEventStream();
       renderAuth();
       await refreshAll();
       maybeEnterPopoutMode();
@@ -1100,6 +1175,8 @@ function bindEvents() {
     try { sessionStorage.removeItem("cero-cluster-peers"); } catch {}
     const nEl = $("#login-notice");
     if (nEl) { nEl.textContent = notice; nEl.hidden = !notice; }
+    closeTaskStream();
+    closeEventStream();
     closeActiveConsoles();
     renderAuth();
   };
@@ -2053,6 +2130,10 @@ async function boot() {
   $("#clm-storage")?.addEventListener("change", updateCloneSpaceWarn);
   $("#clm-linked")?.addEventListener("change", updateCloneSpaceWarn);
   $("#mgm-target")?.addEventListener("change", updateMigrateSpaceWarn);
+  $("#task-viewer-modal")?.addEventListener("close", () => {
+    closeTaskStream();
+    if (state.taskPollTimer) { clearTimeout(state.taskPollTimer); state.taskPollTimer = null; }
+  });
   bindEvents();
   initSplitters();
   loadUiPrefs();
@@ -2081,6 +2162,7 @@ async function boot() {
   await refreshAll();
   if (state.authed) {
     api("/auth/me").then((me) => { state.currentExternal = Boolean(me.external); renderAuth(); }).catch(() => {});
+    connectEventStream();
   }
   if (maybeEnterPopoutMode()) return;
   if (state.authed) autoConnectTabConsole();
