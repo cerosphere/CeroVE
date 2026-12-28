@@ -1475,10 +1475,91 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             }
         }
     }
+    let lvm_ref = crate::lxc::read_ct_lvm_marker(&clean);
+    if lvm_ref.is_none() {
+        if let Some(ref c) = ct_info {
+            if !c.rootfs_path.ends_with(".raw")
+                && crate::lxc::zfs_dataset_for_mountpoint(&c.rootfs_path).is_some()
+            {
+                return Err("ZFS CT migration is not supported yet; move rootfs to dir/raw storage first".into());
+            }
+        }
+    }
+    let lvm_size_mb = if let Some(ref lvm) = lvm_ref {
+        let src_dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let (sz_b, _) = crate::lxc::query_lvm_lv_bytes_pct(&src_dev)
+            .ok_or_else(|| format!("Source LVM volume '{src_dev}' not found"))?;
+        let pool_spec = format!("{}/{}", lvm.vg, lvm.thin);
+        let check = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvs --noheadings --nosuffix -o data_percent '{pool_spec}'"),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote lvmthin check failed: {e}"))?;
+        if !check.status.success() {
+            return Err(format!("Target node '{target_node}' does not have LVM-Thin pool '{pool_spec}'"));
+        }
+        let pct = String::from_utf8_lossy(&check.stdout).trim().parse::<f64>().unwrap_or(0.0);
+        if pct >= 98.0 {
+            return Err(format!("Target LVM-Thin pool '{pool_spec}' on '{target_node}' is {pct:.1}% full"));
+        }
+        Some(sz_b.div_ceil(1024 * 1024).max(16))
+    } else {
+        None
+    };
     let _ = tokio::process::Command::new("lxc-stop")
         .args(["-n", &clean, "-t", "10"])
         .status()
         .await;
+    if let (Some(ref lvm), Some(sz_mb)) = (&lvm_ref, lvm_size_mb) {
+        let dev = format!("/dev/{}/{}", lvm.vg, lvm.lv);
+        let pool_spec = format!("{}/{}", lvm.vg, lvm.thin);
+        let cr = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "StrictHostKeyChecking=accept-new",
+                &format!("root@{host}"),
+                &format!("lvremove -f '{dev}' >/dev/null 2>&1 || true; lvcreate -V {sz_mb}M -T '{pool_spec}' -n '{}'", lvm.lv),
+            ])
+            .output()
+            .await
+            .map_err(|e| format!("Remote lvcreate failed: {e}"))?;
+        if !cr.status.success() {
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(format!("Remote lvcreate failed: {}", String::from_utf8_lossy(&cr.stderr).trim()));
+        }
+        let stream_cmd = format!(
+            "set -o pipefail; dd if='{dev}' bs=4M status=none | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | dd of='{dev}' bs=4M conv=sparse status=none && sync\""
+        );
+        let st = tokio::process::Command::new("bash")
+            .args(["-c", &stream_cmd])
+            .output()
+            .await
+            .map_err(|e| format!("lvmthin stream failed: {e}"))?;
+        if !st.status.success() {
+            let _ = tokio::process::Command::new("ssh")
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    &format!("root@{host}"),
+                    &format!("lvremove -f '{dev}' >/dev/null 2>&1 || true"),
+                ])
+                .status()
+                .await;
+            if was_running {
+                let _ = crate::lxc::container_action(&clean, "start");
+            }
+            return Err(format!("lvmthin transfer failed: {}", String::from_utf8_lossy(&st.stderr).trim()));
+        }
+    }
     let sync = tokio::process::Command::new("rsync")
         .args([
             "-aHAX",
@@ -1596,7 +1677,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
         }
     }
-    Ok(format!("CT '{clean}' ({} volume(s)) migrated to {target_node} ({host})", raw_vols.len() + 1))
+    Ok(format!("CT '{clean}' ({} volume(s)) migrated to {target_node} ({host})", raw_vols.len() + usize::from(lvm_ref.is_some()) + 1))
 }
 
 fn extract_host(endpoint: &str) -> String {

@@ -460,14 +460,25 @@ export async function handleGuestClick(e, ctx) {
     if (vmClone) {
       const id = vmClone.dataset.vmClone;
       const vm = state.vms.find((v) => String(v.id) === String(id));
+      if (!state.clusterPeers?.length) await api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {});
+      const localHost = state.telemetry?.hostname || "cerove";
+      const allNodes = [{ name: localHost, online: true }, ...(state.clusterPeers || []).filter((p) => p.name !== localHost)];
       const pools = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
       if ($("#clm-title")) $("#clm-title").textContent = `Clone VM ${id}`;
       if ($("#clm-kind")) $("#clm-kind").value = "vm";
       if ($("#clm-source")) $("#clm-source").value = id;
       if ($("#clm-tid")) $("#clm-tid").value = "";
       if ($("#clm-name")) $("#clm-name").value = `vm-${id}-clone`;
+      if ($("#clm-node")) {
+        $("#clm-node").innerHTML = allNodes.map((n) => `<option value="${esc(n.name)}">${esc(n.name)}${n.name === localHost ? " (local)" : (n.online ? " (Online)" : " (Offline)")}</option>`).join("");
+        $("#clm-node").onchange = () => {
+          const isRem = $("#clm-node").value !== localHost;
+          if ($("#clm-linked")) { if (isRem) $("#clm-linked").value = "0"; $("#clm-linked").disabled = isRem; }
+          updateCloneSpaceWarn();
+        };
+      }
       if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = !vm?.is_template;
-      if ($("#clm-linked")) $("#clm-linked").value = "0";
+      if ($("#clm-linked")) { $("#clm-linked").value = "0"; $("#clm-linked").disabled = false; }
       if ($("#clm-storage")) $("#clm-storage").innerHTML = [`<option value="">Same as source</option>`, ...pools.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} (${esc(p.kind)})</option>`)].join("");
       updateCloneSpaceWarn();
       $("#clone-modal")?.showModal();
@@ -504,14 +515,25 @@ export async function handleGuestClick(e, ctx) {
     if (ctClone) {
       const name = ctClone.dataset.ctClone;
       const ct = state.containers.find((c) => c.name === name);
+      if (!state.clusterPeers?.length) await api("/cluster/peers").then((r) => { state.clusterPeers = r.data || []; }).catch(() => {});
+      const localHost = state.telemetry?.hostname || "cerove";
+      const allNodes = [{ name: localHost, online: true }, ...(state.clusterPeers || []).filter((p) => p.name !== localHost)];
       const pools = state.pools.length ? state.pools : [{ id: "local", kind: "dir" }];
       if ($("#clm-title")) $("#clm-title").textContent = `Clone CT '${name}'`;
       if ($("#clm-kind")) $("#clm-kind").value = "ct";
       if ($("#clm-source")) $("#clm-source").value = name;
       if ($("#clm-tid")) $("#clm-tid").value = "";
       if ($("#clm-name")) $("#clm-name").value = `${name}-clone`;
+      if ($("#clm-node")) {
+        $("#clm-node").innerHTML = allNodes.map((n) => `<option value="${esc(n.name)}">${esc(n.name)}${n.name === localHost ? " (local)" : (n.online ? " (Online)" : " (Offline)")}</option>`).join("");
+        $("#clm-node").onchange = () => {
+          const isRem = $("#clm-node").value !== localHost;
+          if ($("#clm-linked")) { if (isRem) $("#clm-linked").value = "0"; $("#clm-linked").disabled = isRem; }
+          updateCloneSpaceWarn();
+        };
+      }
       if ($("#clm-mode-wrap")) $("#clm-mode-wrap").hidden = !ct?.is_template;
-      if ($("#clm-linked")) $("#clm-linked").value = "0";
+      if ($("#clm-linked")) { $("#clm-linked").value = "0"; $("#clm-linked").disabled = false; }
       if ($("#clm-storage")) $("#clm-storage").innerHTML = [`<option value="">Same / local</option>`, ...pools.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} (${esc(p.kind)})</option>`)].join("");
       updateCloneSpaceWarn();
       $("#clone-modal")?.showModal();
@@ -1138,31 +1160,34 @@ export async function handleGuestSubmit(e, formId, ctx) {
       const src = String(fd.get("source_id"));
       const tid = String(fd.get("target_id") || "").trim();
       const st = String(fd.get("target_storage") || "").trim();
+      const tnode = String(fd.get("target_node") || "").trim();
+      const localHost = state.telemetry?.hostname || "cerove";
+      const remoteNode = tnode && tnode !== localHost ? tnode : null;
+      const linked = !remoteNode && String(fd.get("linked") || "0") === "1";
       try {
         if (kind === "vm") {
-          const linked = String(fd.get("linked") || "0") === "1";
-          await api(`/vms/${src}/clone`, "POST", {
+          const res = await api(`/vms/${src}/clone`, "POST", {
             name: String(fd.get("name")),
             target_id: tid ? Number(tid) : null,
             linked,
             target_storage: st || null,
+            target_node: remoteNode,
           });
-          flash(`Cloned VM ${src}.`);
+          flash(res.message || `Cloned VM ${src}${remoteNode ? ` to ${remoteNode}` : ""}.`);
         } else {
-          const linked = String(fd.get("linked") || "0") === "1";
-          flash(`Cloning CT ${src}...`);
+          flash(`Cloning CT ${src}${remoteNode ? ` to ${remoteNode}` : ""}...`);
           const res = await api(`/containers/${encodeURIComponent(src)}/clone`, "POST", {
             name: String(fd.get("name")),
             target_id: tid ? Number(tid) : null,
             linked,
             target_storage: st || null,
+            target_node: remoteNode,
           });
           flash(res.message || `Cloned CT ${src}.`);
         }
         $("#clone-modal")?.close();
         await refreshAll();
       } catch (err) { await uiAlert("Clone Failed", err.message); }
-      return true;
       return true;
     }
     if (formId === "migrate-modal-form") {

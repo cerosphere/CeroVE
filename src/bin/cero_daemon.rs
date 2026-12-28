@@ -194,6 +194,7 @@ struct CloneVmRequest {
     target_id: Option<u32>,
     linked: Option<bool>,
     target_storage: Option<String>,
+    target_node: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +204,7 @@ struct CloneCtRequest {
     #[serde(default)]
     linked: bool,
     target_storage: Option<String>,
+    target_node: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2851,16 +2853,38 @@ async fn api_move_ct_volume(
 
 async fn api_clone_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<CloneCtRequest>) -> impl IntoResponse {
     if let Err(e) = require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Allocate").await { return e.into_response(); }
+    let local_host = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "cerove".into());
+    let remote_target = req.target_node.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != local_host).map(str::to_string);
+    if let Some(ref tgt) = remote_target {
+        if req.linked {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Linked clone requires the same node" }))).into_response();
+        }
+        let known = load_cluster().map(|c| c.nodes.iter().any(|n| n.name == *tgt)).unwrap_or(false);
+        if !known {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Target node '{tgt}' not found in cluster") }))).into_response();
+        }
+    }
     let src_c = name.clone();
     let dst_c = req.name.clone();
     let tid = req.target_id;
     let tst = req.target_storage.clone();
     let linked = req.linked;
+    // shortcut: cross-node clone stages a full local clone before migrate_ct_to_peer; stream directly if source disk exceeds local headroom.
     let res = tokio::task::spawn_blocking(move || clone_container_full_opts(&src_c, &dst_c, tid, tst.as_deref(), linked))
         .await
         .unwrap_or_else(|e| Err(format!("ct-clone task panicked: {e}")));
-    state.tasks.record_instant("ct-clone", &format!("{name}->{}", req.name), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
-    match res {
+    let final_res = match (res, remote_target) {
+        (Ok(local_msg), Some(tgt)) => match migrate_ct_to_peer(&req.name, &tgt, false).await {
+            Ok(mig_msg) => Ok(format!("{local_msg}; {mig_msg}")),
+            Err(e) => {
+                let _ = container_action(&req.name, "destroy");
+                Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+            }
+        },
+        (other, _) => other,
+    };
+    state.tasks.record_instant("ct-clone", &format!("{name}->{}", req.name), &final_res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
+    match final_res {
         Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -3550,6 +3574,18 @@ async fn api_clone_vm(
         return e.into_response();
     }
     let linked = req.linked.unwrap_or(false);
+    let local_host = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "cerove".into());
+    let remote_target = req.target_node.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != local_host).map(str::to_string);
+    if let Some(ref tgt) = remote_target {
+        if linked {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Linked clone requires the same node" }))).into_response();
+        }
+        let known = load_cluster().map(|c| c.nodes.iter().any(|n| n.name == *tgt)).unwrap_or(false);
+        if !known {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("Target node '{tgt}' not found in cluster") }))).into_response();
+        }
+    }
+    // shortcut: cross-node clone stages a full local clone before migrate_vm_to_peer; stream directly if source disk exceeds local headroom.
     let res = if !linked && read_running_pid(id).is_some() {
         clone_vm_online_opts(id, &req.name, req.target_id, req.target_storage.as_deref()).await
     } else {
@@ -3560,12 +3596,28 @@ async fn api_clone_vm(
             .await
             .unwrap_or_else(|e| Err(format!("vm-clone task panicked: {e}")))
     };
+    let final_res = match (res, remote_target) {
+        (Ok(vm), Some(tgt)) => match migrate_vm_to_peer(vm.config.id, &tgt, false).await {
+            Ok(mig_msg) => Ok((vm, Some(tgt), Some(mig_msg))),
+            Err(e) => {
+                let _ = delete_vm(vm.config.id);
+                Err(format!("Cross-node clone transfer to '{tgt}' failed (rolled back local clone): {e}"))
+            }
+        },
+        (Ok(vm), None) => Ok((vm, None, None)),
+        (Err(e), _) => Err(e),
+    };
     state
         .tasks
-        .record_instant("vm-clone", &format!("vm/{id}"), &res.as_ref().map(|_| ()).map_err(|e| e.clone()))
+        .record_instant("vm-clone", &format!("vm/{id}"), &final_res.as_ref().map(|_| ()).map_err(|e| e.clone()))
         .await;
-    match res {
-        Ok(vm) => (StatusCode::CREATED, Json(json!({ "data": vm }))).into_response(),
+    match final_res {
+        Ok((vm, tgt, mig_msg)) => {
+            let mut body = json!({ "data": vm });
+            if let Some(t) = tgt { body["target_node"] = json!(t); }
+            if let Some(m) = mig_msg { body["message"] = json!(m); }
+            (StatusCode::CREATED, Json(body)).into_response()
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

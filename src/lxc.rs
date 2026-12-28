@@ -1074,10 +1074,10 @@ fn read_ct_disk_usage_for(rootfs_path: &str, pid: Option<u32>) -> (u64, u64, u64
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CtLvmRef {
-    vg: String,
-    thin: String,
-    lv: String,
+pub(crate) struct CtLvmRef {
+    pub(crate) vg: String,
+    pub(crate) thin: String,
+    pub(crate) lv: String,
 }
 
 fn parse_lvm_pool_target(target: &str) -> Result<(String, String), String> {
@@ -1103,12 +1103,12 @@ fn parse_ct_lvm_marker(raw_cfg: &str) -> Option<CtLvmRef> {
     None
 }
 
-fn read_ct_lvm_marker(name: &str) -> Option<CtLvmRef> {
+pub(crate) fn read_ct_lvm_marker(name: &str) -> Option<CtLvmRef> {
     let cfg = fs::read_to_string(format!("/var/lib/lxc/{name}/config")).ok()?;
     parse_ct_lvm_marker(&cfg)
 }
 
-fn query_lvm_lv_bytes_pct(spec: &str) -> Option<(u64, f64)> {
+pub(crate) fn query_lvm_lv_bytes_pct(spec: &str) -> Option<(u64, f64)> {
     let out = Command::new("lvs")
         .args(["--noheadings", "--units", "b", "--nosuffix", "-o", "lv_size,data_percent", spec])
         .output()
@@ -4513,7 +4513,7 @@ pub(crate) fn parse_zfs_dataset_mountpoint(tsv: &str, mp: &str) -> Option<String
     })
 }
 
-fn zfs_dataset_for_mountpoint(mp: &str) -> Option<String> {
+pub(crate) fn zfs_dataset_for_mountpoint(mp: &str) -> Option<String> {
     let out = Command::new("zfs")
         .args(["list", "-H", "-o", "name,mountpoint"])
         .output()
