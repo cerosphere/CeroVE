@@ -90,7 +90,13 @@ pub fn validate_external_http_url(url: &str) -> Result<(), String> {
         authority.split(':').next().unwrap_or("")
     };
     let host = host_raw.to_ascii_lowercase();
+    let numeric_ipv4_obf = !host.is_empty()
+        && (host.starts_with("0x")
+            || host.chars().all(|c| c.is_ascii_digit())
+            || (host.split('.').count() == 4
+                && host.split('.').any(|p| p.len() > 1 && p.starts_with('0'))));
     let blocked = host.is_empty()
+        || numeric_ipv4_obf
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.starts_with("127.")
@@ -115,14 +121,16 @@ pub async fn download_iso_in(storage: Option<&str>, req: DownloadIsoRequest) -> 
     validate_external_http_url(&req.url)?;
     let filename = sanitize_filename(&req.filename)?;
     let target = dir.join(&filename);
+    let tmp = dir.join(format!("{filename}.part"));
 
     let out = tokio::process::Command::new("curl")
         .args([
             "-fsSL",
+            "--max-time", "600",
             "--proto", "=http,https",
             "--proto-redir", "=http,https",
             "--max-redirs", "5",
-            "-o", &target.to_string_lossy(),
+            "-o", &tmp.to_string_lossy(),
             "--",
             &req.url,
         ])
@@ -131,9 +139,13 @@ pub async fn download_iso_in(storage: Option<&str>, req: DownloadIsoRequest) -> 
         .map_err(|e| format!("curl failed: {e}"))?;
 
     if !out.status.success() {
-        let _ = fs::remove_file(&target);
+        let _ = fs::remove_file(&tmp);
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed finalizing ISO: {e}")
+    })?;
     Ok(filename)
 }
 
@@ -371,6 +383,9 @@ mod tests {
         assert!(validate_external_http_url("http://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_external_http_url("http://[::1]:8006/").is_err());
         assert!(validate_external_http_url("http://localhost/").is_err());
+        assert!(validate_external_http_url("http://2130706433/").is_err());
+        assert!(validate_external_http_url("http://0x7f000001/").is_err());
+        assert!(validate_external_http_url("http://0177.0.0.1/").is_err());
         assert!(validate_external_http_url("file:///etc/passwd").is_err());
     }
 }

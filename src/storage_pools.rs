@@ -583,7 +583,8 @@ pub fn create_zfs_pool_opts(
     ];
     match raid_level {
         "mirror" | "raidz" | "raidz2" | "raidz3" => args.push(raid_level.to_string()),
-        _ => {}
+        "" | "stripe" | "single" => {}
+        other => return Err(format!("Unsupported ZFS raid_level '{other}' (use stripe, mirror, raidz, raidz2, or raidz3)")),
     }
     for d in devices {
         args.push(crate::raid::ensure_disk_safe_to_wipe(d)?);

@@ -521,7 +521,7 @@ pub fn create_raid_array(req: CreateRaidRequest) -> Result<String, String> {
         "btrfs" => {
             let profile = match req.level.trim() {
                 "raid0" | "raid1" | "raid10" => req.level.trim(),
-                _ => "raid1",
+                other => return Err(format!("Unsupported Btrfs RAID level '{other}' (use raid0, raid1, or raid10)")),
             };
             let mut args = vec![
                 "-f".to_string(),
@@ -545,7 +545,7 @@ pub fn create_raid_array(req: CreateRaidRequest) -> Result<String, String> {
         "zfs" => {
             let vdev = match req.level.trim() {
                 "mirror" | "raidz" | "raidz2" => req.level.trim(),
-                _ => "mirror",
+                other => return Err(format!("Unsupported ZFS RAID level '{other}' (use mirror, raidz, or raidz2)")),
             };
             let mut args = vec!["create".to_string(), "-f".to_string(), name.clone(), vdev.to_string()];
             args.extend(devs);
@@ -618,6 +618,12 @@ fn ensure_device_safe_to_wipe(device: &str, allow_raid: bool) -> Result<String, 
     }
     is_lsblk_output_safe_for(&String::from_utf8_lossy(&out.stdout), allow_raid)?;
     let base = dev.trim_start_matches("/dev/");
+    let holders_dir = format!("/sys/block/{base}/holders");
+    if let Ok(mut rd) = fs::read_dir(&holders_dir) {
+        if rd.next().is_some() {
+            return Err(format!("Refusing: {dev} has active device holders ({holders_dir})"));
+        }
+    }
     let is_dev_or_part = |cand: &str, root: &str| -> bool {
         cand == root
             || cand
