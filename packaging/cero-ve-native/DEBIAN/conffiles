@@ -1,0 +1,3 @@
+/etc/default/cero-ve
+/etc/logrotate.d/cero-ve
+/etc/sysctl.d/99-cero-console.conf

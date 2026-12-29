@@ -145,6 +145,18 @@ pub fn get_ha_maintenance() -> HaMaintenanceState {
         .unwrap_or_default()
 }
 
+fn write_ha_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 pub fn set_ha_maintenance(node: &str, enabled: bool) -> Result<HaMaintenanceState, String> {
     let clean = sanitize_tag(node)?;
     let mut st = get_ha_maintenance();
@@ -153,8 +165,7 @@ pub fn set_ha_maintenance(node: &str, enabled: bool) -> Result<HaMaintenanceStat
         st.maintenance_nodes.push(clean);
     }
     let _ = fs::create_dir_all("/etc/cero-ve");
-    fs::write(HA_MAINTENANCE_FILE, serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    write_ha_atomic(Path::new(HA_MAINTENANCE_FILE), &serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?)?;
     Ok(st)
 }
 
@@ -657,16 +668,14 @@ pub fn upsert_ha_group(req: UpsertHaGroupRequest) -> Result<Vec<HaGroup>, String
         priorities: req.priorities.unwrap_or_default(),
         comment: req.comment.unwrap_or_default(),
     });
-    fs::write(ha_groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_groups_path(), &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
     Ok(list)
 }
 
 pub fn delete_ha_group(name: &str) -> Result<Vec<HaGroup>, String> {
     let mut list = list_ha_groups();
     list.retain(|g| g.name != name);
-    fs::write(ha_groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_groups_path(), &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
     Ok(list)
 }
 
@@ -822,7 +831,7 @@ pub fn upsert_ha_resource(req: UpsertHaRequest) -> Result<Vec<HaResource>, Strin
         list.push(entry);
     }
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    fs::write(ha_path(), json).map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_path(), &json)?;
     Ok(list)
 }
 
@@ -830,7 +839,7 @@ pub fn delete_ha_resource(vmid: u32) -> Result<Vec<HaResource>, String> {
     let mut list = list_ha_resources();
     list.retain(|r| r.vmid != vmid);
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    fs::write(ha_path(), json).map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_path(), &json)?;
     Ok(list)
 }
 
@@ -1083,7 +1092,7 @@ pub async fn run_ha_watchdog() {
                                     let mut updated = list_ha_resources();
                                     if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
                                         ent.owner_node = local_host.clone();
-                                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                     }
                                 }
                                 if crate::system::get_notification_config().notify_on_ha {
@@ -1113,7 +1122,7 @@ pub async fn run_ha_watchdog() {
                                 let mut updated = list_ha_resources();
                                 if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "vm") {
                                     ent.owner_node = local_host.clone();
-                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                    let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                 }
                                 push_ha_state_to_alive_peers(&cluster_nodes, &local_host, &fenced_peers).await;
                             }
@@ -1155,7 +1164,7 @@ pub async fn run_ha_watchdog() {
                     let mut updated = list_ha_resources();
                     if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "vm") {
                         ent.owner_node = live_owner;
-                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                     }
                     continue;
                 }
@@ -1189,7 +1198,7 @@ pub async fn run_ha_watchdog() {
                                 let mut updated = list_ha_resources();
                                 if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "vm") {
                                     ent.owner_node = local_host.clone();
-                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                    let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                 }
                                 push_ha_state_to_alive_peers(&cluster_nodes, &local_host, &fenced_peers).await;
                                 if crate::system::get_notification_config().notify_on_ha {
@@ -1236,7 +1245,7 @@ pub async fn run_ha_watchdog() {
                     let mut updated = list_ha_resources();
                     if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
                         ent.owner_node = live_owner;
-                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                     }
                     continue;
                 }
@@ -1263,7 +1272,7 @@ pub async fn run_ha_watchdog() {
                                 let mut updated = list_ha_resources();
                                 if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
                                     ent.owner_node = local_host.clone();
-                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                    let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                 }
                                 push_ha_state_to_alive_peers(&cluster_nodes, &local_host, &fenced_peers).await;
                             }
@@ -1735,7 +1744,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             let mut ha_list = list_ha_resources();
             if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == c.ctid && r.resource_type == "ct") {
                 ent.owner_node = target_node.to_string();
-                let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+                let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
                 push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
             }
         }
@@ -2017,7 +2026,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let mut ha_list = list_ha_resources();
         if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == c.ctid && r.resource_type == "ct") {
             ent.owner_node = target_node.to_string();
-            let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+            let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
             push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
         }
     }
@@ -2817,7 +2826,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         let mut ha_list = list_ha_resources();
         if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == vmid && r.resource_type == "vm") {
             ent.owner_node = target_node.to_string();
-            let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+            let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
             push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
         }
         return Ok(format!("Live migration completed to {target_node} ({host}:{mig_port})"));
@@ -2971,7 +2980,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     let mut ha_list = list_ha_resources();
     if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == vmid && r.resource_type == "vm") {
         ent.owner_node = target_node.to_string();
-        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
         push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
     }
     let disk_cnt = if primary_is_rbd { disk_transfers.len() + 1 } else { disk_transfers.len() };

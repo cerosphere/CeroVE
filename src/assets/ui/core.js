@@ -1294,6 +1294,18 @@ const I18N_ID = {
   "Release": "Lepas Blokir",
   "Ban": "Blokir IP",
   "Source IP": "IP Sumber",
+  "Attack Logs": "Log Serangan",
+  "Disable Engine": "Nonaktifkan Engine",
+  "Enable Engine": "Aktifkan Engine",
+  "Add Site": "Tambah Situs",
+  "Refresh": "Muat Ulang",
+  "IP / UA / URL": "IP / UA / URL",
+  "Engine Settings": "Pengaturan Engine",
+  "WAF Overview": "Ringkasan WAF",
+  "WAF Settings": "Pengaturan WAF",
+  "Top Attack Types": "Jenis Serangan Teratas",
+  "Top Target URIs": "URI Target Teratas",
+  "Action": "Aksi",
 };
 
 export function applyDomI18n(root = document) {
