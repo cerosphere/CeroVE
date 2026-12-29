@@ -348,6 +348,116 @@ fn base64url_decode(s: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+pub const MASTER_KEY_FILE: &str = "/etc/cero-ve/.master.key";
+const SECRET_ENC_PREFIX: &str = "cero-enc:v1:";
+const SECRET_ENC_AAD: &[u8] = b"cero-secret-v1";
+
+fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
+    let h = raw.trim();
+    if h.len() != 64 {
+        return Err("Master key must be 64 hex chars".into());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "Master key contains invalid hex".to_string())?;
+    }
+    Ok(out)
+}
+
+fn load_or_create_master_key_at(path: &Path) -> Result<[u8; 32], String> {
+    if path.is_file() {
+        let raw = fs::read_to_string(path).map_err(|e| format!("Failed reading master key: {e}"))?;
+        return parse_hex_32(&raw);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let hex = random_hex(32);
+    let key = parse_hex_32(&hex)?;
+    match write_secret_new_file(&path.to_string_lossy(), hex.as_bytes()) {
+        Ok(()) => Ok(key),
+        Err(_) if path.is_file() => {
+            let raw = fs::read_to_string(path).map_err(|e| format!("Failed reading master key: {e}"))?;
+            parse_hex_32(&raw)
+        }
+        Err(e) => Err(format!("Failed creating master key: {e}")),
+    }
+}
+
+pub fn seal_secret_with_key(plain: &str, key_bytes: &[u8; 32]) -> Result<String, String> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::rand::{SecureRandom, SystemRandom};
+    if plain.is_empty() || plain.starts_with(SECRET_ENC_PREFIX) {
+        return Ok(plain.to_string());
+    }
+    let mut nonce_bytes = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| "Master secret nonce RNG failed".to_string())?;
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| "Master secret key init failed".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let mut buf = plain.as_bytes().to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(SECRET_ENC_AAD),
+        &mut buf,
+    )
+    .map_err(|_| "Master secret encryption failed".to_string())?;
+    let mut packed = Vec::with_capacity(12 + buf.len());
+    packed.extend_from_slice(&nonce_bytes);
+    packed.extend_from_slice(&buf);
+    Ok(format!("{SECRET_ENC_PREFIX}{}", base64url_nopad(&packed)))
+}
+
+pub fn unseal_secret_with_key(val: &str, key_bytes: &[u8; 32]) -> Result<String, String> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    let Some(b64) = val.strip_prefix(SECRET_ENC_PREFIX) else {
+        return Ok(val.to_string());
+    };
+    let mut packed = base64url_decode(b64).map_err(|_| "Corrupt sealed secret encoding".to_string())?;
+    if packed.len() < 12 + 16 {
+        return Err("Corrupt sealed secret length".into());
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&packed[..12]);
+    let mut ct = packed.split_off(12);
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| "Master secret key init failed".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let pt = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(SECRET_ENC_AAD), &mut ct)
+        .map_err(|_| "Failed decrypting sealed secret (wrong key or tampered data)".to_string())?;
+    String::from_utf8(pt.to_vec()).map_err(|_| "Sealed secret is not valid UTF-8".to_string())
+}
+
+pub fn seal_secret(plain: &str) -> Result<String, String> {
+    if plain.is_empty() || plain.starts_with(SECRET_ENC_PREFIX) {
+        return Ok(plain.to_string());
+    }
+    let key = load_or_create_master_key_at(Path::new(MASTER_KEY_FILE))?;
+    seal_secret_with_key(plain, &key)
+}
+
+pub fn unseal_secret(val: &str) -> Result<String, String> {
+    if !val.starts_with(SECRET_ENC_PREFIX) {
+        return Ok(val.to_string());
+    }
+    let key = load_or_create_master_key_at(Path::new(MASTER_KEY_FILE))?;
+    unseal_secret_with_key(val, &key)
+}
+
+pub fn unseal_secret_or_empty(val: &str, ctx: &str) -> String {
+    match unseal_secret(val) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cero-ve secret decrypt failed ({ctx}): {e}");
+            String::new()
+        }
+    }
+}
+
 /// Optional live LDAP/OIDC external realm check when configured under Realms; returns (role, realm_name).
 pub fn validate_ca_cert_path(raw: &str) -> Result<String, String> {
     let p = raw.trim();
@@ -2468,6 +2578,25 @@ mod tests {
         let parsed = extract_api_token(Some("CeroAPIToken=root!ci-bot=deadbeef1234"));
         assert_eq!(parsed, Some(("root!ci-bot".into(), "deadbeef1234".into())));
         assert_eq!(extract_api_token(Some("Bearer xyz")), None);
+    }
+
+    #[test]
+    fn envelope_secret_roundtrip_legacy_and_tamper() {
+        let key1 = [0x11u8; 32];
+        let key2 = [0x22u8; 32];
+        let s1 = seal_secret_with_key("s3cr3t-pass!", &key1).unwrap();
+        let s2 = seal_secret_with_key("s3cr3t-pass!", &key1).unwrap();
+        assert!(s1.starts_with(SECRET_ENC_PREFIX));
+        assert_ne!(s1, s2, "random nonce must make ciphertexts unique");
+        assert_eq!(seal_secret_with_key(&s1, &key1).unwrap(), s1, "no double-seal");
+        assert_eq!(unseal_secret_with_key(&s1, &key1).unwrap(), "s3cr3t-pass!");
+        assert_eq!(unseal_secret_with_key("legacy-plain", &key1).unwrap(), "legacy-plain");
+        assert!(unseal_secret_with_key(&s1, &key2).is_err(), "wrong key must fail");
+        let mut raw_b = s1.as_bytes().to_vec();
+        let mid = raw_b.len() - 4;
+        raw_b[mid] = if raw_b[mid] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(raw_b).unwrap();
+        assert!(unseal_secret_with_key(&tampered, &key1).is_err(), "tamper must fail");
     }
 
     #[test]

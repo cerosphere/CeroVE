@@ -2568,15 +2568,19 @@ pub struct RemoteBackupConfig {
 }
 
 pub fn get_remote_backup_config() -> RemoteBackupConfig {
-    fs::read_to_string(REMOTE_BACKUP_FILE)
+    let mut cfg: RemoteBackupConfig = fs::read_to_string(REMOTE_BACKUP_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.secret_key = crate::auth::unseal_secret_or_empty(&cfg.secret_key, "remote_backup.secret_key");
+    cfg
 }
 
 pub fn save_remote_backup_config(mut cfg: RemoteBackupConfig) -> Result<RemoteBackupConfig, String> {
     cfg.ca_cert_path = crate::auth::validate_ca_cert_path(&cfg.ca_cert_path)?;
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut disk = cfg.clone();
+    disk.secret_key = crate::auth::seal_secret(&disk.secret_key)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(Path::new(REMOTE_BACKUP_FILE), &json)?;
     Ok(cfg)
 }

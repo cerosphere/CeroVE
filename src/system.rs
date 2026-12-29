@@ -415,7 +415,7 @@ pub fn set_ksm(
 }
 
 pub fn get_notification_config() -> NotificationConfig {
-    fs::read_to_string(NOTIFY_FILE)
+    let mut cfg: NotificationConfig = fs::read_to_string(NOTIFY_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| NotificationConfig {
@@ -423,7 +423,11 @@ pub fn get_notification_config() -> NotificationConfig {
             notify_on_backup: true,
             notify_on_ha: true,
             ..NotificationConfig::default()
-        })
+        });
+    cfg.webhook_url = crate::auth::unseal_secret_or_empty(&cfg.webhook_url, "notifications.webhook_url");
+    cfg.gotify_token = crate::auth::unseal_secret_or_empty(&cfg.gotify_token, "notifications.gotify_token");
+    cfg.smtp_pass = crate::auth::unseal_secret_or_empty(&cfg.smtp_pass, "notifications.smtp_pass");
+    cfg
 }
 
 pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationConfig, String> {
@@ -439,7 +443,11 @@ pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationC
     {
         return Err("Gotify URL must start with http:// or https://".into());
     }
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut disk = cfg.clone();
+    disk.webhook_url = crate::auth::seal_secret(&disk.webhook_url)?;
+    disk.gotify_token = crate::auth::seal_secret(&disk.gotify_token)?;
+    disk.smtp_pass = crate::auth::seal_secret(&disk.smtp_pass)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(Path::new(NOTIFY_FILE), &json)?;
     Ok(cfg)
 }

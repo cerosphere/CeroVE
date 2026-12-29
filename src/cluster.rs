@@ -3374,6 +3374,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
     let _ = atomic_write_file(Path::new("/etc/cero-ve/cluster.version"), local_ver.to_string().as_bytes());
 
     let sync_files = [
+        (crate::auth::MASTER_KEY_FILE, crate::auth::MASTER_KEY_FILE),
         ("/var/lib/cero-ve/cluster.json", "/var/lib/cero-ve/cluster.json"),
         ("/var/lib/cero-ve/cluster-guests.json", "/var/lib/cero-ve/cluster-guests.json"),
         ("/var/lib/cero-ve/cluster-guests-by-node.json", "/var/lib/cero-ve/cluster-guests-by-node.json"),
@@ -3614,7 +3615,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     "-o", "ConnectTimeout=5",
                     "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
-                    &format!("{mv_line}; {stamp_block} chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred 2>/dev/null || true; chmod 400 /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
+                    &format!("{mv_line}; {stamp_block} chmod 600 /etc/cero-ve/.master.key /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred 2>/dev/null || true; chmod 400 /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
                 ])
                 .status()
                 .await

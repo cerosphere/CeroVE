@@ -926,14 +926,22 @@ pub fn ceph_rgw_status() -> serde_json::Value {
 // --- External Auth Realms (LDAP / AD / OIDC) ---
 
 pub fn list_realms() -> Vec<AuthRealm> {
-    fs::read_to_string(REALMS_FILE)
+    let mut list: Vec<AuthRealm> = fs::read_to_string(REALMS_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for r in &mut list {
+        r.client_secret = crate::auth::unseal_secret_or_empty(&r.client_secret, "realms.client_secret");
+    }
+    list
 }
 
 fn save_realms(list: &[AuthRealm]) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    let mut disk = list.to_vec();
+    for r in &mut disk {
+        r.client_secret = crate::auth::seal_secret(&r.client_secret)?;
+    }
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(std::path::Path::new(REALMS_FILE), &json)
 }
 
@@ -973,10 +981,12 @@ pub fn delete_realm(name: &str) -> Result<(), String> {
 // --- ACME / Let's Encrypt TLS ---
 
 pub fn get_acme_config() -> AcmeConfig {
-    fs::read_to_string(ACME_FILE)
+    let mut cfg: AcmeConfig = fs::read_to_string(ACME_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.dns_api_token = crate::auth::unseal_secret_or_empty(&cfg.dns_api_token, "acme.dns_api_token");
+    cfg
 }
 
 pub fn save_acme_config(mut cfg: AcmeConfig) -> Result<AcmeConfig, String> {
@@ -993,7 +1003,9 @@ pub fn save_acme_config(mut cfg: AcmeConfig) -> Result<AcmeConfig, String> {
     } else {
         "http-01".into()
     };
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut disk = cfg.clone();
+    disk.dns_api_token = crate::auth::seal_secret(&disk.dns_api_token)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(std::path::Path::new(ACME_FILE), &json)?;
     Ok(cfg)
 }
