@@ -2214,7 +2214,8 @@ async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vnc_port: u16) {
         .args([
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", cero_core::cluster::cluster_ssh_strict(&host),
+            "-o", cero_core::cluster::cluster_ssh_kh(&host),
             "-W", &format!("127.0.0.1:{vnc_port}"),
             &format!("root@{host}"),
         ])
@@ -2396,19 +2397,20 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
     let shell_cmd = if let Some(peer_rest) = target.strip_prefix("peer:") {
         let Some((pnode, sub)) = peer_rest.split_once(':') else { return };
         let Ok(host) = peer_host_by_name(pnode) else { return };
+        let ssh_opts = cero_core::cluster::cluster_ssh_opts_str(&host);
         if let Some(ct) = sub.strip_prefix("lxc:").or_else(|| sub.strip_prefix("ct:")) {
             let Ok(clean) = sanitize_tag(ct) else { return };
             format!(
-                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host} 'cero ct enter {clean}'"
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt {ssh_opts} -o ConnectTimeout=5 root@{host} 'cero ct enter {clean}'"
             )
         } else if let Some(vid_s) = sub.strip_prefix("serial:").or_else(|| sub.strip_prefix("vm:")) {
             let Ok(vid) = vid_s.parse::<u32>() else { return };
             format!(
-                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host} 'if command -v socat >/dev/null 2>&1; then exec socat -,raw,echo=0 UNIX-CONNECT:/run/cero-ve/vm-{vid}.serial; else exec nc -U /run/cero-ve/vm-{vid}.serial; fi'"
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt {ssh_opts} -o ConnectTimeout=5 root@{host} 'if command -v socat >/dev/null 2>&1; then exec socat -,raw,echo=0 UNIX-CONNECT:/run/cero-ve/vm-{vid}.serial; else exec nc -U /run/cero-ve/vm-{vid}.serial; fi'"
             )
         } else {
             format!(
-                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host}"
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt {ssh_opts} -o ConnectTimeout=5 root@{host}"
             )
         }
     } else if let Some(ct) = target.strip_prefix("lxc:") {

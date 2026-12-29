@@ -353,7 +353,7 @@ fn host_in_cluster_known_hosts(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn cluster_ssh_strict(host: &str) -> &'static str {
+pub fn cluster_ssh_strict(host: &str) -> &'static str {
     if host_in_cluster_known_hosts(host) {
         "StrictHostKeyChecking=yes"
     } else {
@@ -361,7 +361,7 @@ fn cluster_ssh_strict(host: &str) -> &'static str {
     }
 }
 
-fn cluster_ssh_kh(host: &str) -> &'static str {
+pub fn cluster_ssh_kh(host: &str) -> &'static str {
     if host_in_cluster_known_hosts(host) {
         "UserKnownHostsFile=/etc/cero-ve/cluster-known-hosts"
     } else {
@@ -369,7 +369,7 @@ fn cluster_ssh_kh(host: &str) -> &'static str {
     }
 }
 
-fn cluster_ssh_opts_str(host: &str) -> String {
+pub fn cluster_ssh_opts_str(host: &str) -> String {
     format!("-o BatchMode=yes -o {} -o {}", cluster_ssh_strict(host), cluster_ssh_kh(host))
 }
 
@@ -1623,7 +1623,7 @@ pub async fn proxy_peer_api(
         "30"
     };
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-s"));
+    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-sS"));
     cmd.args(["--max-time", max_time, "-X", m, "-H", "Content-Type: application/json"]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
@@ -1693,7 +1693,7 @@ pub async fn proxy_peer_upload(
     }
     let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-s"));
+    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-sS"));
     cmd.args(["--max-time", "300", "-F", &format!("file=@{tmp_path};filename={fname}")]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
@@ -1747,7 +1747,7 @@ pub async fn proxy_peer_download_bytes(
     let _ = fs::create_dir_all("/run/cero-ve");
     let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-s"));
+    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-sS"));
     cmd.args(["--max-time", "300", "-D", &hdr_file]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
@@ -3195,21 +3195,29 @@ impl SyncLockGuard {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(meta) = fs::metadata(path) {
-            let stale = meta.modified()
+            let owner_dead = fs::read_to_string(path)
                 .ok()
-                .and_then(|m| m.elapsed().ok())
-                .map(|d| d.as_secs() > 120)
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .map(|pid| !Path::new(&format!("/proc/{pid}")).exists())
                 .unwrap_or(false);
+            let stale = owner_dead
+                || meta.modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .map(|d| d.as_secs() > 120)
+                    .unwrap_or(false);
             if stale {
                 let _ = fs::remove_file(path);
             }
         }
-        fs::OpenOptions::new()
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(path)
-            .map(|_| Self(path.to_path_buf()))
-            .map_err(|_| "Cluster sync already in progress".to_string())
+            .map_err(|_| "Cluster sync already in progress".to_string())?;
+        let _ = write!(f, "{}", std::process::id());
+        Ok(Self(path.to_path_buf()))
     }
 }
 
@@ -3792,5 +3800,20 @@ mod tests {
             r#"{"name":"n1","endpoint":"https://192.168.56.21:8006","role":"member","status":"online","added_at":1}"#
         ).unwrap();
         assert!(legacy.tls_pin.is_empty());
+    }
+
+    #[test]
+    fn sync_lock_reclaims_dead_pid_immediately() {
+        let p = std::env::temp_dir().join(format!("cero-sync-lock-test-{}", std::process::id()));
+        let _ = fs::remove_file(&p);
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(&p, "999999999").unwrap();
+            let g = SyncLockGuard::acquire(&p).expect("dead pid lock should be reclaimed");
+            assert!(SyncLockGuard::acquire(&p).is_err(), "live lock must block");
+            drop(g);
+            assert!(!p.exists(), "drop must remove lock");
+        }
+        let _ = fs::remove_file(&p);
     }
 }

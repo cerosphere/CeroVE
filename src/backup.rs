@@ -2809,8 +2809,16 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
         }
         "ssh" => {
             let dest = format!("{}/{clean}", cfg.bucket_or_path.trim().trim_end_matches('/'));
+            let host_part = dest.split(':').next().unwrap_or("");
+            let ssh_host = host_part.rsplit_once('@').map(|(_, h)| h).unwrap_or(host_part);
             let out = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &src.to_string_lossy(), &dest])
+                .args([
+                    "-o", "BatchMode=yes",
+                    "-o", crate::cluster::cluster_ssh_strict(ssh_host),
+                    "-o", crate::cluster::cluster_ssh_kh(ssh_host),
+                    &src.to_string_lossy(),
+                    &dest,
+                ])
                 .output()
                 .await
                 .map_err(|e| format!("scp failed: {e}"))?;

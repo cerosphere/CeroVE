@@ -779,15 +779,17 @@ pub async fn run_due_replications() {
             .map(|s| s.success())
             .unwrap_or(false);
         if snap_ok {
+            let ssh_host = job.target_host.rsplit_once('@').map(|(_, h)| h).unwrap_or(&job.target_host);
+            let ssh_opts = crate::cluster::cluster_ssh_opts_str(ssh_host);
             let send_cmd = if let Some(prev) = prev_snaps.last() {
                 format!(
-                    "zfs send -i '{}' '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- '{}' zfs recv -F '{}'",
-                    prev, snap, job.target_host, job.target_dataset
+                    "zfs send -i '{}' '{}' | ssh {} -- '{}' zfs recv -F '{}'",
+                    prev, snap, ssh_opts, job.target_host, job.target_dataset
                 )
             } else {
                 format!(
-                    "zfs send '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- '{}' zfs recv -F '{}'",
-                    snap, job.target_host, job.target_dataset
+                    "zfs send '{}' | ssh {} -- '{}' zfs recv -F '{}'",
+                    snap, ssh_opts, job.target_host, job.target_dataset
                 )
             };
             let ok = tokio::process::Command::new("sh")

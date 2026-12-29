@@ -582,7 +582,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
             continue;
         }
         let _ = tokio::process::Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), "mkdir -p /etc/ceph /var/lib/ceph/bootstrap-osd"])
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("root@{host}"), "mkdir -p /etc/ceph /var/lib/ceph/bootstrap-osd"])
             .status()
             .await;
         for (src, dst) in [
@@ -593,20 +593,20 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
         ] {
             if std::path::Path::new(src).exists() {
                 let _ = tokio::process::Command::new("scp")
-                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", src, &format!("root@{host}:{dst}")])
+                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), src, &format!("root@{host}:{dst}")])
                     .status()
                     .await;
             }
         }
         let _ = tokio::process::Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), "chmod 600 /etc/ceph/admin.secret /var/lib/ceph/bootstrap-osd/ceph.keyring 2>/dev/null || true; chown -R ceph:ceph /var/lib/ceph /etc/ceph 2>/dev/null || true"])
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("root@{host}"), "chmod 600 /etc/ceph/admin.secret /var/lib/ceph/bootstrap-osd/ceph.keyring 2>/dev/null || true; chown -R ceph:ceph /var/lib/ceph /etc/ceph 2>/dev/null || true"])
             .status()
             .await;
 
         // Promote peer into a Ceph MON + MGR HA member when Ceph is installed and its MON keyring does not exist yet.
         let mon_state = tokio::process::Command::new("ssh")
             .args([
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("which ceph-mon >/dev/null 2>&1 || echo NO_CEPH; test -f '/var/lib/ceph/mon/ceph-{peer_name}/keyring' && echo HAS_MON || echo NEED_MON"),
             ])
@@ -633,7 +633,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
                 return Err(format!("Ceph mon getmap failed for '{peer_name}': {}", String::from_utf8_lossy(&add_out.stderr).trim()));
             }
             let monmap_scp = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/tmp/cero-monmap", "/tmp/cero-mon.keyring", &format!("root@{host}:/tmp/")])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), "/tmp/cero-monmap", "/tmp/cero-mon.keyring", &format!("root@{host}:/tmp/")])
                 .status()
                 .await;
             let _ = fs::remove_file("/tmp/cero-monmap");
@@ -652,7 +652,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
             let next_conf = update_ceph_conf_mons(&conf, &next_members, &next_hosts);
             let _ = fs::write("/etc/ceph/ceph.conf", &next_conf);
             let _ = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
                 .status()
                 .await;
             let init_cmd = format!(
@@ -667,7 +667,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
                  systemctl enable --now 'ceph-mgr@{peer_name}'"
             );
             let mon_out = tokio::process::Command::new("ssh")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &init_cmd])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("root@{host}"), &init_cmd])
                 .output()
                 .await
                 .map_err(|e| format!("Failed starting Ceph MON/MGR on '{peer_name}': {e}"))?;
@@ -686,7 +686,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
         let _ = tokio::process::Command::new("ceph").args(["mon", "enable-msgr2"]).status().await;
         for (_, host) in &joined_peers {
             let _ = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(host), "-o", crate::cluster::cluster_ssh_kh(host), "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
                 .status()
                 .await;
         }
