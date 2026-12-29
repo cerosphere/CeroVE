@@ -143,7 +143,7 @@ pub fn ensure_remote_pools_mounted() -> usize {
         let _ = fs::create_dir_all(&p.mountpoint);
         let ok = if p.kind == "nfs" {
             let st = Command::new("timeout")
-                .args(["8", "mount", "-t", "nfs", "-o", "soft,timeo=50,retrans=2", &p.target, &p.mountpoint])
+                .args(["8", "mount", "-t", "nfs", "-o", "hard,timeo=150,retrans=3", &p.target, &p.mountpoint])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -200,7 +200,10 @@ fn mount_usage(path: &str) -> (u64, u64) {
     if path.starts_with("/dev/") || path.starts_with("rbd:") || path.is_empty() {
         return (0, 0);
     }
-    let Ok(out) = Command::new("df").args(["-B1", "--output=used,size", path]).output() else {
+    let Ok(out) = Command::new("timeout")
+        .args(["5", "df", "-B1", "--output=used,size", path])
+        .output()
+    else {
         return (0, 0);
     };
     if !out.status.success() {
@@ -308,6 +311,14 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
 
     let mountpoint = match kind.as_str() {
         "dir" => {
+            if !target.starts_with('/') || target.contains("..") {
+                return Err("Directory pool path must be an absolute path without '..'".into());
+            }
+            let norm = target.trim_end_matches('/');
+            let forbidden = ["", "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var/lib/cero-ve"];
+            if forbidden.iter().any(|f| norm == *f) {
+                return Err(format!("Refusing to use protected system directory '{target}' as storage pool"));
+            }
             fs::create_dir_all(&target).map_err(|e| format!("Failed creating {target}: {e}"))?;
             target.clone()
         }
@@ -315,7 +326,7 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             let mp = format!("/mnt/cero-storage/{id}");
             fs::create_dir_all(&mp).map_err(|e| e.to_string())?;
             let out = Command::new("timeout")
-                .args(["15", "mount", "-t", "nfs", "-o", "soft,timeo=50,retrans=2", &target, &mp])
+                .args(["15", "mount", "-t", "nfs", "-o", "hard,timeo=150,retrans=3", &target, &mp])
                 .output()
                 .map_err(|e| format!("mount nfs failed: {e}"))?;
             if !out.status.success() {

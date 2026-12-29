@@ -592,7 +592,7 @@ export async function handleNodeSubmit(e, formId, ctx) {
         $("#quick-form-modal")?.close();
         flash(`Saved change on peer '${node}'.`);
         await refreshAll();
-      } catch (err) { await uiAlert(err.message || "Peer update failed.", "Peer Update Failed"); }
+      } catch (err) { await uiAlert("Peer Update Failed", err.message || "Peer update failed."); }
       return true;
     }
     if (formId === "edit-net-form") {

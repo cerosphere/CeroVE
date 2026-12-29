@@ -1278,6 +1278,22 @@ const I18N_ID = {
   "ZFS Dataset": "Dataset ZFS",
   "ZFS Snapshots": "Snapshot ZFS",
   "Zone": "Zona",
+  "Attack Origin Map": "Peta Asal Serangan",
+  "Top Source IPs": "IP Sumber Teratas",
+  "Total Requests": "Total Permintaan",
+  "Blocked": "Diblokir",
+  "Logged (Dry-Run)": "Dicatat (Dry-Run)",
+  "Protected Sites": "Situs Terlindungi",
+  "Banned IPs": "IP Diblokir",
+  "Blocked Countries (ISO-2)": "Negara Diblokir (ISO-2)",
+  "Blocked Countries (ISO-2, comma)": "Negara Diblokir (ISO-2, koma)",
+  "WAF Engine Settings": "Pengaturan Engine WAF",
+  "Add Rule": "Tambah Aturan",
+  "Clear Logs": "Hapus Log",
+  "Save Settings": "Simpan Pengaturan",
+  "Release": "Lepas Blokir",
+  "Ban": "Blokir IP",
+  "Source IP": "IP Sumber",
 };
 
 export function applyDomI18n(root = document) {
@@ -1566,9 +1582,8 @@ export function hydrateGuestRrd(targetHist, rows, cores) {
 
 export function computePruneSim(sim) {
   const real = (state.backups || []).filter((b) => !b.protected).map((b) => ({ name: b.name, ts: b.modified_at || Math.floor(Date.now() / 1000) }));
-  const now = Math.floor(Date.now() / 1000);
-  const items = real.length ? real : Array.from({ length: 14 }, (_, i) => ({ name: `sim-backup-day-${i}.tar.zst`, ts: now - i * 86400 }));
-  const sorted = [...items].sort((a, b) => b.ts - a.ts);
+  if (!real.length) return [];
+  const sorted = [...real].sort((a, b) => b.ts - a.ts);
   const keep = new Set();
   for (const b of sorted.slice(0, Math.max(0, sim.keep_last || 0))) keep.add(b.name);
   const days = new Set(), weeks = new Set(), months = new Set();
@@ -1697,17 +1712,17 @@ export function openCeroDialog({ title = "Confirm", message = "", mode = "confir
   });
 }
 
-export function uiAlert(message, title = "Notice") {
-  return openCeroDialog({ title, message: String(message ?? ""), mode: "alert" });
+export function uiAlert(title, message = "") {
+  return openCeroDialog({ title: String(title ?? "Notice"), message: String(message ?? ""), mode: "alert" });
 }
-export function uiConfirm(message, title = "Confirm Action") {
-  return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm" });
+export function uiConfirm(title, message = "") {
+  return openCeroDialog({ title: String(title ?? "Confirm Action"), message: String(message ?? ""), mode: "confirm" });
 }
 export function uiConfirmId(message, expectedId, title = "Confirm Destruction", actionLabel = "Remove") {
   return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm-id", expectedId: String(expectedId ?? ""), actionLabel });
 }
-export function uiPrompt(message, defaultValue = "", title = "Input Required") {
-  return openCeroDialog({ title, message: String(message ?? ""), mode: "prompt", defaultValue });
+export function uiPrompt(title, message = "", defaultValue = "") {
+  return openCeroDialog({ title: String(title ?? "Input Required"), message: String(message ?? ""), mode: "prompt", defaultValue });
 }
 
 export function flash(msg, isErr = false) {

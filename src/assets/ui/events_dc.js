@@ -36,14 +36,20 @@ export async function handleDcClick(e, ctx) {
       return true;
     }
     if (e.target.id === "copy-join-info-btn" && state.cluster) {
-      const payload = JSON.stringify({
-        cluster_name: state.cluster.cluster_name,
-        endpoint: `${window.location.protocol}//${window.location.hostname}:${window.location.port || "8006"}`,
-        sha256: state.tlsCert?.sha256 || state.tlsCert?.fingerprint || "",
-        join_token: state.cluster.join_token || "",
-      });
-      navigator.clipboard?.writeText(payload).catch(() => {});
-      flash("Cluster Join Information copied.");
+      try {
+        const res = await api("/cluster/join-info", "POST", {});
+        const d = res?.data || {};
+        const payload = JSON.stringify({
+          cluster_name: d.cluster_name || state.cluster.cluster_name,
+          endpoint: `${window.location.protocol}//${window.location.hostname}:${window.location.port || "8006"}`,
+          sha256: state.tlsCert?.sha256 || state.tlsCert?.fingerprint || "",
+          join_token: d.join_token || "",
+        });
+        await navigator.clipboard?.writeText(payload);
+        flash("Cluster Join Information copied. Treat join_token as an admin secret.");
+      } catch (err) {
+        await uiAlert("Copy Join Info Failed", err.message || "Admin access required.");
+      }
       return true;
     }
     const tfaBtn = e.target.closest("[data-user-tfa]");
@@ -520,7 +526,7 @@ export async function handleDcClick(e, ctx) {
       const vnet = sdnAlloc.dataset.sdnAlloc;
       try {
         const r = await api("/sdn/ipam/allocate", "POST", { vnet });
-        await uiAlert(`Next Free IP on '${vnet}': ${r.ip}`, "SDN IPAM Allocate");
+        await uiAlert("SDN IPAM Allocate", `Next Free IP on '${vnet}': ${r.ip}`);
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
@@ -896,7 +902,7 @@ export async function handleDcSubmit(e, formId, ctx) {
       const fd = new FormData(e.target);
       const dry_run = fd.get("dry_run") === "1";
       const storage = String(fd.get("storage") || "local");
-      if (!dry_run && !(await uiConfirm(`Permanently delete unretained backups on '${storage}'?`, "Run Backup Prune"))) return true;
+      if (!dry_run && !(await uiConfirm("Run Backup Prune", `Permanently delete unretained backups on '${storage}'?`))) return true;
       try {
         const r = await api("/backups/prune", "POST", {
           storage,

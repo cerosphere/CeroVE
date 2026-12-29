@@ -110,9 +110,9 @@ export function renderVmView(t, host, toolbar) {
         </div>
         <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time per-VM telemetry (/proc/${vm.pid || "-"} &amp; tap${vm.id}i*)</span></div>
           <div class="spec-grid">
-            ${renderSvgChart("CPU usage (%)", vh.cpu.length > 1 ? vh.cpu : [cpuPct, cpuPct], 100, "#007368", "%")}
-            ${renderSvgChart("Memory usage (%)", vh.mem.length > 1 ? vh.mem : [memPct, memPct], 100, "#2563eb", "%")}
-            ${renderSvgChart("Disk IO (KB/s)", vh.io.length > 1 ? vh.io : [0, 0], 0, "#7c3aed", " KB/s")}
+            ${renderSvgChart("CPU usage (%)", vh.cpu.length > 1 ? vh.cpu : [cpuPct, cpuPct], 100, "#0193F8", "%")}
+            ${renderSvgChart("Memory usage (%)", vh.mem.length > 1 ? vh.mem : [memPct, memPct], 100, "#304FF9", "%")}
+            ${renderSvgChart("Disk IO (KB/s)", vh.io.length > 1 ? vh.io : [0, 0], 0, "#01E4FA", " KB/s")}
             ${renderSvgChart("Network traffic (KB/s)", running && vh.net.length > 1 ? vh.net : [0, 0], 0, "#d97706", " KB/s")}
           </div>
         </section>`;

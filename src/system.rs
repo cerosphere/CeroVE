@@ -15,6 +15,13 @@ const ALLOWED_SERVICES: &[&str] = &[
     "cero-daemon",
     "cero-statd",
     "cero-ha",
+    "cero-waf",
+    "smbd",
+    "corosync",
+    "frr",
+    "chrony",
+    "systemd-timesyncd",
+    "smartd",
     "lxcfs",
     "ssh",
     "nftables",
@@ -592,12 +599,7 @@ pub async fn dispatch_notification_filtered(
         let mail_path = format!("/run/cero-ve/notify-{}-{stamp}.eml", std::process::id());
         let netrc_path = format!("/run/cero-ve/notify-{}-{stamp}.netrc", std::process::id());
         let eml = format!("From: {safe_from}\r\nTo: {safe_to}\r\nSubject: {safe_subject}\r\n\r\n{rendered_body}\r\n");
-        let _ = fs::write(&mail_path, eml);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&mail_path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::auth::write_secret_new_file(&mail_path, eml.as_bytes());
         let mut cmd = tokio::process::Command::new("curl");
         cmd.args([
             "-sf",
@@ -617,13 +619,14 @@ pub async fn dispatch_notification_filtered(
         }
         let has_auth = !cfg.smtp_user.trim().is_empty();
         if has_auth {
-            let line = format!("machine {} login {} password {}\n", cfg.smtp_host.trim(), cfg.smtp_user.trim(), cfg.smtp_pass);
-            let _ = fs::write(&netrc_path, line);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&netrc_path, fs::Permissions::from_mode(0o600));
-            }
+            let clean_netrc = |s: &str| s.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect::<String>();
+            let line = format!(
+                "machine {} login {} password {}\n",
+                clean_netrc(cfg.smtp_host.trim()),
+                clean_netrc(cfg.smtp_user.trim()),
+                clean_netrc(&cfg.smtp_pass)
+            );
+            let _ = crate::auth::write_secret_new_file(&netrc_path, line.as_bytes());
             cmd.args(["--netrc-file", &netrc_path]);
         }
         let out = cmd.output().await;

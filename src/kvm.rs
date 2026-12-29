@@ -2204,6 +2204,10 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
     })
 }
 
+fn is_windows_os(os_type: &str) -> bool {
+    matches!(os_type, "windows" | "win10" | "win11")
+}
+
 pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = get_vm_config(id)?;
@@ -2361,7 +2365,7 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
             .collect();
     }
     if let Some(os) = req.os_type {
-        if matches!(os.as_str(), "linux" | "windows" | "other") {
+        if matches!(os.as_str(), "linux" | "windows" | "win10" | "win11" | "other") {
             cfg.os_type = os;
         }
     }
@@ -2544,7 +2548,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
 
     if Path::new("/dev/kvm").exists() {
         let model = resolve_qemu_cpu_model(&cfg.cpu_type);
-        let cpu_flag = if cfg.os_type == "windows" {
+        let cpu_flag = if is_windows_os(&cfg.os_type) {
             format!("{model},hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time")
         } else {
             model
@@ -2572,7 +2576,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         cmd.args(["-loadvm", "cero-hibernate"]);
     }
 
-    if cfg.os_type == "windows" || cfg.localtime {
+    if is_windows_os(&cfg.os_type) || cfg.localtime {
         cmd.args(["-rtc", "base=localtime,driftfix=slew"]);
     }
 
@@ -3338,9 +3342,6 @@ pub fn rollback_snapshot(id: u32, name: &str) -> Result<(), String> {
 
 pub fn delete_snapshot(id: u32, name: &str) -> Result<(), String> {
     let clean = sanitize_tag(name)?;
-    let mut meta = load_snaps_meta(id);
-    meta.retain(|s| s.tag != clean);
-    let _ = fs::write(snaps_meta_path(id), serde_json::to_string_pretty(&meta).unwrap_or_default());
     let cfg_opt = get_vm_config(id).ok();
     let handled_primary_blk = cfg_opt.as_ref().is_some_and(|c| !c.volume_uri.is_empty());
     if handled_primary_blk {
@@ -3360,6 +3361,9 @@ pub fn delete_snapshot(id: u32, name: &str) -> Result<(), String> {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
     }
+    let mut meta = load_snaps_meta(id);
+    meta.retain(|s| s.tag != clean);
+    let _ = fs::write(snaps_meta_path(id), serde_json::to_string_pretty(&meta).unwrap_or_default());
     if let Some(ref cfg) = cfg_opt {
         for idx in 1..=cfg.extra_disks.len() {
             if let Some(m) = cfg.extra_disk_meta.get(idx - 1) {

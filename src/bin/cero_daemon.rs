@@ -666,6 +666,7 @@ async fn main() {
         .route("/api/v1/tasks/{id}/stream", get(api_task_stream))
         .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
         .route("/api/v1/cluster", get(api_get_cluster))
+        .route("/api/v1/cluster/join-info", post(api_cluster_join_info))
         .route("/api/v1/cluster/status", get(api_cluster_status))
         .route("/api/v1/cluster/resources", get(api_cluster_resources))
         .route("/api/v1/cluster/peers", get(api_cluster_peers))
@@ -861,6 +862,7 @@ async fn main() {
         .route("/api/v1/storage/volumes/{name}", delete(api_delete_orphan_volume))
         .route("/api/v1/storage/snippets", get(api_list_snippets).post(api_save_snippet))
         .route("/api/v1/storage/snippets/{name}", get(api_read_snippet).delete(api_delete_snippet))
+        .layer(middleware::from_fn(csrf_guard_mw))
         .layer(middleware::from_fn(quorum_write_gate_mw))
         .with_state(state);
 
@@ -1222,7 +1224,11 @@ async fn api_webauthn_reg_finish(
     if !state.auth.consume_webauthn_challenge(&req.challenge, Some(&info.username)).await {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid or expired WebAuthn challenge" }))).into_response();
     }
-    match verify_webauthn_registration(&req.challenge, &req.client_data_json, &req.attestation_object) {
+    let exp_host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok());
+    match verify_webauthn_registration(&req.challenge, &req.client_data_json, &req.attestation_object, exp_host) {
         Ok((id, x, y, sign_count)) => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let label = req.label.unwrap_or_else(|| "Security Key".into()).trim().chars().take(48).collect::<String>();
@@ -1345,7 +1351,11 @@ async fn api_tfa_finish(
                 match state.auth.consume_webauthn_challenge_user(ch).await {
                     Some(exp_user) if exp_user == pending.username => match get_webauthn_cred(id) {
                         Some(cred) if cred.username == pending.username => {
-                            match verify_webauthn_assertion(&cred, ch, cdj, ad, sig) {
+                            let exp_host = in_headers
+                                .get("x-forwarded-host")
+                                .or_else(|| in_headers.get(header::HOST))
+                                .and_then(|v| v.to_str().ok());
+                            match verify_webauthn_assertion(&cred, ch, cdj, ad, sig, exp_host) {
                                 Ok(new_cnt) => {
                                     let _ = update_webauthn_sign_count(&cred.id, new_cnt);
                                     Ok(())
@@ -3073,14 +3083,27 @@ async fn api_delete_snippet(State(state): State<AppState>, headers: HeaderMap, Q
 }
 
 async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut cl = load_cluster();
-    if !info.is_admin() || info.username == "@cluster" {
-        if let Some(ref mut c) = cl {
+    // Never expose raw cluster join_token on GET.
+    if let Some(ref mut c) = cl {
+        if !c.join_token.is_empty() {
             c.join_token = "********".into();
         }
     }
     Json(json!({ "data": cl })).into_response()
+}
+
+async fn api_cluster_join_info(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if info.username == "@cluster" {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cluster token cannot retrieve join token" }))).into_response();
+    }
+    let Some(cl) = load_cluster() else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Cluster not initialized" }))).into_response();
+    };
+    record_audit(&info.username, "cluster-join-info", &cl.cluster_name, true, "Copied join token");
+    Json(json!({ "data": { "cluster_name": cl.cluster_name, "join_token": cl.join_token } })).into_response()
 }
 
 async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, Json(mut req): Json<CreateClusterRequest>) -> impl IntoResponse {
@@ -4350,13 +4373,11 @@ async fn api_refresh_updates(State(state): State<AppState>, headers: HeaderMap) 
 }
 
 async fn api_get_notifications(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut cfg = get_notification_config();
-    if !info.is_admin() {
-        if !cfg.smtp_pass.is_empty() { cfg.smtp_pass = "********".into(); }
-        if !cfg.gotify_token.is_empty() { cfg.gotify_token = "********".into(); }
-        if !cfg.webhook_url.is_empty() { cfg.webhook_url = "********".into(); }
-    }
+    if !cfg.smtp_pass.is_empty() { cfg.smtp_pass = "********".into(); }
+    if !cfg.gotify_token.is_empty() { cfg.gotify_token = "********".into(); }
+    if !cfg.webhook_url.is_empty() { cfg.webhook_url = "********".into(); }
     Json(json!({ "data": cfg })).into_response()
 }
 
@@ -4474,6 +4495,51 @@ async fn api_ceph_osd(
     }
 }
 
+async fn csrf_guard_mw(req: Request<Body>, next: Next) -> Response {
+    let method = req.method().as_str();
+    let is_mutation = matches!(method, "POST" | "PUT" | "PATCH" | "DELETE");
+    let path = req.uri().path();
+    let is_login = matches!(path, "/api/v1/auth/login" | "/api/v1/auth/tfa/finish");
+    if is_mutation && !is_login {
+        let headers = req.headers();
+        let has_cookie = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("CeroSession="));
+        let has_api_token = headers.get(header::AUTHORIZATION).is_some()
+            || headers.get("x-cero-cluster-token").is_some();
+        if has_cookie && !has_api_token {
+            let sfs = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if sfs.eq_ignore_ascii_case("cross-site") {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cross-site request blocked (CSRF)" }))).into_response();
+            }
+            if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+                let host = headers
+                    .get("x-forwarded-host")
+                    .or_else(|| headers.get(header::HOST))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let origin_hp = origin
+                    .strip_prefix("https://")
+                    .or_else(|| origin.strip_prefix("http://"))
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("");
+                fn host_only(s: &str) -> &str {
+                    if let Some(r) = s.strip_prefix('[') {
+                        r.split(']').next().unwrap_or("")
+                    } else {
+                        s.split(':').next().unwrap_or("")
+                    }
+                }
+                if !host.is_empty() && !host_only(origin_hp).eq_ignore_ascii_case(host_only(host)) {
+                    return (StatusCode::FORBIDDEN, Json(json!({ "error": "Origin mismatch (CSRF)" }))).into_response();
+                }
+            }
+        }
+    }
+    next.run(req).await
+}
+
 async fn quorum_write_gate_mw(req: Request<Body>, next: Next) -> Response {
     if is_quorum_gated_mutation(req.method().as_str(), req.uri().path()) {
         let check = tokio::task::spawn_blocking(ensure_cluster_write_quorum)
@@ -4509,13 +4575,11 @@ async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 async fn api_list_realms(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut list = list_realms();
-    if !info.is_admin() {
-        for r in &mut list {
-            if !r.client_secret.is_empty() {
-                r.client_secret = "********".into();
-            }
+    for r in &mut list {
+        if !r.client_secret.is_empty() {
+            r.client_secret = "********".into();
         }
     }
     Json(json!({ "data": list })).into_response()
@@ -4584,9 +4648,9 @@ async fn api_sync_realm(
 }
 
 async fn api_get_acme(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut cfg = get_acme_config();
-    if !info.is_admin() && !cfg.dns_api_token.is_empty() {
+    if !cfg.dns_api_token.is_empty() {
         cfg.dns_api_token = "********".into();
     }
     Json(json!({ "data": cfg })).into_response()

@@ -85,7 +85,10 @@ impl TaskStore {
         let _ = fs::create_dir_all(TASKS_DIR);
         let vec: Vec<&TaskEntry> = guard.iter().collect();
         if let Ok(json) = serde_json::to_string(&vec) {
-            let _ = fs::write(TASKS_INDEX, json);
+            let tmp = format!("{TASKS_INDEX}.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, TASKS_INDEX);
+            }
         }
     }
 
@@ -122,7 +125,11 @@ impl TaskStore {
             pid: None,
         };
         if guard.len() >= 200 {
-            guard.pop_back();
+            if let Some(evicted) = guard.pop_back() {
+                if self.persist_enabled {
+                    let _ = fs::remove_file(Self::log_path(&evicted.id));
+                }
+            }
         }
         guard.push_front(entry);
         self.persist_snapshot(&guard);
@@ -220,9 +227,28 @@ impl TaskStore {
 
     pub async fn get_detail(&self, id: &str) -> Option<(TaskEntry, Vec<String>)> {
         let entry = self.entries.read().await.iter().find(|e| e.id == id).cloned()?;
-        let mut lines: Vec<String> = fs::read_to_string(Self::log_path(id))
+        const MAX_LOG_BYTES: u64 = 512 * 1024;
+        let mut lines: Vec<String> = fs::File::open(Self::log_path(id))
             .ok()
-            .map(|s| s.lines().map(String::from).collect())
+            .and_then(|mut f| {
+                use std::io::{Read, Seek, SeekFrom};
+                let len = f.metadata().ok()?.len();
+                let mut truncated = false;
+                if len > MAX_LOG_BYTES {
+                    let _ = f.seek(SeekFrom::Start(len - MAX_LOG_BYTES));
+                    truncated = true;
+                }
+                let mut buf = String::new();
+                f.read_to_string(&mut buf).ok()?;
+                let mut out: Vec<String> = buf.lines().map(String::from).collect();
+                if truncated {
+                    if !out.is_empty() {
+                        out.remove(0);
+                    }
+                    out.insert(0, "... (older log output truncated, showing last 512 KiB) ...".into());
+                }
+                Some(out)
+            })
             .unwrap_or_default();
         if lines.is_empty() && !entry.output.is_empty() {
             lines.push(entry.output.clone());

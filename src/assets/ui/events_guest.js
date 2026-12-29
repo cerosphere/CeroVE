@@ -639,7 +639,7 @@ export async function handleGuestClick(e, ctx) {
         const r = await api("/backups/verify", "POST", { name, storage });
         flash(r.message || `Verified ${name}.`);
       } catch (err) {
-        await uiAlert(`Verification failed for ${name}: ${err.message}`, "Backup Verify");
+        await uiAlert("Backup Verify", `Verification failed for ${name}: ${err.message}`);
       }
       return true;
     }

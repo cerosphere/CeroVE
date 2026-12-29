@@ -2095,10 +2095,11 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
                 Err(e) => errors.push(format!("VM {vmid}: {e}")),
             }
             if let Ok(all) = list_backups_in(st) {
-                let prefix = format!("cero-backup-vm-{vmid}-");
+                let prefix_cero = format!("cero-backup-vm-{vmid}-");
+                let prefix_vzdump = format!("vzdump-qemu-{vmid}-");
                 let matching: Vec<_> = all
                     .into_iter()
-                    .filter(|b| b.name.starts_with(&prefix))
+                    .filter(|b| b.name.starts_with(&prefix_cero) || b.name.starts_with(&prefix_vzdump))
                     .collect();
                 let to_del = select_gfs_to_delete_ext(
                     &matching,
@@ -2117,9 +2118,16 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
     let count = created_files.len();
     for mut f in created_files {
         if rcfg.auto_encrypt && !rcfg.encryption_key.trim().is_empty() {
-            if let Ok(enc) = encrypt_backup_in(st, &f).await {
-                let _ = delete_backup_in(st, &f);
-                f = enc;
+            match encrypt_backup_in(st, &f).await {
+                Ok(enc) => {
+                    let _ = delete_backup_in(st, &f);
+                    f = enc;
+                }
+                Err(e) => {
+                    // Fail closed: never upload plaintext backup when auto_encrypt is enabled.
+                    errors.push(format!("Encrypt {f} failed (skipped remote sync): {e}"));
+                    continue;
+                }
             }
         }
         if rcfg.auto_sync {
@@ -3116,16 +3124,31 @@ pub async fn extract_backup_file(storage: Option<&str>, name: &str, inner_path: 
     if !path.exists() {
         return Err(format!("Backup '{clean}' not found"));
     }
+    const MAX_EXTRACT_BYTES: usize = 64 * 1024 * 1024;
     let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
-    let out = tokio::process::Command::new("tar")
+    let mut child = tokio::process::Command::new("tar")
         .args([zflag, "-xOf", &path.to_string_lossy(), "--", inner])
-        .output()
-        .await
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("tar extract failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    let stdout = child.stdout.take().ok_or("tar stdout unavailable")?;
+    let mut stderr = child.stderr.take().ok_or("tar stderr unavailable")?;
+    let mut buf = Vec::new();
+    use tokio::io::AsyncReadExt;
+    let mut limited = stdout.take((MAX_EXTRACT_BYTES + 1) as u64);
+    limited.read_to_end(&mut buf).await.map_err(|e| format!("tar read failed: {e}"))?;
+    if buf.len() > MAX_EXTRACT_BYTES {
+        let _ = child.kill().await;
+        return Err(format!("Extracted file exceeds {} MiB limit", MAX_EXTRACT_BYTES / (1024 * 1024)));
     }
-    Ok(out.stdout)
+    let status = child.wait().await.map_err(|e| format!("tar wait failed: {e}"))?;
+    if !status.success() {
+        let mut err_buf = Vec::new();
+        let _ = stderr.read_to_end(&mut err_buf).await;
+        return Err(String::from_utf8_lossy(&err_buf).trim().to_string());
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
