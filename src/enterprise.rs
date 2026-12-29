@@ -71,13 +71,20 @@ pub struct QuorumStatus {
 // --- Ceph Distributed Storage ---
 
 pub fn ceph_status() -> CephOverview {
-    let Ok(out) = Command::new("ceph").args(["-s"]).output() else {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "-s"]).output() else {
         return CephOverview {
             installed: false,
             health: "NOT_INSTALLED".into(),
             summary: "Ceph CLI not installed. Click 'Install Ceph' or run apt install ceph.".into(),
         };
     };
+    if out.status.code() == Some(127) {
+        return CephOverview {
+            installed: false,
+            health: "NOT_INSTALLED".into(),
+            summary: "Ceph CLI not installed. Click 'Install Ceph' or run apt install ceph.".into(),
+        };
+    }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let health = if text.contains("HEALTH_OK") {
         "HEALTH_OK"
@@ -173,7 +180,7 @@ pub struct CephPoolView {
 }
 
 pub fn list_ceph_pools() -> Vec<CephPoolView> {
-    let Ok(out) = Command::new("ceph").args(["osd", "lspools"]).output() else {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "osd", "lspools"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -479,7 +486,7 @@ pub fn delete_ceph_pool(name: &str) -> Result<String, String> {
 }
 
 pub fn list_ceph_osds() -> Vec<serde_json::Value> {
-    let Ok(out) = Command::new("ceph").args(["osd", "tree", "-f", "json"]).output() else {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "osd", "tree", "-f", "json"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -892,8 +899,8 @@ pub fn ceph_rgw_status() -> serde_json::Value {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
         .unwrap_or(false);
-    let status_json = Command::new("ceph")
-        .args(["status", "-f", "json"])
+    let status_json = Command::new("timeout")
+        .args(["-k", "2", "5", "ceph", "status", "-f", "json"])
         .output()
         .ok()
         .filter(|o| o.status.success())

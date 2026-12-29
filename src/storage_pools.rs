@@ -236,7 +236,7 @@ fn pool_usage(pool: &StoragePool) -> (u64, u64) {
         return (0, 0);
     }
     if pool.kind == "rbd" {
-        if let Ok(out) = Command::new("ceph").args(["df", "-f", "json"]).output() {
+        if let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "df", "-f", "json"]).output() {
             if out.status.success() {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                     if let Some(arr) = v.get("pools").and_then(|x| x.as_array()) {

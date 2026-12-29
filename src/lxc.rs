@@ -1197,8 +1197,8 @@ pub(crate) fn rbd_unmap_if_mapped(pool: &str, image: &str) {
 }
 
 fn query_rbd_size_bytes(pool: &str, image: &str) -> Option<u64> {
-    let out = Command::new("rbd")
-        .args(["info", "--format", "json", &format!("{pool}/{image}")])
+    let out = Command::new("timeout")
+        .args(["-k", "2", "5", "rbd", "info", "--format", "json", &format!("{pool}/{image}")])
         .output()
         .ok()?;
     if !out.status.success() {

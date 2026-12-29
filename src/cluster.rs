@@ -496,7 +496,7 @@ pub fn cluster_config_state() -> ClusterConfigState {
                     .unwrap_or(true);
                 (evaluate_cached_quorum(raw, now_secs, QUORUM_CACHE_MAX_AGE_SECS).unwrap_or(false), stale)
             }
-            None => (true, false),
+            None => (false, true),
         };
         (
             cached,
@@ -1497,6 +1497,14 @@ pub async fn proxy_peer_api(
 }
 
 /// Forward a multipart upload from coordinator to a peer node.
+static PROXY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn proxy_tmp_id() -> String {
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = PROXY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{ns}-{seq}", std::process::id())
+}
+
 pub async fn proxy_peer_upload(
     node_name: &str,
     api_path: &str,
@@ -1517,7 +1525,7 @@ pub async fn proxy_peer_upload(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
     let fname = if safe_name.is_empty() { "upload.bin".to_string() } else { safe_name };
-    let tmp_path = format!("/run/cero-ve/proxy-up-{}-{}.tmp", std::process::id(), now_secs());
+    let tmp_path = format!("/run/cero-ve/proxy-up-{}.tmp", proxy_tmp_id());
     crate::auth::write_secret_file(Path::new(&tmp_path), "")?;
     fs::write(&tmp_path, bytes).map_err(|e| format!("Failed writing proxy temp file: {e}"))?;
 
@@ -1584,7 +1592,7 @@ pub async fn proxy_peer_download_bytes(
             hdrs.push_str(&h);
         }
     }
-    let hdr_file = format!("/run/cero-ve/proxy-dl-{}-{}.hdr", std::process::id(), now_secs());
+    let hdr_file = format!("/run/cero-ve/proxy-dl-{}.hdr", proxy_tmp_id());
     let _ = fs::create_dir_all("/run/cero-ve");
     let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
     let mut cmd = tokio::process::Command::new("curl");
@@ -2784,6 +2792,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 }
             }
         }
+        let mut blk_complete_err: Option<String> = None;
         if has_local_blk {
             for drv in &local_drive_ids {
                 let job_cmd = if done {
@@ -2792,7 +2801,13 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                     format!("{{\"execute\":\"block-job-cancel\",\"arguments\":{{\"device\":\"{drv}\"}}}}\n")
                 };
                 let _ = reader.get_mut().write_all(job_cmd.as_bytes()).await;
-                let _ = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await;
+                if let Ok(rep) = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await {
+                    if done && rep.get("error").is_some() {
+                        blk_complete_err = Some(format!("block-job-complete failed for '{drv}': {rep}"));
+                    }
+                } else if done {
+                    blk_complete_err = Some(format!("block-job-complete timed out for '{drv}'"));
+                }
             }
             let _ = tokio::process::Command::new("ssh")
                 .args([
@@ -2808,9 +2823,11 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         if let Some(mut tc) = tunnel_child {
             let _ = tc.kill().await;
         }
-        if !done {
-            cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
-            return Err(qmp_err.unwrap_or_else(|| "Live migration timed out before QMP completion (source VM preserved)".into()));
+        if !done || blk_complete_err.is_some() {
+            if !done {
+                cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+            }
+            return Err(blk_complete_err.or(qmp_err).unwrap_or_else(|| "Live migration timed out before QMP completion (source VM preserved)".into()));
         }
         let _ = crate::kvm::stop_vm(vmid, true);
         let _ = fs::remove_file(&cfg);
@@ -2820,7 +2837,12 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         let _ = fs::remove_dir_all(&tpm_dir);
         for (src_p, _, is_shared, _) in &disk_transfers {
             if !*is_shared {
-                let _ = fs::remove_file(src_p);
+                let s_str = src_p.to_string_lossy();
+                if s_str.starts_with("rbd:") || s_str.starts_with("/dev/") {
+                    eprintln!("cero-ve migrate: skipping file unlink for block volume '{s_str}' (remove manually if needed)");
+                } else {
+                    let _ = fs::remove_file(src_p);
+                }
             }
         }
         let mut ha_list = list_ha_resources();

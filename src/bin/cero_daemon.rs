@@ -1866,7 +1866,7 @@ async fn api_cluster_resources(
         }
     }
     if priv_reader && want("storage") {
-        for p in list_pools() {
+        for p in tokio::task::spawn_blocking(list_pools).await.unwrap_or_default() {
             items.push(json!({
                 "type": "storage",
                 "id": format!("storage/{host}/{}", p.id),
@@ -3817,7 +3817,8 @@ async fn api_sync_cluster(State(state): State<AppState>, headers: HeaderMap) -> 
 
 async fn api_list_pools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_pools() })).into_response()
+    let data = tokio::task::spawn_blocking(list_pools).await.unwrap_or_default();
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_add_pool(
@@ -4465,7 +4466,11 @@ async fn api_save_note(
 
 async fn api_ceph_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": ceph_status() })).into_response()
+    let data = match tokio::task::spawn_blocking(ceph_status).await {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_ceph_install(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -5726,7 +5731,8 @@ async fn api_ceph_bootstrap(State(state): State<AppState>, headers: HeaderMap, J
 
 async fn api_list_ceph_pools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_ceph_pools() })).into_response()
+    let data = tokio::task::spawn_blocking(list_ceph_pools).await.unwrap_or_default();
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_create_ceph_pool(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CephPoolRequest>) -> impl IntoResponse {
@@ -7128,7 +7134,8 @@ async fn api_ceph_join(State(state): State<AppState>, headers: HeaderMap) -> imp
 
 async fn api_list_ceph_osds(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_ceph_osds() })).into_response()
+    let data = tokio::task::spawn_blocking(list_ceph_osds).await.unwrap_or_default();
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_delete_ceph_pool(
