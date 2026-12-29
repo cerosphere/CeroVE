@@ -44,6 +44,13 @@ APT_EOF
 fi
 
 chmod 0755 /usr/sbin/cero-banner /usr/sbin/cero-waf-geoip-update /etc/network/if-up.d/cero-banner 2>/dev/null || true
+# Allow systemd 257+ (e.g. Ubuntu 26.04) credential/namespace mounts inside unprivileged nested LXC containers
+if [ -f /etc/apparmor.d/lxc/lxc-default-with-nesting ] && ! grep -q '/run/systemd/mount-rootfs/run/credentials/' /etc/apparmor.d/lxc/lxc-default-with-nesting 2>/dev/null; then
+  sed -i '/^}/i \  mount options=(rw,move) -> /run/credentials/,\n  mount options=(rw,move) -> /run/credentials/**,\n  mount options=(ro,nosuid,nodev,noexec,remount,nosymfollow,bind) -> /run/systemd/mount-rootfs/run/credentials/**,\n  mount options=(rw,nosuid,nodev,noexec) fstype=proc -> /run/systemd/namespace-*/,' /etc/apparmor.d/lxc/lxc-default-with-nesting || true
+  if command -v apparmor_parser >/dev/null 2>&1 && [ -f /etc/apparmor.d/lxc-containers ]; then
+    apparmor_parser -r -W /etc/apparmor.d/lxc-containers 2>/dev/null || true
+  fi
+fi
 sysctl -p /etc/sysctl.d/99-cero-console.conf >/dev/null 2>&1 || true
 /usr/sbin/cero-banner >/dev/null 2>&1 || true
 

@@ -2409,9 +2409,9 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
                 "stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'export TERM=xterm-256color; if [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi'"
             )
         } else {
-            // Allocate an in-container PTY via script so /bin/login displays the TTY login prompt immediately
+            // Allocate an in-container PTY via script and reset termios sane so util-linux 2.41+ /bin/login never loops
             format!(
-                "stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'export TERM=xterm-256color; if [ -x /usr/bin/script ] && [ -x /bin/login ]; then exec /usr/bin/script -qfc /bin/login /dev/null; elif [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi'"
+                "stty cols {cols} rows {rows} 2>/dev/null; exec lxc-attach -n {clean} -- /bin/sh -c 'export TERM=xterm-256color; if [ -x /usr/bin/script ] && [ -x /bin/login ]; then exec /usr/bin/script -qfc \"stty cols {cols} rows {rows} sane 2>/dev/null; exec /bin/login\" /dev/null; elif [ -x /bin/bash ]; then exec /bin/bash -l; else exec /bin/sh -l; fi'"
             )
         }
     } else {
