@@ -8,17 +8,36 @@ use cero_core::sdn::run_due_replications;
 #[tokio::main]
 async fn main() {
     println!(
-        "cero-ha v{} started (HA Watchdog 15s + Backup, Replication, ACME & Cluster Auto-Sync 60s)",
+        "cero-ha v{} started (isolated workers: HA 15s, Backup/PBS/Replication/Sync/ACME 60s)",
         env!("CARGO_PKG_VERSION")
     );
+    // Isolate slow backup/PBS/replication jobs so they never stall cluster sync or HA.
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            run_due_schedules().await;
+        }
+    });
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            run_due_pbs_jobs().await;
+        }
+    });
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            run_due_replications().await;
+        }
+    });
     tokio::spawn(async {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         let mut ticks = 0u64;
         loop {
             interval.tick().await;
-            run_due_schedules().await;
-            run_due_pbs_jobs().await;
-            run_due_replications().await;
             if ticks % 1440 == 0 {
                 match maybe_auto_renew_acme().await {
                     Ok(Some(msg)) => println!("cero-ha ACME: {msg}"),

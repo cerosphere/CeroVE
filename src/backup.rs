@@ -924,20 +924,33 @@ pub async fn restore_backup_opts_ext(
         }
         let stem_base = clean.trim_end_matches(".enc");
         let tmp_dec = PathBuf::from(format!("/var/tmp/cero-dec-{}-{}.tmp", now_secs(), std::process::id()));
-        let out = tokio::process::Command::new("openssl")
-            .env("CERO_BAK_KEY", pass.trim())
-            .args([
-                "enc", "-d", "-aes-256-cbc", "-pbkdf2",
-                "-in", &archive_path.to_string_lossy(),
-                "-out", &tmp_dec.to_string_lossy(),
-                "-pass", "env:CERO_BAK_KEY",
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("openssl decrypt failed: {e}"))?;
-        if !out.status.success() {
-            let _ = fs::remove_file(&tmp_dec);
-            return Err("Backup decryption failed (wrong encryption key?)".into());
+        if is_aead_gcm_file(&archive_path) {
+            let p_src = archive_path.clone();
+            let p_dst = tmp_dec.clone();
+            let key_s = pass.trim().to_string();
+            let dec_res = tokio::task::spawn_blocking(move || aead_decrypt_file(&p_src, Some(&p_dst), &key_s))
+                .await
+                .map_err(|e| format!("decrypt task failed: {e}"))?;
+            if let Err(e) = dec_res {
+                let _ = fs::remove_file(&tmp_dec);
+                return Err(format!("AEAD backup decryption failed: {e}"));
+            }
+        } else {
+            let out = tokio::process::Command::new("openssl")
+                .env("CERO_BAK_KEY", pass.trim())
+                .args([
+                    "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+                    "-in", &archive_path.to_string_lossy(),
+                    "-out", &tmp_dec.to_string_lossy(),
+                    "-pass", "env:CERO_BAK_KEY",
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("openssl decrypt failed: {e}"))?;
+            if !out.status.success() {
+                let _ = fs::remove_file(&tmp_dec);
+                return Err("Backup decryption failed (wrong encryption key?)".into());
+            }
         }
         let res = restore_backup_from_path(&tmp_dec, stem_base, opts).await;
         let _ = fs::remove_file(&tmp_dec);
@@ -2568,10 +2581,169 @@ pub fn save_remote_backup_config(mut cfg: RemoteBackupConfig) -> Result<RemoteBa
     Ok(cfg)
 }
 
+const AEAD_MAGIC: &[u8; 8] = b"CEROGCM2";
+const AEAD_CHUNK: usize = 1024 * 1024;
+const AEAD_PBKDF2_ITERS: u32 = 100_000;
+
+fn is_aead_gcm_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == AEAD_MAGIC
+}
+
+fn aead_chunk_nonce(base: &[u8; 12], idx: u64, eof: bool) -> ring::aead::Nonce {
+    let mut n = *base;
+    let seq = if eof { idx | (1u64 << 63) } else { idx }.to_le_bytes();
+    for i in 0..8 {
+        n[4 + i] ^= seq[i];
+    }
+    ring::aead::Nonce::assume_unique_for_key(n)
+}
+
+fn aead_derive_key(passphrase: &str, salt: &[u8; 16]) -> Result<ring::aead::LessSafeKey, String> {
+    let mut key_bytes = [0u8; 32];
+    let iters = std::num::NonZeroU32::new(AEAD_PBKDF2_ITERS).ok_or("invalid iterations")?;
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        salt,
+        passphrase.as_bytes(),
+        &mut key_bytes,
+    );
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key_bytes)
+        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+    Ok(ring::aead::LessSafeKey::new(unbound))
+}
+
+/// Streaming chunked AES-256-GCM encryption (`CEROGCM2`), safe for multi-GiB backups.
+pub fn aead_encrypt_file(src: &Path, dst: &Path, passphrase: &str) -> Result<(), String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::io::{Read, Write};
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; 16];
+    let mut nonce_base = [0u8; 12];
+    rng.fill(&mut salt).map_err(|_| "salt rng failed")?;
+    rng.fill(&mut nonce_base).map_err(|_| "nonce rng failed")?;
+    let key = aead_derive_key(passphrase, &salt)?;
+
+    let mut fin = fs::File::open(src).map_err(|e| format!("open source: {e}"))?;
+    let mut fout = fs::File::create(dst).map_err(|e| format!("create encrypted output: {e}"))?;
+    fout.write_all(AEAD_MAGIC).map_err(|e| e.to_string())?;
+    fout.write_all(&salt).map_err(|e| e.to_string())?;
+    fout.write_all(&nonce_base).map_err(|e| e.to_string())?;
+
+    let mut buf = vec![0u8; AEAD_CHUNK];
+    let mut idx = 0u64;
+    loop {
+        let mut filled = 0usize;
+        while filled < AEAD_CHUNK {
+            let n = fin.read(&mut buf[filled..]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        let mut work = buf[..filled].to_vec();
+        let mut aad_bytes = [0u8; 9];
+        aad_bytes[..8].copy_from_slice(&idx.to_le_bytes());
+        key.seal_in_place_append_tag(
+            aead_chunk_nonce(&nonce_base, idx, false),
+            ring::aead::Aad::from(&aad_bytes),
+            &mut work,
+        )
+        .map_err(|_| "encrypt chunk failed")?;
+        fout.write_all(&(filled as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        fout.write_all(&work).map_err(|e| e.to_string())?;
+        idx += 1;
+    }
+    // Authenticated EOF sentinel blocks truncation attacks.
+    let mut eof_work = Vec::new();
+    let mut eof_aad = [0u8; 9];
+    eof_aad[..8].copy_from_slice(&idx.to_le_bytes());
+    eof_aad[8] = 0xFF;
+    key.seal_in_place_append_tag(
+        aead_chunk_nonce(&nonce_base, idx, true),
+        ring::aead::Aad::from(&eof_aad),
+        &mut eof_work,
+    )
+    .map_err(|_| "encrypt EOF tag failed")?;
+    fout.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
+    fout.write_all(&eof_work).map_err(|e| e.to_string())?;
+    fout.flush().map_err(|e| e.to_string())
+}
+
+/// Streams and authenticates `CEROGCM2`; writes plaintext only when `dst` is `Some`.
+pub fn aead_decrypt_file(src: &Path, dst: Option<&Path>, passphrase: &str) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    let mut fin = fs::File::open(src).map_err(|e| format!("open encrypted: {e}"))?;
+    let mut magic = [0u8; 8];
+    let mut salt = [0u8; 16];
+    let mut nonce_base = [0u8; 12];
+    fin.read_exact(&mut magic).map_err(|_| "Truncated AEAD header")?;
+    if &magic != AEAD_MAGIC {
+        return Err("Not a CEROGCM2 archive".into());
+    }
+    fin.read_exact(&mut salt).map_err(|_| "Truncated AEAD salt")?;
+    fin.read_exact(&mut nonce_base).map_err(|_| "Truncated AEAD nonce")?;
+    let key = aead_derive_key(passphrase, &salt)?;
+    let mut fout = match dst {
+        Some(p) => Some(fs::File::create(p).map_err(|e| format!("create output: {e}"))?),
+        None => None,
+    };
+
+    let mut idx = 0u64;
+    let mut total = 0u64;
+    loop {
+        let mut len_b = [0u8; 4];
+        fin.read_exact(&mut len_b).map_err(|_| "Truncated encrypted archive (missing EOF sentinel)")?;
+        let plain_len = u32::from_le_bytes(len_b) as usize;
+        if plain_len == 0 {
+            let mut tag = [0u8; 16];
+            fin.read_exact(&mut tag).map_err(|_| "Truncated EOF authentication tag")?;
+            let mut eof_aad = [0u8; 9];
+            eof_aad[..8].copy_from_slice(&idx.to_le_bytes());
+            eof_aad[8] = 0xFF;
+            key.open_in_place(
+                aead_chunk_nonce(&nonce_base, idx, true),
+                ring::aead::Aad::from(&eof_aad),
+                &mut tag,
+            )
+            .map_err(|_| "Authentication failed (wrong key or tampered EOF)")?;
+            return Ok(total);
+        }
+        if plain_len > AEAD_CHUNK {
+            return Err("Invalid encrypted chunk size".into());
+        }
+        let mut work = vec![0u8; plain_len + 16];
+        fin.read_exact(&mut work).map_err(|_| "Truncated encrypted chunk")?;
+        let mut aad_bytes = [0u8; 9];
+        aad_bytes[..8].copy_from_slice(&idx.to_le_bytes());
+        let plain = key
+            .open_in_place(
+                aead_chunk_nonce(&nonce_base, idx, false),
+                ring::aead::Aad::from(&aad_bytes),
+                &mut work,
+            )
+            .map_err(|_| "Authentication failed (wrong key or corrupted/tampered backup)")?;
+        if let Some(ref mut w) = fout {
+            w.write_all(plain).map_err(|e| e.to_string())?;
+        }
+        total += plain.len() as u64;
+        idx += 1;
+    }
+}
+
 pub async fn encrypt_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
     let clean = sanitize_filename(name)?;
     let cfg = get_remote_backup_config();
-    if cfg.encryption_key.trim().is_empty() {
+    let pass = cfg.encryption_key.trim().to_string();
+    if pass.is_empty() {
         return Err("Set Backup Encryption Key first under Datacenter -> Backup".into());
     }
     let dir = backups_dir_for(storage);
@@ -2581,21 +2753,20 @@ pub async fn encrypt_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
     }
     let enc_name = format!("{clean}.enc");
     let dst = dir.join(&enc_name);
-    let out = tokio::process::Command::new("openssl")
-        .env("CERO_BAK_KEY", cfg.encryption_key.trim())
-        .args([
-            "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
-            "-in", &src.to_string_lossy(),
-            "-out", &dst.to_string_lossy(),
-            "-pass", "env:CERO_BAK_KEY",
-        ])
-        .output()
+    let tmp = dir.join(format!("{enc_name}.tmp"));
+    let src_c = src.clone();
+    let tmp_c = tmp.clone();
+    let res = tokio::task::spawn_blocking(move || aead_encrypt_file(&src_c, &tmp_c, &pass))
         .await
-        .map_err(|e| format!("openssl encrypt failed: {e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&dst);
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        .map_err(|e| format!("encrypt task failed: {e}"))?;
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(enc_name)
 }
 
@@ -2684,7 +2855,19 @@ pub async fn verify_backup_in(storage: Option<&str>, name: &str) -> Result<Strin
         return Err(format!("Backup '{clean}' is empty (0 bytes)"));
     }
     if clean.ends_with(".enc") {
-        return Ok(format!("Encrypted archive '{clean}' readable ({} bytes); content check requires passphrase", meta.len()));
+        if is_aead_gcm_file(&path) {
+            let cfg = get_remote_backup_config();
+            let pass = cfg.encryption_key.trim().to_string();
+            if pass.is_empty() {
+                return Ok(format!("AEAD encrypted archive '{clean}' readable ({} bytes); set encryption key to verify tags", meta.len()));
+            }
+            let p_c = path.clone();
+            let plain_bytes = tokio::task::spawn_blocking(move || aead_decrypt_file(&p_c, None, &pass))
+                .await
+                .map_err(|e| format!("verify task failed: {e}"))??;
+            return Ok(format!("AEAD AES-256-GCM integrity OK for '{clean}' ({plain_bytes} plaintext bytes verified)"));
+        }
+        return Ok(format!("Legacy encrypted archive '{clean}' readable ({} bytes); content check requires passphrase", meta.len()));
     }
     let path_s = path.to_string_lossy().to_string();
     let (bin, args): (&str, Vec<&str>) = if clean.ends_with(".zst") {
@@ -3154,6 +3337,34 @@ pub async fn extract_backup_file(storage: Option<&str>, name: &str, inner_path: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aead_backup_roundtrip_and_tamper_detection() {
+        let base = std::env::temp_dir().join(format!("cero-aead-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let src = base.join("plain.tar");
+        let enc = base.join("plain.tar.enc");
+        let dec = base.join("out.tar");
+        let payload = b"hello cero-ve backup integrity test payload!";
+        fs::write(&src, payload).unwrap();
+        aead_encrypt_file(&src, &enc, "s3cr3t-pass").expect("encrypt ok");
+        assert!(is_aead_gcm_file(&enc));
+        let n = aead_decrypt_file(&enc, Some(&dec), "s3cr3t-pass").expect("decrypt ok");
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(fs::read(&dec).unwrap(), payload);
+        assert!(aead_decrypt_file(&enc, None, "wrong-pass").is_err());
+        // Flip one byte in ciphertext -> auth tag must fail
+        let mut raw = fs::read(&enc).unwrap();
+        let last = raw.len() - 5;
+        raw[last] ^= 0x01;
+        fs::write(&enc, &raw).unwrap();
+        assert!(aead_decrypt_file(&enc, None, "s3cr3t-pass").is_err());
+        // Truncate EOF sentinel -> must fail
+        raw.truncate(raw.len() - 10);
+        fs::write(&enc, &raw).unwrap();
+        assert!(aead_decrypt_file(&enc, None, "s3cr3t-pass").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn parses_vzdump_lxc_name_and_pct_conf() {
