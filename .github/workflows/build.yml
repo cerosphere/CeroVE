@@ -189,35 +189,19 @@ jobs:
           name: cero-ve-native-artifacts
           path: build
 
-      - name: Build Debian APT repository index (flat repo)
+      - name: Build Debian APT repository index (GPG-signed when APT_GPG_PRIVATE_KEY secret is set)
         shell: bash
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y dpkg-dev apt-utils
-          mkdir -p apt-site/apt
-          cp build/cero-ve-native_*_amd64.deb apt-site/apt/
-          (
-            cd apt-site/apt
-            dpkg-scanpackages -m . /dev/null > Packages
-            gzip -k -f Packages
-            apt-ftparchive \
-              -o APT::FTPArchive::Release::Origin="CeroSphere" \
-              -o APT::FTPArchive::Release::Label="Cero VE" \
-              -o APT::FTPArchive::Release::Codename="trixie" \
-              -o APT::FTPArchive::Release::Architectures="amd64" \
-              release . > Release
-          )
-          cat <<'EOF' > apt-site/index.html
-          <!doctype html>
-          <meta charset="utf-8" />
-          <title>Cero VE Official APT Repository</title>
-          <body style="font-family:monospace;padding:32px;background:#090d16;color:#f5f7fa;">
-            <h1>Cero VE Native APT Repository (Debian 13 Trixie)</h1>
-            <p>Add repository:</p>
-            <pre>echo "deb [trusted=yes] https://cerosphere.github.io/CeroVE/apt ./" | sudo tee /etc/apt/sources.list.d/cero-ve.list
-          sudo apt-get update &amp;&amp; sudo apt-get upgrade -y</pre>
-          </body>
-          EOF
+          sudo apt-get install -y dpkg-dev apt-utils gnupg
+          if [ -n "${APT_GPG_PRIVATE_KEY}" ]; then
+            printf '%s' "${APT_GPG_PRIVATE_KEY}" | gpg --batch --import
+            export APT_GPG_KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/{print $5; exit}')"
+          fi
+          bash packaging/apt/build-signed-repo.sh "build/cero-ve-native_*_amd64.deb" apt-site
 
       - name: Publish APT repository to GitHub Pages (gh-pages)
         uses: peaceiris/actions-gh-pages@v4

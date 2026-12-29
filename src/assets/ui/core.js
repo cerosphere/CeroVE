@@ -1309,6 +1309,14 @@ const I18N_ID = {
   "Top Attack Types": "Jenis Serangan Teratas",
   "Top Target URIs": "URI Target Teratas",
   "Action": "Aksi",
+  "S3 Object Browser & Prune": "Browser Objek S3 & Prune",
+  "Keep last": "Simpan terakhir",
+  "Prune S3": "Prune S3",
+  "Load S3 Objects": "Muat Objek S3",
+  "Loading...": "Memuat...",
+  "Object": "Objek",
+  "Modified": "Diubah",
+  "Pull": "Tarik",
 };
 
 export function applyDomI18n(root = document) {
