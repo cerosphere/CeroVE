@@ -360,7 +360,7 @@ function renderSettingsTab(cfg, status) {
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="enabled" value="1" ${cfg?.enabled ? "checked" : ""} /> Enable HTTP/1.1 Reverse Proxy WAF Listener</label>
       <div class="field-group"><label>Listen Address</label><input name="listen_addr" required value="${esc(cfg?.listen_addr || "0.0.0.0:8088")}" placeholder="0.0.0.0:8088" /></div>
       <div class="field-group"><label>Default Site Mode</label><select name="default_mode">
-        <option value="log" ${(cfg?.default_mode || "log") === "log" ? "selected" : ""}>Log-Only (recommended initially)</option>
+        <option value="log" ${(cfg?.default_mode || "log") === "log" ? "selected" : ""}>Log-Only (default)</option>
         <option value="block" ${cfg?.default_mode === "block" ? "selected" : ""}>Block</option>
       </select></div>
       <div class="field-group"><label>Default Rate Limit (RPM)</label><input type="number" name="default_rate_limit_rpm" min="1" max="100000" value="${Number(cfg?.default_rate_limit_rpm || 120)}" /></div>
