@@ -105,6 +105,185 @@ pub struct HaWatchdogConfig {
     pub softdog_enabled: bool,
 }
 
+const STONITH_FILE: &str = "/etc/cero-ve/stonith.json";
+
+fn default_true_stonith() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StonithDevice {
+    pub node: String,
+    pub kind: String, // "ipmi" | "redfish"
+    pub host: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_true_stonith")]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert_path: String,
+    #[serde(default = "default_true_stonith")]
+    pub enabled: bool,
+}
+
+pub fn list_stonith_devices() -> Vec<StonithDevice> {
+    let mut list: Vec<StonithDevice> = fs::read_to_string(STONITH_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for d in &mut list {
+        d.password = crate::auth::unseal_secret_or_empty(&d.password, "stonith.password");
+    }
+    list
+}
+
+pub fn validate_stonith_device(d: &StonithDevice) -> Result<(), String> {
+    let _ = sanitize_tag(&d.node)?;
+    if !matches!(d.kind.as_str(), "ipmi" | "redfish") {
+        return Err("STONITH kind must be 'ipmi' or 'redfish'".into());
+    }
+    let h = d.host.trim();
+    if h.is_empty() || h.starts_with('-') || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid STONITH host".into());
+    }
+    if d.kind == "redfish" {
+        if d.tls_verify && !h.starts_with("https://") {
+            return Err("Redfish host must start with https:// when tls_verify is enabled".into());
+        }
+        if !h.starts_with("https://") && !h.starts_with("http://") {
+            return Err("Redfish host must start with https:// or http://".into());
+        }
+    }
+    let _ = crate::auth::validate_ca_cert_path(&d.ca_cert_path)?;
+    Ok(())
+}
+
+pub fn upsert_stonith_device(mut dev: StonithDevice) -> Result<Vec<StonithDevice>, String> {
+    dev.node = sanitize_tag(&dev.node)?;
+    dev.kind = dev.kind.trim().to_ascii_lowercase();
+    dev.host = dev.host.trim().trim_end_matches('/').to_string();
+    dev.username = dev.username.trim().to_string();
+    dev.ca_cert_path = crate::auth::validate_ca_cert_path(&dev.ca_cert_path)?;
+    validate_stonith_device(&dev)?;
+    let mut list = list_stonith_devices();
+    if dev.password.is_empty() || dev.password == "********" {
+        if let Some(prev) = list.iter().find(|x| x.node == dev.node) {
+            dev.password = prev.password.clone();
+        } else if dev.password == "********" {
+            dev.password.clear();
+        }
+    }
+    list.retain(|x| x.node != dev.node);
+    list.push(dev);
+    let mut disk = list.clone();
+    for d in &mut disk {
+        d.password = crate::auth::seal_secret(&d.password)?;
+    }
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(Path::new(STONITH_FILE), &json)?;
+    Ok(list)
+}
+
+pub fn delete_stonith_device(node: &str) -> Result<Vec<StonithDevice>, String> {
+    let clean = sanitize_tag(node)?;
+    let mut list = list_stonith_devices();
+    list.retain(|x| x.node != clean);
+    let mut disk = list.clone();
+    for d in &mut disk {
+        d.password = crate::auth::seal_secret(&d.password)?;
+    }
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(Path::new(STONITH_FILE), &json)?;
+    Ok(list)
+}
+
+fn has_enabled_stonith(node: &str) -> bool {
+    list_stonith_devices().iter().any(|d| d.node == node && d.enabled)
+}
+
+pub async fn fence_node(node: &str, action: &str) -> Result<String, String> {
+    let clean = sanitize_tag(node)?;
+    let dev = list_stonith_devices()
+        .into_iter()
+        .find(|d| d.node == clean && d.enabled)
+        .ok_or_else(|| format!("No enabled STONITH device configured for '{clean}'"))?;
+    let act = match action.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        "status" => "status",
+        "reset" | "" => "reset",
+        _ => return Err("STONITH action must be 'reset', 'off', or 'status'".into()),
+    };
+    match dev.kind.as_str() {
+        "ipmi" => {
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "20", "ipmitool", "-I", "lanplus", "-H", &dev.host]);
+            if !dev.username.is_empty() {
+                cmd.args(["-U", &dev.username]);
+            }
+            if !dev.password.is_empty() {
+                cmd.arg("-E").env("IPMI_PASSWORD", &dev.password);
+            }
+            let out = cmd.args(["chassis", "power", act]).output().await.map_err(|e| format!("ipmitool failed: {e}"))?;
+            if !out.status.success() {
+                return Err(if out.status.code() == Some(127) {
+                    "ipmitool not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        "redfish" => {
+            let base = dev.host.trim_end_matches('/');
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "20", "curl", "-sfS", "--max-time", "15"]);
+            if !dev.tls_verify {
+                cmd.arg("-k");
+            } else if !dev.ca_cert_path.trim().is_empty() {
+                cmd.args(["--cacert", dev.ca_cert_path.trim()]);
+            }
+            let mut cfg = String::new();
+            if !dev.username.is_empty() {
+                let u = dev.username.replace('\\', "\\\\").replace('"', "\\\"");
+                let p = dev.password.replace('\\', "\\\\").replace('"', "\\\"");
+                if u.chars().chain(p.chars()).any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                    return Err("Invalid control characters in STONITH credentials".into());
+                }
+                cfg.push_str(&format!("user = \"{u}:{p}\"\n"));
+            }
+            if !cfg.is_empty() {
+                cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
+            }
+            if act == "status" {
+                cmd.arg(format!("{base}/redfish/v1/Systems/1"));
+            } else {
+                let rtype = if act == "off" { "ForceOff" } else { "ForceRestart" };
+                cmd.args([
+                    "-X", "POST",
+                    "-H", "Content-Type: application/json",
+                    "-d", &format!("{{\"ResetType\":\"{rtype}\"}}"),
+                    &format!("{base}/redfish/v1/Systems/1/Actions/ComputerSystem.Reset"),
+                ]);
+            }
+            cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| format!("redfish curl failed: {e}"))?;
+            if !cfg.is_empty() {
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(cfg.as_bytes()).await;
+                }
+            }
+            let out = child.wait_with_output().await.map_err(|e| format!("redfish curl failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Redfish {act} sent to {clean}"))
+        }
+        _ => Err("Unsupported STONITH kind".into()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateClusterRequest {
     pub cluster_name: String,
@@ -997,6 +1176,7 @@ pub async fn run_ha_watchdog() {
     use std::io::Write;
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
     let mut dead_streaks: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut stonith_fenced: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut restart_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut relocate_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut wdt_fd: Option<fs::File> = None;
@@ -1039,6 +1219,7 @@ pub async fn run_ha_watchdog() {
                     if alive {
                         reachable_peers += 1;
                         dead_streaks.insert(peer.name.clone(), 0);
+                        stonith_fenced.remove(&peer.name);
                         let p_cpu = alive_tel
                             .as_ref()
                             .and_then(|v| v.get("telemetry"))
@@ -1066,6 +1247,15 @@ pub async fn run_ha_watchdog() {
                             println!("HA watchdog: fenced dead peer {}", peer.name);
                         }
                         if *cnt >= 3 {
+                            if has_enabled_stonith(&peer.name) && !stonith_fenced.contains(&peer.name) && *cnt % 3 == 0 {
+                                match fence_node(&peer.name, "reset").await {
+                                    Ok(msg) => {
+                                        println!("HA STONITH: fenced {} ({msg})", peer.name);
+                                        stonith_fenced.insert(peer.name.clone());
+                                    }
+                                    Err(e) => eprintln!("HA STONITH failed for {}: {e}", peer.name),
+                                }
+                            }
                             fenced_peers.push(peer.name.clone());
                         }
                     }
@@ -1168,9 +1358,9 @@ pub async fn run_ha_watchdog() {
             let is_failover = !ha.owner_node.is_empty()
                 && ha.owner_node != local_host
                 && (fenced_peers.contains(&ha.owner_node) || owner_in_maint);
-            if is_failover && !owner_in_maint && !load_watchdog_cfg().softdog_enabled {
+            if is_failover && !owner_in_maint && !load_watchdog_cfg().softdog_enabled && !stonith_fenced.contains(&ha.owner_node) {
                 eprintln!(
-                    "HA failover skipped for {}:{} (enable softdog watchdog or maintenance mode to avoid split-brain)",
+                    "HA failover skipped for {}:{} (enable softdog watchdog, STONITH fencing, or maintenance mode to avoid split-brain)",
                     ha.resource_type, ha.vmid
                 );
                 continue;
@@ -3401,6 +3591,8 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
         ("/etc/cero-ve/ha-watchdog.json", "/etc/cero-ve/ha-watchdog.json"),
         ("/etc/cero-ve/ha-maintenance.json", "/etc/cero-ve/ha-maintenance.json"),
+        (STONITH_FILE, STONITH_FILE),
+        ("/etc/cero-ve/qdevice.json", "/etc/cero-ve/qdevice.json"),
         ("/etc/cero-ve/security.json", "/etc/cero-ve/security.json"),
         ("/etc/cero-ve/tokens.json", "/etc/cero-ve/tokens.json"),
         ("/etc/cero-ve/notifications.json", "/etc/cero-ve/notifications.json"),
@@ -3801,6 +3993,44 @@ mod tests {
             r#"{"name":"n1","endpoint":"https://192.168.56.21:8006","role":"member","status":"online","added_at":1}"#
         ).unwrap();
         assert!(legacy.tls_pin.is_empty());
+    }
+
+    #[test]
+    fn validates_stonith_and_qdevice_corosync_conf() {
+        let ok_ipmi = StonithDevice {
+            node: "node2".into(),
+            kind: "ipmi".into(),
+            host: "192.168.10.22".into(),
+            username: "admin".into(),
+            password: "pw".into(),
+            tls_verify: true,
+            ca_cert_path: String::new(),
+            enabled: true,
+        };
+        assert!(validate_stonith_device(&ok_ipmi).is_ok());
+        let bad_rf = StonithDevice {
+            kind: "redfish".into(),
+            host: "http://192.168.10.22".into(),
+            tls_verify: true,
+            ..ok_ipmi.clone()
+        };
+        assert!(validate_stonith_device(&bad_rf).is_err());
+        let bad_flag = StonithDevice { host: "-H".into(), ..ok_ipmi };
+        assert!(validate_stonith_device(&bad_flag).is_err());
+
+        let cl = ClusterState {
+            cluster_name: "c2".into(),
+            join_token: "t".into(),
+            nodes: vec![
+                ClusterNode { name: "n1".into(), endpoint: "https://192.168.56.21:8006".into(), role: "primary".into(), status: "online".into(), added_at: 1, tls_pin: String::new() },
+                ClusterNode { name: "n2".into(), endpoint: "https://192.168.56.22:8006".into(), role: "member".into(), status: "online".into(), added_at: 2, tls_pin: String::new() },
+            ],
+        };
+        let qd = crate::enterprise::QDeviceConfig { host: "192.168.56.99".into(), port: 5403, algorithm: "ffsplit".into() };
+        let with_qd = crate::enterprise::render_corosync_conf_with_qdevice(&cl, Some(&qd));
+        assert!(with_qd.contains("model: net") && with_qd.contains("host: 192.168.56.99") && !with_qd.contains("two_node: 1"));
+        let without_qd = crate::enterprise::render_corosync_conf_with_qdevice(&cl, None);
+        assert!(without_qd.contains("two_node: 1"));
     }
 
     #[test]

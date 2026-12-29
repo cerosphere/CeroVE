@@ -732,8 +732,35 @@ pub fn quorum_status() -> QuorumStatus {
     }
 }
 
-pub fn render_corosync_conf() -> Result<String, String> {
-    let cluster = load_cluster().ok_or_else(|| "Create a cluster first".to_string())?;
+const QDEVICE_FILE: &str = "/etc/cero-ve/qdevice.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QDeviceConfig {
+    pub host: String,
+    #[serde(default = "default_qdev_port")]
+    pub port: u16,
+    #[serde(default = "default_qdev_algo")]
+    pub algorithm: String,
+}
+
+fn default_qdev_port() -> u16 {
+    5403
+}
+
+fn default_qdev_algo() -> String {
+    "ffsplit".into()
+}
+
+pub fn load_qdevice_config() -> Option<QDeviceConfig> {
+    fs::read_to_string(QDEVICE_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn render_corosync_conf_with_qdevice(
+    cluster: &crate::cluster::ClusterState,
+    qdev: Option<&QDeviceConfig>,
+) -> String {
     let mut conf = format!(
         "totem {{\n  version: 2\n  cluster_name: {}\n  transport: knet\n  crypto_cipher: aes256\n  crypto_hash: sha256\n}}\n\nnodelist {{\n",
         cluster.cluster_name
@@ -757,12 +784,71 @@ pub fn render_corosync_conf() -> Result<String, String> {
             idx + 1
         ));
     }
-    if cluster.nodes.len() == 2 {
+    if let Some(q) = qdev {
+        conf.push_str(&format!(
+            "}}\n\nquorum {{\n  provider: corosync_votequorum\n  device {{\n    model: net\n    votes: 1\n    net {{\n      host: {}\n      port: {}\n      algorithm: {}\n    }}\n  }}\n}}\n",
+            q.host.trim(),
+            q.port,
+            q.algorithm.trim()
+        ));
+    } else if cluster.nodes.len() == 2 {
         conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n  two_node: 1\n  wait_for_all: 1\n}\n");
     } else {
         conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n}\n");
     }
-    Ok(conf)
+    conf
+}
+
+pub fn render_corosync_conf() -> Result<String, String> {
+    let cluster = load_cluster().ok_or_else(|| "Create a cluster first".to_string())?;
+    let qdev = load_qdevice_config();
+    Ok(render_corosync_conf_with_qdevice(&cluster, qdev.as_ref()))
+}
+
+pub fn configure_qdevice(host: &str, port: u16, algorithm: &str) -> Result<QDeviceConfig, String> {
+    let h = host.trim();
+    if h.is_empty() || h.starts_with('-') || !h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
+        return Err("Invalid QDevice host".into());
+    }
+    if port == 0 {
+        return Err("Invalid QDevice port".into());
+    }
+    let algo = match algorithm.trim().to_ascii_lowercase().as_str() {
+        "lms" => "lms",
+        "ffsplit" | "" => "ffsplit",
+        _ => return Err("QDevice algorithm must be 'ffsplit' or 'lms'".into()),
+    };
+    let cfg = QDeviceConfig {
+        host: h.to_string(),
+        port,
+        algorithm: algo.into(),
+    };
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(std::path::Path::new(QDEVICE_FILE), &json)?;
+    Ok(cfg)
+}
+
+pub fn remove_qdevice() -> Result<(), String> {
+    let _ = fs::remove_file(QDEVICE_FILE);
+    Ok(())
+}
+
+pub fn qdevice_status() -> serde_json::Value {
+    let installed = Command::new("which")
+        .arg("corosync-qdevice")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let active = Command::new("systemctl")
+        .args(["is-active", "corosync-qdevice"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false);
+    serde_json::json!({
+        "installed": installed,
+        "active": active,
+        "config": load_qdevice_config(),
+    })
 }
 
 pub fn init_corosync() -> Result<String, String> {

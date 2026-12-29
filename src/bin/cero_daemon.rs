@@ -52,15 +52,15 @@ use cero_core::backup::{
 };
 use cero_core::cluster::{
     add_cluster_node, cluster_config_state, create_cluster, delete_ha_affinity, delete_ha_group,
-    delete_ha_resource, ensure_cluster_write_quorum, evacuate_node_ha_guests, fetch_cluster_peers,
-    get_ha_maintenance, get_watchdog_cfg, is_quorum_gated_mutation, list_ha_affinity,
-    list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer,
-    proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload, remove_cluster_node,
-    save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance, stream_clone_ct_to_peer,
-    stream_clone_vm_to_peer, sync_cluster_configs,
-    upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, ClusterPeerOverview,
-    CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest, UpsertHaAffinityRequest,
-    UpsertHaGroupRequest, UpsertHaRequest,
+    delete_ha_resource, delete_stonith_device, ensure_cluster_write_quorum, evacuate_node_ha_guests,
+    fence_node, fetch_cluster_peers, get_ha_maintenance, get_watchdog_cfg, is_quorum_gated_mutation,
+    list_ha_affinity, list_ha_groups, list_ha_resources, list_stonith_devices, load_cluster,
+    migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, proxy_peer_download_bytes,
+    proxy_peer_upload, remove_cluster_node, save_watchdog_cfg, seed_cluster_peers_from_config,
+    set_ha_maintenance, stream_clone_ct_to_peer, stream_clone_vm_to_peer, sync_cluster_configs,
+    upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, upsert_stonith_device,
+    ClusterPeerOverview, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest, StonithDevice,
+    UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::esxi::{
     delete_esxi_source, import_esxi_vm, list_esxi_sources, list_esxi_vms, upsert_esxi_source,
@@ -69,9 +69,10 @@ use cero_core::esxi::{
 use cero_core::enterprise::{
     add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_osd_action, ceph_rgw_status,
     ceph_scrub, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs, delete_ceph_pool,
-    delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_osds, list_ceph_pools,
-    list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert, save_acme_config,
-    sync_ceph_to_cluster, update_ceph_pool, AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
+    configure_qdevice, delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_osds,
+    list_ceph_pools, list_realms, qdevice_status, quorum_status, read_or_render_corosync_conf,
+    remove_qdevice, renew_acme_cert, save_acme_config, sync_ceph_to_cluster, update_ceph_pool,
+    AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group_v2, apply_nftables, delete_alias,
@@ -648,6 +649,10 @@ async fn main() {
         .route("/api/v1/cluster/quorum", get(api_quorum_status))
         .route("/api/v1/cluster/corosync-init", post(api_corosync_init))
         .route("/api/v1/cluster/corosync-conf", get(api_corosync_conf))
+        .route("/api/v1/cluster/stonith", get(api_list_stonith).post(api_upsert_stonith))
+        .route("/api/v1/cluster/stonith/{node}", delete(api_delete_stonith))
+        .route("/api/v1/cluster/stonith/{node}/fence", post(api_fence_stonith))
+        .route("/api/v1/cluster/qdevice", get(api_get_qdevice).post(api_set_qdevice).delete(api_delete_qdevice))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
         .route("/api/v1/realms/{name}", delete(api_delete_realm))
         .route("/api/v1/realms/{name}/sync", post(api_sync_realm))
@@ -4570,6 +4575,89 @@ async fn quorum_write_gate_mw(req: Request<Body>, next: Next) -> Response {
 async fn api_quorum_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": quorum_status(), "config": cluster_config_state() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct FenceReq {
+    action: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QDeviceReq {
+    host: String,
+    port: Option<u16>,
+    algorithm: Option<String>,
+}
+
+fn mask_stonith(mut list: Vec<StonithDevice>) -> Vec<StonithDevice> {
+    for d in &mut list {
+        if !d.password.is_empty() {
+            d.password = "********".into();
+        }
+    }
+    list
+}
+
+async fn api_list_stonith(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": mask_stonith(list_stonith_devices()) })).into_response()
+}
+
+async fn api_upsert_stonith(State(state): State<AppState>, headers: HeaderMap, Json(dev): Json<StonithDevice>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let node = dev.node.clone();
+    let res = upsert_stonith_device(dev);
+    record_audit(&info.username, "stonith-upsert", &node, res.is_ok(), "");
+    match res {
+        Ok(list) => Json(json!({ "ok": true, "data": mask_stonith(list) })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_stonith(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = delete_stonith_device(&node);
+    record_audit(&info.username, "stonith-delete", &node, res.is_ok(), "");
+    match res {
+        Ok(list) => Json(json!({ "ok": true, "data": mask_stonith(list) })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_fence_stonith(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>, Json(req): Json<FenceReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let act = req.action.unwrap_or_else(|| "reset".into());
+    let res = fence_node(&node, &act).await;
+    record_audit(&info.username, "stonith-fence", &node, res.is_ok(), &act);
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_qdevice(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": qdevice_status() })).into_response()
+}
+
+async fn api_set_qdevice(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QDeviceReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = configure_qdevice(&req.host, req.port.unwrap_or(5403), req.algorithm.as_deref().unwrap_or("ffsplit"));
+    record_audit(&info.username, "qdevice-set", &req.host, res.is_ok(), "");
+    match res {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_qdevice(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = remove_qdevice();
+    record_audit(&info.username, "qdevice-delete", "cluster", res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
