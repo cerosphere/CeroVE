@@ -2786,8 +2786,9 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
     }
     match cfg.kind.as_str() {
         "s3" => {
-            let mut cmd = tokio::process::Command::new("aws");
-            cmd.env("AWS_ACCESS_KEY_ID", &cfg.access_key)
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "300", "aws"])
+                .env("AWS_ACCESS_KEY_ID", &cfg.access_key)
                 .env("AWS_SECRET_ACCESS_KEY", &cfg.secret_key);
             if !cfg.endpoint.trim().is_empty() {
                 cmd.args(["--endpoint-url", cfg.endpoint.trim()]);
@@ -2795,19 +2796,27 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
             let dest = format!("s3://{}/{clean}", cfg.bucket_or_path.trim().trim_matches('/'));
             let out = cmd.args(["s3", "cp", &src.to_string_lossy(), &dest]).output().await.map_err(|e| format!("aws cli failed: {e}"))?;
             if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(if out.status.code() == Some(127) {
+                    "aws CLI not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
             }
             Ok(format!("Uploaded {clean} to {dest}"))
         }
         "rclone" => {
             let dest = cfg.bucket_or_path.trim();
-            let out = tokio::process::Command::new("rclone")
-                .args(["copy", &src.to_string_lossy(), dest])
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "300", "rclone", "copy", &src.to_string_lossy(), dest])
                 .output()
                 .await
                 .map_err(|e| format!("rclone failed: {e}"))?;
             if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(if out.status.code() == Some(127) {
+                    "rclone not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
             }
             Ok(format!("Synced {clean} via rclone to {dest}"))
         }
@@ -2815,8 +2824,9 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
             let dest = format!("{}/{clean}", cfg.bucket_or_path.trim().trim_end_matches('/'));
             let host_part = dest.split(':').next().unwrap_or("");
             let ssh_host = host_part.rsplit_once('@').map(|(_, h)| h).unwrap_or(host_part);
-            let out = tokio::process::Command::new("scp")
+            let out = tokio::process::Command::new("timeout")
                 .args([
+                    "-k", "2", "300", "scp",
                     "-o", "BatchMode=yes",
                     "-o", crate::cluster::cluster_ssh_strict(ssh_host),
                     "-o", crate::cluster::cluster_ssh_kh(ssh_host),
@@ -2838,8 +2848,9 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
             }
             let stem = clean.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect::<String>();
             let spec = format!("{stem}.blob:{}", src.to_string_lossy());
-            let mut cmd = tokio::process::Command::new("proxmox-backup-client");
-            cmd.env("PBS_REPOSITORY", repo);
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "300", "proxmox-backup-client"])
+                .env("PBS_REPOSITORY", repo);
             if !cfg.secret_key.trim().is_empty() {
                 cmd.env("PBS_PASSWORD", cfg.secret_key.trim());
             }
@@ -2851,9 +2862,13 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
                 }
             })?;
             if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(if out.status.code() == Some(127) {
+                    "proxmox-backup-client not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
             }
-    Ok(format!("Synced {clean} to PBS repository {repo}"))
+            Ok(format!("Synced {clean} to PBS repository {repo}"))
         }
         _ => Err("Configure a remote backup target (S3, rclone, SSH, or PBS) first".into()),
     }

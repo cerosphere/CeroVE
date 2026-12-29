@@ -447,6 +447,25 @@ export function renderDatacenterView(t, host, toolbar) {
           </form></template>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Kind</th><th>Repository</th><th>Namespace</th><th>Schedule</th><th>Last Status</th><th>Actions</th></tr></thead>
           <tbody>${(state.pbsJobs || []).map((j) => `<tr><td>${j.id}</td><td><code>${esc(j.kind)}</code></td><td><code>${esc(j.repository)}</code></td><td><code>${esc(j.namespace || "/")}</code></td><td>Every ${j.interval_hours}h${j.enabled ? "" : " (paused)"}</td><td>${j.last_status ? `<span class="status-tag status-${j.last_status === "ok" ? "running" : "stopped"}" title="${esc(j.last_message || "")}">${esc(j.last_status)}</span>` : "Pending"}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-pbs-job-run="${j.id}">Run Now</button><button type="button" class="btn-danger btn-xs" data-pbs-job-del="${j.id}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="7">No PBS jobs configured.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>S3 Object Browser &amp; Prune</h2>
+            <div class="action-row">
+              <label for="s3-keep-last" class="helper-text" style="margin:0;">Keep last</label>
+              <input id="s3-keep-last" class="in-num" type="number" min="1" value="${esc(state.s3KeepLast || 5)}" aria-label="Keep last S3 objects" />
+              <button type="button" class="btn-secondary btn-sm" id="s3-prune-btn"${state.s3Loading ? " disabled" : ""}>Prune S3</button>
+              <button type="button" class="btn-secondary btn-sm" id="s3-list-btn"${state.s3Loading ? " disabled" : ""}>${state.s3Loading ? "Loading..." : "Load S3 Objects"}</button>
+            </div>
+          </div>
+          ${(() => {
+            if (state.s3Loading) return `<p class="helper-text" style="margin:0;">Querying S3 bucket...</p>`;
+            const sd = state.s3Objects;
+            if (!sd) return `<p class="helper-text" style="margin:0;">Save an S3 target above, then click 'Load S3 Objects' to list, pull, prune, or delete remote archives.</p>`;
+            const objs = Array.isArray(sd.objects) ? sd.objects : [];
+            return `<p class="helper-text" style="margin:0 0 8px;"><code>aws</code>: <strong>${sd.installed ? "installed" : "not installed"}</strong> · Configured: <strong>${sd.configured ? "yes" : "no"}</strong>${sd.bucket ? ` · Bucket: <code>${esc(sd.bucket)}</code>` : ""}${sd.message ? ` · ${esc(sd.message)}` : ""}</p>
+              <div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead>
+              <tbody>${objs.map((o) => `<tr><td><code>${esc(o.name)}</code></td><td>${o.size_bytes ? formatBytes(o.size_bytes) : "-"}</td><td>${esc(o.modified || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-s3-pull="${esc(o.name)}">Pull</button><button type="button" class="btn-danger btn-xs" data-s3-del="${esc(o.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="4">No S3 objects found.</td></tr>`}</tbody></table></div>`;
+          })()}
         </section>`;
     } else if (state.tab === "replication") {
       html = `
