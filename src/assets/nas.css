@@ -34,9 +34,9 @@
   --fg: #0F172A;
   --fg-dim: #475569;
   --fg-faint: #64748B;
-  --accent: #0EA5E9;
+  --accent: #304FF9;
   --accent-ink: #FFFFFF;
-  --accent-text: #0369A1;
+  --accent-text: #304FF9;
   --ok: #047857;
   --warn: #B45309;
   --err: #B91C1C;
@@ -58,9 +58,9 @@
   --fg: #F8FAFC;
   --fg-dim: #CBD5E1;
   --fg-faint: #94A3B8;
-  --accent: #38BDF8;
+  --accent: #01E4FA;
   --accent-ink: #090D16;
-  --accent-text: #38BDF8;
+  --accent-text: #01E4FA;
   --ok: #34D399;
   --warn: #FBBF24;
   --err: #F87171;

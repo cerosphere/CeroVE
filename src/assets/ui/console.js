@@ -110,7 +110,7 @@ export async function connectShell(target) {
         fontSize: 13,
         cols: fitCols,
         rows: fitRows,
-        theme: { background: "#060911", foreground: "#f5f7fa", cursor: "#17e8c4" },
+        theme: { background: "#060911", foreground: "#f5f7fa", cursor: "#01e4fa" },
       });
       xtermTerm = term;
       term.open(box);
