@@ -671,12 +671,24 @@ pub fn render_prometheus_metrics() -> String {
         "# HELP cero_cpu_usage_percent Host CPU usage percentage\n\
          # TYPE cero_cpu_usage_percent gauge\n\
          cero_cpu_usage_percent {}\n\
+         # HELP cero_cpu_iowait_percent Host CPU iowait percentage\n\
+         # TYPE cero_cpu_iowait_percent gauge\n\
+         cero_cpu_iowait_percent {}\n\
+         # HELP cero_load1 Host 1-minute load average\n\
+         # TYPE cero_load1 gauge\n\
+         cero_load1 {}\n\
          # HELP cero_memory_used_bytes Host used memory in bytes\n\
          # TYPE cero_memory_used_bytes gauge\n\
          cero_memory_used_bytes {}\n\
          # HELP cero_memory_total_bytes Host total memory in bytes\n\
          # TYPE cero_memory_total_bytes gauge\n\
          cero_memory_total_bytes {}\n\
+         # HELP cero_swap_used_bytes Host used swap in bytes\n\
+         # TYPE cero_swap_used_bytes gauge\n\
+         cero_swap_used_bytes {}\n\
+         # HELP cero_swap_total_bytes Host total swap in bytes\n\
+         # TYPE cero_swap_total_bytes gauge\n\
+         cero_swap_total_bytes {}\n\
          # HELP cero_vms_total Total configured KVM VMs\n\
          # TYPE cero_vms_total gauge\n\
          cero_vms_total {}\n\
@@ -690,13 +702,36 @@ pub fn render_prometheus_metrics() -> String {
          # TYPE cero_containers_running gauge\n\
          cero_containers_running {}\n",
         t.cpu_usage_pct,
+        t.cpu_iowait_pct,
+        t.load_avg[0],
         t.mem_used_bytes,
         t.mem_total_bytes,
+        t.swap_used_bytes,
+        t.swap_total_bytes,
         vms.len(),
         vms_running,
         cts.len(),
         cts_running
     );
+    if let Some(w) = t.power_watts {
+        out.push_str(&format!(
+            "# HELP cero_power_watts Estimated host power draw in watts\n# TYPE cero_power_watts gauge\ncero_power_watts {w}\n"
+        ));
+    }
+    let quorate = if crate::enterprise::quorum_status().quorate { 1 } else { 0 };
+    out.push_str(&format!(
+        "# HELP cero_cluster_quorate Whether cluster is quorate (1=yes, 0=no)\n# TYPE cero_cluster_quorate gauge\ncero_cluster_quorate {quorate}\n"
+    ));
+    out.push_str("# HELP cero_storage_used_bytes Storage pool used bytes\n# TYPE cero_storage_used_bytes gauge\n");
+    out.push_str("# HELP cero_storage_total_bytes Storage pool total bytes\n# TYPE cero_storage_total_bytes gauge\n");
+    for p in crate::storage_pools::list_pools() {
+        let pid = escape_prom_label(&p.id);
+        let pkind = escape_prom_label(&p.kind);
+        out.push_str(&format!(
+            "cero_storage_used_bytes{{pool=\"{pid}\",kind=\"{pkind}\"}} {}\ncero_storage_total_bytes{{pool=\"{pid}\",kind=\"{pkind}\"}} {}\n",
+            p.used_bytes, p.total_bytes
+        ));
+    }
     out.push_str("# HELP cero_guest_up Guest power state (1=running, 0=stopped)\n# TYPE cero_guest_up gauge\n");
     out.push_str("# HELP cero_guest_mem_used_bytes Guest used memory bytes\n# TYPE cero_guest_mem_used_bytes gauge\n");
     for v in &vms {

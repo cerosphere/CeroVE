@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cero_core::kvm::{DATA_ROOT, RUN_ROOT};
 use cero_core::telemetry::{
     collect_telemetry, read_net_totals, record_guest_rrd_samples, HistoryPoint, HISTORY_CACHE_PATH,
-    PERSISTENT_HISTORY_PATH, TELEMETRY_CACHE_PATH,
+    PERSISTENT_HISTORY_PATH, PERSISTENT_HOURLY_HISTORY_PATH, TELEMETRY_CACHE_PATH,
 };
 
 #[tokio::main]
@@ -21,7 +21,14 @@ async fn main() {
         .and_then(|s| serde_json::from_str::<Vec<HistoryPoint>>(&s).ok())
         .map(VecDeque::from)
         .unwrap_or_else(|| VecDeque::with_capacity(1440));
+    // Hourly ring buffer up to 8760 samples (365 days) for real month/year charts.
+    let mut hourly: VecDeque<HistoryPoint> = fs::read_to_string(PERSISTENT_HOURLY_HISTORY_PATH)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<HistoryPoint>>(&s).ok())
+        .map(VecDeque::from)
+        .unwrap_or_else(|| VecDeque::with_capacity(720));
     let mut last_persist_ts: u64 = persistent.back().map(|p| p.ts).unwrap_or(0);
+    let mut last_hourly_ts: u64 = hourly.back().map(|p| p.ts).unwrap_or(0);
     let mut last_10s_ts: u64 = 0;
     let (mut prev_rx, mut prev_tx) = read_net_totals();
     let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -65,11 +72,24 @@ async fn main() {
             if persistent.len() >= 10080 {
                 persistent.pop_front();
             }
-            persistent.push_back(pt);
+            persistent.push_back(pt.clone());
             if let Ok(pjson) = serde_json::to_string(&persistent) {
                 let tmp = format!("{PERSISTENT_HISTORY_PATH}.tmp");
                 if fs::write(&tmp, pjson).is_ok() {
                     let _ = fs::rename(&tmp, PERSISTENT_HISTORY_PATH);
+                }
+            }
+        }
+        if ts.saturating_sub(last_hourly_ts) >= 3600 {
+            last_hourly_ts = ts;
+            if hourly.len() >= 8760 {
+                hourly.pop_front();
+            }
+            hourly.push_back(pt);
+            if let Ok(hjson) = serde_json::to_string(&hourly) {
+                let tmp = format!("{PERSISTENT_HOURLY_HISTORY_PATH}.tmp");
+                if fs::write(&tmp, hjson).is_ok() {
+                    let _ = fs::rename(&tmp, PERSISTENT_HOURLY_HISTORY_PATH);
                 }
             }
         }

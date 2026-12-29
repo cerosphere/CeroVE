@@ -53,5 +53,39 @@ async fn main() {
             }
         }
     });
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        let mut last_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        loop {
+            interval.tick().await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut alerts: Vec<(String, String)> = Vec::new();
+            let tel = cero_core::telemetry::collect_telemetry();
+            if tel.mem_total_bytes > 0 {
+                let mp = (tel.mem_used_bytes as f64 / tel.mem_total_bytes as f64) * 100.0;
+                if mp >= 95.0 {
+                    alerts.push(("host-mem-high".into(), format!("Host RAM usage critical: {mp:.1}% on {}", tel.hostname)));
+                }
+            }
+            for p in cero_core::storage_pools::list_pools() {
+                if p.total_bytes > 0 {
+                    let sp = (p.used_bytes as f64 / p.total_bytes as f64) * 100.0;
+                    if sp >= 90.0 {
+                        alerts.push((format!("pool-full-{}", p.id), format!("Storage pool '{}' is {sp:.1}% full", p.id)));
+                    }
+                }
+            }
+            for (key, msg) in alerts {
+                let prev = last_sent.get(&key).copied().unwrap_or(0);
+                if now.saturating_sub(prev) >= 3600 {
+                    last_sent.insert(key, now);
+                    let _ = cero_core::system::dispatch_notification_filtered("Cero VE Health Alert", &msg, None, None).await;
+                }
+            }
+        }
+    });
     run_ha_watchdog().await;
 }

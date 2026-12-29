@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 pub const TELEMETRY_CACHE_PATH: &str = "/run/cero-ve/telemetry.json";
 pub const HISTORY_CACHE_PATH: &str = "/run/cero-ve/history.json";
 pub const PERSISTENT_HISTORY_PATH: &str = "/var/lib/cero-ve/metrics-history.json";
+pub const PERSISTENT_HOURLY_HISTORY_PATH: &str = "/var/lib/cero-ve/metrics-history-hourly.json";
 pub const GUEST_RRD_PATH: &str = "/var/lib/cero-ve/rrd-guests.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +133,19 @@ pub fn load_history_range(range: &str) -> Vec<HistoryPoint> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            if matches!(range, "month" | "year") {
+                let hourly: Vec<HistoryPoint> = fs::read_to_string(PERSISTENT_HOURLY_HISTORY_PATH)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let hf: Vec<HistoryPoint> = hourly
+                    .into_iter()
+                    .filter(|p| now.saturating_sub(p.ts) <= max_age)
+                    .collect();
+                if hf.len() > 1 {
+                    return hf;
+                }
+            }
             let pts: Vec<HistoryPoint> = fs::read_to_string(PERSISTENT_HISTORY_PATH)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
