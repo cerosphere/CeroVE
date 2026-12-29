@@ -2853,10 +2853,202 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
-            Ok(format!("Synced {clean} to PBS repository {repo}"))
+    Ok(format!("Synced {clean} to PBS repository {repo}"))
         }
         _ => Err("Configure a remote backup target (S3, rclone, SSH, or PBS) first".into()),
     }
+}
+
+fn prepare_s3_cmd(cfg: &RemoteBackupConfig, timeout_secs: &str) -> Result<(tokio::process::Command, String), String> {
+    if cfg.kind != "s3" {
+        return Err("Set Remote Kind to 's3' and save first".into());
+    }
+    let bucket = cfg.bucket_or_path.trim().trim_matches('/');
+    if bucket.is_empty() || bucket.starts_with('-') || bucket.contains("..") {
+        return Err("Invalid S3 bucket/prefix".into());
+    }
+    let ep = cfg.endpoint.trim();
+    if !ep.is_empty() && (ep.starts_with('-') || (!ep.starts_with("https://") && !ep.starts_with("http://"))) {
+        return Err("Invalid S3 endpoint URL (use https:// or http://)".into());
+    }
+    let mut cmd = tokio::process::Command::new("timeout");
+    cmd.args(["-k", "2", timeout_secs, "aws"])
+        .env("AWS_ACCESS_KEY_ID", &cfg.access_key)
+        .env("AWS_SECRET_ACCESS_KEY", &cfg.secret_key);
+    if !ep.is_empty() {
+        cmd.args(["--endpoint-url", ep]);
+    }
+    Ok((cmd, bucket.to_string()))
+}
+
+pub fn parse_s3_ls_output(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("PRE ") {
+                return None;
+            }
+            let (d, rest) = t.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (tm, rest) = rest.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (sz_s, rest) = rest.split_once(char::is_whitespace)?;
+            let sz = sz_s.parse::<u64>().ok()?;
+            let key = rest.trim();
+            if key.is_empty() || key.ends_with('/') {
+                return None;
+            }
+            Some(serde_json::json!({
+                "name": key,
+                "size_bytes": sz,
+                "modified": format!("{d} {tm}"),
+            }))
+        })
+        .collect()
+}
+
+pub fn select_s3_prune_keys(objects: &[serde_json::Value], keep_last: usize) -> (Vec<String>, Vec<String>) {
+    let keep = keep_last.max(1);
+    let mut rows: Vec<(String, String)> = objects
+        .iter()
+        .filter_map(|v| {
+            let name = v.get("name").and_then(|x| x.as_str())?.trim().to_string();
+            let modified = v.get("modified").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            (!name.is_empty()).then_some((modified, name))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let kept = rows.iter().take(keep).map(|(_, n)| n.clone()).collect();
+    let delete = rows.iter().skip(keep).map(|(_, n)| n.clone()).collect();
+    (delete, kept)
+}
+
+pub async fn list_s3_backups() -> serde_json::Value {
+    let cfg = get_remote_backup_config();
+    if cfg.kind != "s3" {
+        return serde_json::json!({
+            "installed": false,
+            "configured": false,
+            "objects": [],
+            "message": "Set Remote Kind to 's3' and save first."
+        });
+    }
+    let (mut cmd, bucket) = match prepare_s3_cmd(&cfg, "15") {
+        Ok(v) => v,
+        Err(e) => {
+            return serde_json::json!({
+                "installed": false,
+                "configured": false,
+                "objects": [],
+                "message": e
+            });
+        }
+    };
+    let uri = format!("s3://{bucket}/");
+    match cmd.args(["s3", "ls", &uri]).output().await {
+        Ok(o) if o.status.success() => serde_json::json!({
+            "installed": true,
+            "configured": true,
+            "bucket": bucket,
+            "objects": parse_s3_ls_output(&String::from_utf8_lossy(&o.stdout)),
+            "message": "ok"
+        }),
+        Ok(o) if o.status.code() == Some(127) => serde_json::json!({
+            "installed": false,
+            "configured": true,
+            "bucket": bucket,
+            "objects": [],
+            "message": "aws CLI not installed on host"
+        }),
+        Ok(o) => serde_json::json!({
+            "installed": true,
+            "configured": true,
+            "bucket": bucket,
+            "objects": [],
+            "message": String::from_utf8_lossy(&o.stderr).trim().to_string()
+        }),
+        Err(e) => serde_json::json!({
+            "installed": false,
+            "configured": true,
+            "bucket": bucket,
+            "objects": [],
+            "message": format!("aws cli failed: {e}")
+        }),
+    }
+}
+
+pub async fn pull_s3_backup(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let cfg = get_remote_backup_config();
+    let (mut cmd, bucket) = prepare_s3_cmd(&cfg, "300")?;
+    let dir = backups_dir_for(storage);
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating backup dir: {e}"))?;
+    let dst = dir.join(&clean);
+    let tmp = dir.join(format!("{clean}.s3part"));
+    let uri = format!("s3://{bucket}/{clean}");
+    let out = cmd
+        .args(["s3", "cp", &uri, &tmp.to_string_lossy()])
+        .output()
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("aws cli failed: {e}")
+        })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp);
+        return Err(if out.status.code() == Some(127) {
+            "aws CLI not installed on host".into()
+        } else {
+            String::from_utf8_lossy(&out.stderr).trim().to_string()
+        });
+    }
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(format!("Pulled {clean} from {uri}"))
+}
+
+pub async fn delete_s3_backup(name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let cfg = get_remote_backup_config();
+    let (mut cmd, bucket) = prepare_s3_cmd(&cfg, "30")?;
+    let uri = format!("s3://{bucket}/{clean}");
+    let out = cmd
+        .args(["s3", "rm", &uri])
+        .output()
+        .await
+        .map_err(|e| format!("aws cli failed: {e}"))?;
+    if !out.status.success() {
+        return Err(if out.status.code() == Some(127) {
+            "aws CLI not installed on host".into()
+        } else {
+            String::from_utf8_lossy(&out.stderr).trim().to_string()
+        });
+    }
+    Ok(format!("Deleted {uri}"))
+}
+
+pub async fn prune_s3_backups(keep_last: usize) -> Result<(Vec<String>, Vec<String>), String> {
+    let listed = list_s3_backups().await;
+    if listed.get("configured").and_then(|v| v.as_bool()) != Some(true)
+        || listed.get("message").and_then(|v| v.as_str()) != Some("ok")
+    {
+        return Err(listed
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("S3 list failed")
+            .to_string());
+    }
+    let objs = listed.get("objects").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let (to_delete, kept) = select_s3_prune_keys(&objs, keep_last);
+    let mut deleted = Vec::new();
+    for key in to_delete {
+        delete_s3_backup(&key).await?;
+        deleted.push(key);
+    }
+    Ok((deleted, kept))
 }
 
 pub async fn verify_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
@@ -3376,6 +3568,26 @@ mod tests {
         fs::write(&enc, &raw).unwrap();
         assert!(aead_decrypt_file(&enc, None, "s3cr3t-pass").is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_s3_ls_and_selects_prune_targets() {
+        let raw = "\
+                           PRE nested/\n\
+2026-12-28 10:00:00       1024 vzdump-qemu-100-old.vma.zst\n\
+2026-12-29 12:30:00       2048 vzdump-qemu-100-mid.vma.zst\n\
+2026-12-30 01:00:00       4096 vzdump-qemu-100-new.vma.zst\n\
+malformed line\n";
+        let objs = parse_s3_ls_output(raw);
+        assert_eq!(objs.len(), 3);
+        assert_eq!(objs[0]["size_bytes"], 1024);
+        assert_eq!(objs[2]["name"], "vzdump-qemu-100-new.vma.zst");
+        let (del, kept) = select_s3_prune_keys(&objs, 2);
+        assert_eq!(kept, vec!["vzdump-qemu-100-new.vma.zst", "vzdump-qemu-100-mid.vma.zst"]);
+        assert_eq!(del, vec!["vzdump-qemu-100-old.vma.zst"]);
+        let (del0, kept0) = select_s3_prune_keys(&objs, 0);
+        assert_eq!(kept0.len(), 1, "keep_last=0 clamps to 1");
+        assert_eq!(del0.len(), 2);
     }
 
     #[test]
