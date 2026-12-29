@@ -15,11 +15,29 @@ use cero_core::lxc::{
 };
 use cero_core::raid::list_disks_detailed;
 use cero_core::storage_pools::{ensure_remote_pools_mounted, list_pools};
+use cero_core::system::{list_services, service_action};
 use cero_core::telemetry::collect_telemetry;
+use cero_core::waf::{get_overview, get_runtime_status, list_temp_bans};
+
+fn strip_json_flag(raw: Vec<String>) -> (Vec<String>, bool) {
+    let mut json = false;
+    let out: Vec<String> = raw
+        .into_iter()
+        .filter(|a| {
+            if a == "--json" {
+                json = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (out, json)
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let (args, as_json) = strip_json_flag(env::args().skip(1).collect());
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help();
         return ExitCode::SUCCESS;
@@ -28,23 +46,30 @@ async fn main() -> ExitCode {
     let res: Result<(), String> = match args[0].as_str() {
         "status" => {
             let t = collect_telemetry();
-            println!(
-                "Cero VE v{} | host={} | kernel={} | cpu={:.1}% ({} cores) | mem={}/{} MiB | kvm={}",
-                env!("CARGO_PKG_VERSION"),
-                t.hostname,
-                t.kernel,
-                t.cpu_usage_pct,
-                t.cpu_cores,
-                t.mem_used_bytes / 1_048_576,
-                t.mem_total_bytes / 1_048_576,
-                t.kvm_available
-            );
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!(
+                    "Cero VE v{} | host={} | kernel={} | cpu={:.1}% ({} cores) | mem={}/{} MiB | kvm={}",
+                    env!("CARGO_PKG_VERSION"),
+                    t.hostname,
+                    t.kernel,
+                    t.cpu_usage_pct,
+                    t.cpu_cores,
+                    t.mem_used_bytes / 1_048_576,
+                    t.mem_total_bytes / 1_048_576,
+                    t.kvm_available
+                );
+            }
             Ok(())
         }
-        "vm" => handle_vm(&args[1..]).await,
-        "ct" => handle_ct(&args[1..]).await,
-        "storage" => handle_storage(&args[1..]),
-        "backup" => handle_backup(&args[1..]).await,
+        "vm" => handle_vm(&args[1..], as_json).await,
+        "ct" => handle_ct(&args[1..], as_json).await,
+        "storage" => handle_storage(&args[1..], as_json),
+        "backup" => handle_backup(&args[1..], as_json).await,
+        "services" => handle_services(&args[1..], as_json),
+        "waf" => handle_waf(&args[1..], as_json),
+        "tasks" => handle_tasks(&args[1..], as_json),
         "cluster" => {
             if args.get(1).map(String::as_str) == Some("apply-synced") {
                 let mounts = ensure_remote_pools_mounted();
@@ -96,8 +121,14 @@ async fn main() -> ExitCode {
             Ok(())
         }
         "audit" => {
-            for ev in list_audit_log(30) {
-                println!("{} {:<12} {:<18} {:<16} ok={} {}", ev.ts, ev.user, ev.action, ev.target, ev.ok, ev.detail);
+            let limit: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30).min(500);
+            let logs = list_audit_log(limit);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&logs).unwrap_or_else(|_| "[]".into()));
+            } else {
+                for ev in logs {
+                    println!("{} {:<12} {:<18} {:<16} ok={} {}", ev.ts, ev.user, ev.action, ev.target, ev.ok, ev.detail);
+                }
             }
             Ok(())
         }
@@ -113,15 +144,20 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn handle_vm(args: &[String]) -> Result<(), String> {
+async fn handle_vm(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("list") | None => {
-            println!("{:<6} {:<20} {:<10} {:<8} {:<10} {}", "VMID", "NAME", "STATUS", "CORES", "MEM(MiB)", "STORAGE");
-            for v in list_vms()? {
-                println!(
-                    "{:<6} {:<20} {:<10} {:<8} {:<10} {}",
-                    v.config.id, v.config.name, v.status, v.config.cores, v.config.memory_mb, v.config.storage
-                );
+            let vms = list_vms()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&vms).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<6} {:<20} {:<10} {:<8} {:<10} {}", "VMID", "NAME", "STATUS", "CORES", "MEM(MiB)", "STORAGE");
+                for v in vms {
+                    println!(
+                        "{:<6} {:<20} {:<10} {:<8} {:<10} {}",
+                        v.config.id, v.config.name, v.status, v.config.cores, v.config.memory_mb, v.config.storage
+                    );
+                }
             }
             Ok(())
         }
@@ -226,12 +262,17 @@ async fn handle_vm(args: &[String]) -> Result<(), String> {
     }
 }
 
-async fn handle_ct(args: &[String]) -> Result<(), String> {
+async fn handle_ct(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("list") | None => {
-            println!("{:<20} {:<10} {:<16} {:<8} {}", "NAME", "STATE", "IPV4", "CORES", "MEM(MiB)");
-            for c in list_containers()? {
-                println!("{:<20} {:<10} {:<16} {:<8} {}", c.name, c.state, c.ipv4, c.cores, c.memory_max_mb);
+            let cts = list_containers()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&cts).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<20} {:<10} {:<16} {:<8} {}", "NAME", "STATE", "IPV4", "CORES", "MEM(MiB)");
+                for c in cts {
+                    println!("{:<20} {:<10} {:<16} {:<8} {}", c.name, c.state, c.ipv4, c.cores, c.memory_max_mb);
+                }
             }
             Ok(())
         }
@@ -312,12 +353,17 @@ async fn handle_ct(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn handle_storage(args: &[String]) -> Result<(), String> {
+fn handle_storage(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("disks") => {
-            println!("{:<12} {:<8} {:<8} {:<20} {}", "DEVICE", "SIZE", "FSTYPE", "MODEL", "MOUNT");
-            for d in list_disks_detailed() {
-                println!("{:<12} {:<8} {:<8} {:<20} {}", d.path, d.size, d.fstype, d.model, d.mountpoint);
+            let disks = list_disks_detailed();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&disks).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<12} {:<8} {:<8} {:<20} {}", "DEVICE", "SIZE", "FSTYPE", "MODEL", "MOUNT");
+                for d in disks {
+                    println!("{:<12} {:<8} {:<8} {:<20} {}", d.path, d.size, d.fstype, d.model, d.mountpoint);
+                }
             }
             Ok(())
         }
@@ -327,23 +373,28 @@ fn handle_storage(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => {
-            println!("{:<14} {:<8} {:<28} {}", "POOL", "TYPE", "MOUNTPOINT", "USED/TOTAL(GiB)");
-            for p in list_pools() {
-                println!(
-                    "{:<14} {:<8} {:<28} {:.1}/{:.1}",
-                    p.id,
-                    p.kind,
-                    p.mountpoint,
-                    p.used_bytes as f64 / 1073741824.0,
-                    p.total_bytes as f64 / 1073741824.0
-                );
+            let pools = list_pools();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&pools).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<14} {:<8} {:<28} {}", "POOL", "TYPE", "MOUNTPOINT", "USED/TOTAL(GiB)");
+                for p in pools {
+                    println!(
+                        "{:<14} {:<8} {:<28} {:.1}/{:.1}",
+                        p.id,
+                        p.kind,
+                        p.mountpoint,
+                        p.used_bytes as f64 / 1073741824.0,
+                        p.total_bytes as f64 / 1073741824.0
+                    );
+                }
             }
             Ok(())
         }
     }
 }
 
-async fn handle_backup(args: &[String]) -> Result<(), String> {
+async fn handle_backup(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("restore") => {
             let archive = args.get(1).ok_or("Usage: cero backup restore <filename>")?;
@@ -351,12 +402,99 @@ async fn handle_backup(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         _ => {
-            for b in list_backups()? {
-                println!("{:<52} {:.1} MiB", b.name, b.size_bytes as f64 / 1_048_576.0);
+            let list = list_backups()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+            } else {
+                for b in list {
+                    println!("{:<52} {:.1} MiB", b.name, b.size_bytes as f64 / 1_048_576.0);
+                }
             }
             Ok(())
         }
     }
+}
+
+fn handle_services(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            let list = list_services();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<22} {:<10} {}", "SERVICE", "ACTIVE", "ENABLED");
+                for s in list {
+                    println!("{:<22} {:<10} {}", s.name, s.active, s.enabled);
+                }
+            }
+            Ok(())
+        }
+        Some(act @ ("start" | "stop" | "restart")) => {
+            let name = args.get(1).ok_or("Usage: cero services [start|stop|restart] <unit>")?;
+            service_action(name, act)?;
+            println!("Service '{name}' {act} ok");
+            Ok(())
+        }
+        _ => Err("Usage: cero services [list|start|stop|restart <unit>]".into()),
+    }
+}
+
+fn handle_waf(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("bans") => {
+            let bans = list_temp_bans();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&bans).map_err(|e| e.to_string())?);
+            } else if bans.is_empty() {
+                println!("No active temporary WAF bans");
+            } else {
+                for b in bans {
+                    println!("{:<18} hits={} expires={} reason={}", b.ip, b.hits, b.expires_at, b.reason);
+                }
+            }
+            Ok(())
+        }
+        None | Some("status") | Some("overview") => {
+            let st = get_runtime_status();
+            let ov = get_overview();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "status": st, "overview": ov }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "WAF running={} listen={} requests={} blocked={} logged={} sites={}",
+                    st.running, st.listen_addr, ov.total_requests, ov.blocked_requests, ov.logged_requests, ov.active_sites
+                );
+            }
+            Ok(())
+        }
+        _ => Err("Usage: cero waf [status|bans] [--json]".into()),
+    }
+}
+
+fn handle_tasks(args: &[String], as_json: bool) -> Result<(), String> {
+    let limit: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(20).min(200);
+    let raw = std::fs::read_to_string("/var/log/cero-ve/tasks/index.json").unwrap_or_else(|_| "[]".into());
+    let items: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+    let slice: Vec<&serde_json::Value> = items.iter().take(limit).collect();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&slice).map_err(|e| e.to_string())?);
+    } else {
+        println!("{:<10} {:<18} {:<18} {}", "STATUS", "ACTION", "TARGET", "USER");
+        for t in slice {
+            println!(
+                "{:<10} {:<18} {:<18} {}",
+                t.get("status").and_then(|v| v.as_str()).unwrap_or("-"),
+                t.get("action").and_then(|v| v.as_str()).unwrap_or("-"),
+                t.get("target").and_then(|v| v.as_str()).unwrap_or("-"),
+                t.get("user").and_then(|v| v.as_str()).unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_id(raw: Option<&String>) -> Result<u32, String> {
@@ -368,13 +506,32 @@ fn print_help() {
     println!(
         "cero v{} - Official Cero VE Administration CLI (replaces qm/pct/pvesm/pvecm)\n\n\
          Commands:\n\
-         \x20 cero status\n\
+         \x20 cero status [--json]\n\
          \x20 cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup] ...\n\
          \x20 cero ct [list|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
-         \x20 cero storage [list|disks|sync-mounts]\n\
-         \x20 cero backup [list|restore <archive>]\n\
+         \x20 cero storage [list|disks|sync-mounts] [--json]\n\
+         \x20 cero backup [list|restore <archive>] [--json]\n\
+         \x20 cero services [list|start|stop|restart <unit>] [--json]\n\
+         \x20 cero waf [status|bans] [--json]\n\
+         \x20 cero tasks [limit] [--json]\n\
+         \x20 cero audit [limit] [--json]\n\
          \x20 cero cluster [status|apply-synced]\n\
          \x20 cero ha status",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_json_flag;
+
+    #[test]
+    fn strips_json_flag_anywhere() {
+        let (args, is_json) = strip_json_flag(vec!["vm".into(), "--json".into(), "list".into()]);
+        assert!(is_json);
+        assert_eq!(args, vec!["vm", "list"]);
+        let (args2, is_json2) = strip_json_flag(vec!["status".into()]);
+        assert!(!is_json2);
+        assert_eq!(args2, vec!["status"]);
+    }
 }
