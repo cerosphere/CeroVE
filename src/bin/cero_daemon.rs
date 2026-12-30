@@ -766,6 +766,10 @@ async fn main() {
         .route("/api/v1/disks/format", post(api_disk_format))
         .route("/api/v1/disks/wipe", post(api_disk_wipe))
         .route("/api/v1/disks/init-gpt", post(api_disk_init_gpt))
+        .route("/api/v1/disks/luks/status/{mapper}", get(api_luks_status))
+        .route("/api/v1/disks/luks/format", post(api_luks_format))
+        .route("/api/v1/disks/luks/open", post(api_luks_open))
+        .route("/api/v1/disks/luks/close", post(api_luks_close))
         .route("/api/v1/disks/spindown", post(api_disk_spindown))
         .route("/api/v1/disks/sleep", post(api_disk_sleep))
         .route("/api/v1/raid", get(api_list_raid))
@@ -861,6 +865,8 @@ async fn main() {
         .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
         .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
         .route("/api/v1/storage/zfs/snapshots/action", post(api_zfs_snap_action))
+        .route("/api/v1/storage/zfs/encrypted", get(api_list_zfs_encrypted).post(api_create_zfs_encrypted))
+        .route("/api/v1/storage/zfs/key", post(api_zfs_key_action))
         .route("/api/v1/storage/lvmthin", get(api_list_lvmthin).post(api_create_lvmthin))
         .route("/api/v1/storage/iscsi", get(api_list_iscsi).post(api_login_iscsi))
         .route("/api/v1/storage/iscsi/logout", post(api_logout_iscsi))
@@ -5953,6 +5959,86 @@ async fn api_list_multipath(State(state): State<AppState>, headers: HeaderMap) -
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let list = tokio::task::spawn_blocking(cero_core::storage_pools::list_multipath_devices).await.unwrap_or_default();
     Json(json!({ "data": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct LuksFormatRequest { device: String, passphrase: String }
+#[derive(Deserialize)]
+struct LuksOpenRequest { device: String, mapper: String, passphrase: String }
+#[derive(Deserialize)]
+struct LuksCloseRequest { mapper: String }
+#[derive(Deserialize)]
+struct ZfsEncryptedRequest { dataset: String, passphrase: String, compression: Option<String> }
+#[derive(Deserialize)]
+struct ZfsKeyRequest { dataset: String, action: String, passphrase: Option<String> }
+
+async fn api_luks_status(State(state): State<AppState>, headers: HeaderMap, Path(mapper): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(move || cero_core::raid::luks_status(&mapper)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(msg) => Json(json!({ "active": true, "output": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "active": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_luks_format(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LuksFormatRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let dev = req.device.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::raid::luks_format(&req.device, &req.passphrase)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "luks-format", &dev, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_luks_open(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LuksOpenRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let target = format!("{}:{}", req.device, req.mapper);
+    let res = tokio::task::spawn_blocking(move || cero_core::raid::luks_open(&req.device, &req.mapper, &req.passphrase)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "luks-open", &target, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_luks_close(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LuksCloseRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let mapper = req.mapper.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::raid::luks_close(&req.mapper)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "luks-close", &mapper, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_zfs_encrypted(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let list = tokio::task::spawn_blocking(cero_core::storage_pools::list_zfs_encrypted).await.unwrap_or_default();
+    Json(json!({ "data": list })).into_response()
+}
+
+async fn api_create_zfs_encrypted(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ZfsEncryptedRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let ds = req.dataset.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::storage_pools::create_zfs_encrypted_dataset(&req.dataset, &req.passphrase, req.compression.as_deref())).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "zfs-encrypt-create", &ds, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_zfs_key_action(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ZfsKeyRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let target = format!("{}:{}", req.dataset, req.action);
+    let res = tokio::task::spawn_blocking(move || cero_core::storage_pools::zfs_key_action(&req.dataset, &req.action, req.passphrase.as_deref())).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "zfs-key", &target, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_login_iscsi(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<IscsiRequest>) -> impl IntoResponse {

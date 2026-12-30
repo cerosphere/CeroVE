@@ -509,6 +509,81 @@ fn handle_storage(args: &[String], as_json: bool) -> Result<(), String> {
             println!("Mounted {n} remote storage pool(s)");
             Ok(())
         }
+        Some("luks") => {
+            let read_pw = |raw: &str| -> Result<String, String> {
+                if raw == "-" {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+                    Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+                } else {
+                    Ok(raw.to_string())
+                }
+            };
+            match args.get(1).map(String::as_str) {
+                Some("status") => {
+                    let m = args.get(2).ok_or("Usage: cero storage luks status <mapper>")?;
+                    let txt = cero_core::raid::luks_status(m)?;
+                    if as_json { println!("{}", serde_json::json!({"active": true, "output": txt})); } else { println!("{txt}"); }
+                }
+                Some("format") => {
+                    let dev = args.get(2).ok_or("Usage: cero storage luks format <dev> <pass|->")?;
+                    let pw = read_pw(args.get(3).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::raid::luks_format(dev, &pw)?);
+                }
+                Some("open") => {
+                    let dev = args.get(2).ok_or("Usage: cero storage luks open <dev> <mapper> <pass|->")?;
+                    let m = args.get(3).ok_or("Missing <mapper>")?;
+                    let pw = read_pw(args.get(4).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::raid::luks_open(dev, m, &pw)?);
+                }
+                Some("close") => {
+                    let m = args.get(2).ok_or("Usage: cero storage luks close <mapper>")?;
+                    println!("{}", cero_core::raid::luks_close(m)?);
+                }
+                _ => return Err("Usage: cero storage luks <status|format|open|close> ...".into()),
+            }
+            Ok(())
+        }
+        Some("zfs-encrypted") => {
+            let read_pw = |raw: &str| -> Result<String, String> {
+                if raw == "-" {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+                    Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+                } else {
+                    Ok(raw.to_string())
+                }
+            };
+            match args.get(1).map(String::as_str).unwrap_or("list") {
+                "create" => {
+                    let ds = args.get(2).ok_or("Usage: cero storage zfs-encrypted create <dataset> <pass|-> [compression]")?;
+                    let pw = read_pw(args.get(3).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::storage_pools::create_zfs_encrypted_dataset(ds, &pw, args.get(4).map(String::as_str))?);
+                }
+                "load-key" => {
+                    let ds = args.get(2).ok_or("Usage: cero storage zfs-encrypted load-key <dataset> <pass|->")?;
+                    let pw = read_pw(args.get(3).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::storage_pools::zfs_key_action(ds, "load", Some(&pw))?);
+                }
+                "unload-key" => {
+                    let ds = args.get(2).ok_or("Usage: cero storage zfs-encrypted unload-key <dataset>")?;
+                    println!("{}", cero_core::storage_pools::zfs_key_action(ds, "unload", None)?);
+                }
+                _ => {
+                    let list = cero_core::storage_pools::list_zfs_encrypted();
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+                    } else if list.is_empty() {
+                        println!("No encrypted ZFS datasets");
+                    } else {
+                        for d in list {
+                            println!("{} {} key={} mount={}", d.name, d.encryption, d.keystatus, d.mountpoint);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         Some("add") => {
             let id = args.get(1).ok_or("Usage: cero storage add <id> <dir|nfs|cifs|zfs|lvmthin|rbd|cephfs> <target> [content]")?;
             let kind = args.get(2).ok_or("Missing storage kind")?;
@@ -1127,7 +1202,7 @@ fn print_help() {
          \x20 cero status [--json]\n\
          \x20 cero vm [list|create --name N ...|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup] ...\n\
          \x20 cero ct [list|create --name N ...|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
-         \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
+         \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|luks <status|format|open|close>|zfs-encrypted [list|create|load-key|unload-key]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
          \x20 cero user [list|add <username> <role> <password|-> [comment]|delete <username>] [--json]\n\
          \x20 cero backup [list|restore <archive>|delete <archive>] [--json]\n\
          \x20 cero services [list|start|stop|restart <unit>] [--json]\n\

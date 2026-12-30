@@ -3,8 +3,12 @@ use cero_core::cluster::{
 };
 use cero_core::kvm::{parse_sysfs_iommu_group, qemu_mem_arg, validate_vfio_bind};
 use cero_core::lxc::{parse_proc_device_majors, render_lxc_device_lines};
+use cero_core::raid::{validate_encryption_passphrase, validate_luks_mapper};
 use cero_core::smb::{render_smb_conf, sanitize_valid_users, SmbShare};
-use cero_core::storage_pools::{corpus_contains_token, is_cero_guest_vol_name, parse_multipath_ll};
+use cero_core::storage_pools::{
+    corpus_contains_token, is_cero_guest_vol_name, parse_multipath_ll, parse_zfs_encrypted_list,
+    validate_zfs_dataset_name,
+};
 use cero_core::telemetry::parse_meminfo;
 
 #[test]
@@ -115,4 +119,20 @@ fn kvm_mem_hotplug_and_vfio_guards() {
     assert_eq!(parse_sysfs_iommu_group("/sys/kernel/iommu_groups/12"), "12");
     assert!(validate_vfio_bind("0000:01:00.0", "VGA compatible controller: NVIDIA").is_ok());
     assert!(validate_vfio_bind("0000:00:1f.2", "SATA controller: AHCI").is_err());
+}
+
+#[test]
+fn storage_encryption_validators_and_parser() {
+    assert_eq!(validate_luks_mapper("nas_crypt-1").unwrap(), "nas_crypt-1");
+    assert!(validate_luks_mapper("../x").is_err());
+    assert!(validate_encryption_passphrase("1234567", 8).is_err());
+    assert!(validate_encryption_passphrase("12345678", 8).is_ok());
+    assert_eq!(validate_zfs_dataset_name("labpool/secret").unwrap(), "labpool/secret");
+    assert!(validate_zfs_dataset_name("labpool/../bad").is_err());
+    let parsed = parse_zfs_encrypted_list(
+        "labpool\toff\t-\t/labpool\nlabpool/sec\taes-256-gcm\tavailable\t/labpool/sec\n",
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "labpool/sec");
+    assert_eq!(parsed[0].encryption, "aes-256-gcm");
 }
