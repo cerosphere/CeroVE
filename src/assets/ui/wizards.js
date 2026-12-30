@@ -445,14 +445,17 @@ export function bindWizards(ctx) {
         : await api("/vms", "POST", payload);
       const newId = res.data?.id;
       if (newId && fd.get("start_after") === "1") {
-        if (isPeer) await api("/cluster/proxy", "POST", { node: targetNode, method: "POST", path: `/api/v1/vms/${newId}/start` }).catch(() => {});
-        else await api(`/vms/${newId}/start`, "POST").catch(() => {});
+        const startReq = isPeer
+          ? api("/cluster/proxy", "POST", { node: targetNode, method: "POST", path: `/api/v1/vms/${newId}/start` })
+          : api(`/vms/${newId}/start`, "POST");
+        await startReq.catch((err) => flash(`VM ${newId} created, but auto-start failed: ${err.message}`, true));
       }
       if (rpoolId && newId && !isPeer) {
         const rp = state.rpools.find((p) => p.id === rpoolId);
         if (rp) {
           const nextVms = Array.from(new Set([...(rp.vms || []), newId]));
-          await api("/resource-pools", "POST", { id: rp.id, comment: rp.comment || "", vms: nextVms, cts: rp.cts || [] }).catch(() => {});
+          await api("/resource-pools", "POST", { id: rp.id, comment: rp.comment || "", vms: nextVms, cts: rp.cts || [] })
+            .catch((err) => flash(`VM ${newId} created, but pool assign failed: ${err.message}`, true));
         }
       }
       $("#vm-modal").close();
@@ -522,14 +525,17 @@ export function bindWizards(ctx) {
       if (isPeer) await api("/cluster/proxy", "POST", { node: targetNode, method: "POST", path: "/api/v1/containers", body: payload });
       else await api("/containers", "POST", payload);
       if (fd.get("start_after") === "1") {
-        if (isPeer) await api("/cluster/proxy", "POST", { node: targetNode, method: "POST", path: `/api/v1/containers/${encodeURIComponent(name)}/start` }).catch(() => {});
-        else await api(`/containers/${encodeURIComponent(name)}/start`, "POST").catch(() => {});
+        const startReq = isPeer
+          ? api("/cluster/proxy", "POST", { node: targetNode, method: "POST", path: `/api/v1/containers/${encodeURIComponent(name)}/start` })
+          : api(`/containers/${encodeURIComponent(name)}/start`, "POST");
+        await startReq.catch((err) => flash(`CT ${name} created, but auto-start failed: ${err.message}`, true));
       }
       if (rpoolId && !isPeer) {
         const rp = state.rpools.find((p) => p.id === rpoolId);
         if (rp) {
           const nextCts = Array.from(new Set([...(rp.cts || []), name]));
-          await api("/resource-pools", "POST", { id: rp.id, comment: rp.comment || "", vms: rp.vms || [], cts: nextCts }).catch(() => {});
+          await api("/resource-pools", "POST", { id: rp.id, comment: rp.comment || "", vms: rp.vms || [], cts: nextCts })
+            .catch((err) => flash(`CT ${name} created, but pool assign failed: ${err.message}`, true));
         }
       }
       $("#ct-modal").close();

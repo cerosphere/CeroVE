@@ -168,7 +168,7 @@ export async function handleNodeClick(e, ctx) {
       const [dataset, action] = zfsKeyBtn.dataset.zfsKey.split("|");
       const body = { dataset, action };
       if (action === "load") {
-        const pass = await uiPrompt("Load ZFS Key", `Enter passphrase for encrypted dataset '${dataset}':`, "");
+        const pass = await uiPrompt("Load ZFS Key", `Enter passphrase for encrypted dataset '${dataset}':`, "", true);
         if (!pass) return true;
         body.passphrase = pass;
       }

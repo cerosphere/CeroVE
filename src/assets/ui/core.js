@@ -1713,7 +1713,7 @@ export function esc(s) {
     .replaceAll("'", "&#39;");
 }
 
-export function openCeroDialog({ title = "Confirm", message = "", mode = "confirm", defaultValue = "", inputLabel = "", expectedId = "", actionLabel = "" }) {
+export function openCeroDialog({ title = "Confirm", message = "", mode = "confirm", defaultValue = "", inputLabel = "", expectedId = "", actionLabel = "", secret = false }) {
   const dlg = $("#cero-dialog");
   if (!dlg) {
     if (mode === "alert") return Promise.resolve(true);
@@ -1734,6 +1734,7 @@ export function openCeroDialog({ title = "Confirm", message = "", mode = "confir
     if (inpWrap) inpWrap.hidden = mode !== "prompt" && !needId;
     if (inpLbl) inpLbl.textContent = needId ? (inputLabel || `Type "${expectedId}" to confirm:`) : (inputLabel || "Value");
     if (inp) {
+      inp.type = secret ? "password" : "text";
       inp.value = mode === "prompt" ? String(defaultValue ?? "") : "";
       inp.placeholder = needId ? String(expectedId ?? "") : "";
     }
@@ -1761,7 +1762,10 @@ export function openCeroDialog({ title = "Confirm", message = "", mode = "confir
         okBtn.classList.remove("btn-danger");
         okBtn.classList.add("btn-primary");
       }
-      if (inp) inp.placeholder = "";
+      if (inp) {
+        inp.type = "text";
+        inp.placeholder = "";
+      }
       if (dlg.open) dlg.close();
       resolve(val);
     };
@@ -1793,8 +1797,8 @@ export function uiConfirm(title, message = "") {
 export function uiConfirmId(message, expectedId, title = "Confirm Destruction", actionLabel = "Remove") {
   return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm-id", expectedId: String(expectedId ?? ""), actionLabel });
 }
-export function uiPrompt(title, message = "", defaultValue = "") {
-  return openCeroDialog({ title: String(title ?? "Input Required"), message: String(message ?? ""), mode: "prompt", defaultValue });
+export function uiPrompt(title, message = "", defaultValue = "", secret = false) {
+  return openCeroDialog({ title: String(title ?? "Input Required"), message: String(message ?? ""), mode: "prompt", defaultValue, secret });
 }
 
 export function flash(msg, isErr = false) {

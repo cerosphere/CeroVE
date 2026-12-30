@@ -189,7 +189,7 @@ export function renderDatacenterView(t, host, toolbar) {
                    <button type="submit" class="btn-primary">Add Peer Node</button>
                  </form>
                  <div class="table-wrap"><table><thead><tr><th>Node</th><th>Endpoint</th><th>Role</th><th>Status</th><th>Action</th></tr></thead>
-                 <tbody>${c.nodes.map((n) => `<tr><td><strong>${esc(n.name)}</strong></td><td><code>${esc(n.endpoint)}</code></td><td>${esc(n.role)}</td><td><span class="status-tag status-running">${esc(n.status)}</span></td><td>${n.role !== "primary" ? `<button type="button" class="btn-danger btn-xs" data-cluster-rm="${esc(n.name)}">Remove</button>` : "-"}</td></tr>`).join("")}</tbody></table></div>`
+                 <tbody>${c.nodes.map((n) => `<tr><td><strong>${esc(n.name)}</strong></td><td><code>${esc(n.endpoint)}</code></td><td>${esc(n.role)}</td><td><span class="status-tag status-running">${esc(n.status)}</span></td><td>${n.role !== "primary" ? `<div class="action-row"><button type="button" class="btn-secondary btn-xs" data-cluster-repin="${esc(n.name)}">Repin SSH</button><button type="button" class="btn-danger btn-xs" data-cluster-rm="${esc(n.name)}">Remove</button></div>` : "-"}</td></tr>`).join("")}</tbody></table></div>`
               : `<p class="helper-text">No cluster configured yet. Create a cluster above, or register/join a primary peer node below.</p>
                  <form id="join-cluster-self-form" class="field-row" style="align-items:end;">
                    <div class="field-group" style="margin:0;"><label for="jcs-name">Peer / Primary Name</label><input id="jcs-name" name="name" required placeholder="cerove-01" /></div>
@@ -572,7 +572,7 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>L3VNI (EVPN)</label><input name="l3vni" type="number" min="0" max="16777215" placeholder="104000" /></div>
             <div class="field-group" style="margin:0;"><label>Anycast GW CIDR</label><input name="anycast_gw" placeholder="10.99.0.1/24" /></div>
             <div class="field-group" style="margin:0;"><label>eBGP ASN</label><input name="ebgp_asn" type="number" min="0" max="4294967295" placeholder="65100" /></div>
-            <div class="field-group" style="margin:0;"><label>eBGP Peers</label><input name="ebgp_peers" placeholder="192.0.2.1:65101" /></div>
+            <div class="field-group" style="margin:0;"><label>eBGP Peers</label><input name="ebgp_peers" placeholder="192.0.2.1,192.0.2.2" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="bfd" value="1" /> BFD</label>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="snat" value="1" checked /> SNAT</label>
             <button type="submit" class="btn-primary">Add VNet</button>

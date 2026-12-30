@@ -194,6 +194,14 @@ export async function handleDcClick(e, ctx) {
       catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const cRepin = e.target.closest("[data-cluster-repin]");
+    if (cRepin && (await uiConfirm("Repin SSH Host Key", `Refresh pinned SSH host key in cluster-known-hosts for peer '${cRepin.dataset.clusterRepin}'?`))) {
+      try {
+        const r = await api(`/cluster/peers/${encodeURIComponent(cRepin.dataset.clusterRepin)}/repin-ssh`, "POST", {});
+        flash(r.message || `Repinned SSH key for ${cRepin.dataset.clusterRepin}.`);
+      } catch (err) { await uiAlert("Repin SSH Failed", err.message); }
+      return true;
+    }
     if (e.target.id === "kv-refresh-btn") {
       try {
         const r = await api("/cluster/kv");
@@ -474,8 +482,13 @@ export async function handleDcClick(e, ctx) {
     }
     if (e.target.id === "frr-copy-btn") {
       const txt = state.frrConfig?.config || "";
-      navigator.clipboard?.writeText(txt).catch(() => {});
-      flash(txt ? "FRR config copied." : "No FRR config to copy.");
+      if (!txt) { flash("No FRR config to copy."); return true; }
+      try {
+        await navigator.clipboard.writeText(txt);
+        flash("FRR config copied.");
+      } catch {
+        flash("Clipboard copy failed; select and copy manually.", true);
+      }
       return true;
     }
     if (e.target.id === "sdn-frr-btn") {

@@ -435,7 +435,8 @@ pub fn apply_sdn() -> Result<(), String> {
             if let Err(e) = fs::write("/etc/frr/frr.conf", &frr_cfg) {
                 errs.push(format!("write /etc/frr/frr.conf: {e}"));
             } else {
-                let _ = Command::new("systemctl").args(["reload-or-restart", "frr"]).status();
+                let verb = frr_reload_verb(false);
+                let _ = Command::new("systemctl").args([verb, "frr"]).status();
             }
         }
     } else {
@@ -534,27 +535,41 @@ pub fn render_frr_config(vnets: &[SdnVnet]) -> String {
     out
 }
 
-pub fn enable_frr_bgpd_line(daemons_txt: &str, enable: bool) -> String {
-    let target = if enable { "bgpd=yes" } else { "bgpd=no" };
+fn set_frr_daemon_line(daemons_txt: &str, name: &str, enable: bool) -> String {
+    let target = format!("{name}={}", if enable { "yes" } else { "no" });
+    let eq = format!("{name}=");
+    let eq_sp = format!("{name} =");
     let mut found = false;
     let mut lines: Vec<String> = daemons_txt
         .lines()
         .map(|ln| {
             let t = ln.trim();
-            if t.starts_with("bgpd=") || t.starts_with("bgpd =") {
+            if t.starts_with(&eq) || t.starts_with(&eq_sp) {
                 found = true;
-                target.to_string()
+                target.clone()
             } else {
                 ln.to_string()
             }
         })
         .collect();
     if !found {
-        lines.push(target.to_string());
+        lines.push(target);
     }
     let mut out = lines.join("\n");
     out.push('\n');
     out
+}
+
+fn frr_reload_verb(daemons_changed: bool) -> &'static str {
+    if daemons_changed || !std::path::Path::new("/usr/lib/frr/frr-reload.py").is_file() {
+        "restart"
+    } else {
+        "reload-or-restart"
+    }
+}
+
+pub fn enable_frr_bgpd_line(daemons_txt: &str, enable: bool) -> String {
+    set_frr_daemon_line(daemons_txt, "bgpd", enable)
 }
 
 pub fn apply_frr_live() -> Result<String, String> {
@@ -589,25 +604,31 @@ pub fn apply_frr_live() -> Result<String, String> {
     fs::write("/etc/cero-ve/frr.conf", &frr_cfg)
         .map_err(|e| format!("write /etc/cero-ve/frr.conf: {e}"))?;
     let daemons_path = std::path::Path::new("/etc/frr/daemons");
+    let mut daemons_changed = false;
     if daemons_path.exists() {
         let cur = fs::read_to_string(daemons_path).unwrap_or_default();
-        let next = enable_frr_bgpd_line(&cur, true);
+        let mut next = enable_frr_bgpd_line(&cur, true);
+        if frr_cfg.contains(" bfd\n") {
+            next = set_frr_daemon_line(&next, "bfdd", true);
+        }
         if next != cur {
             fs::write(daemons_path, next).map_err(|e| format!("write /etc/frr/daemons: {e}"))?;
+            daemons_changed = true;
         }
     }
     let _ = fs::create_dir_all("/etc/frr");
     fs::write("/etc/frr/frr.conf", &frr_cfg)
         .map_err(|e| format!("write /etc/frr/frr.conf: {e}"))?;
     let _ = Command::new("systemctl").args(["enable", "--now", "frr"]).status();
+    let verb = frr_reload_verb(daemons_changed);
     let rel = Command::new("systemctl")
-        .args(["reload-or-restart", "frr"])
+        .args([verb, "frr"])
         .output()
-        .map_err(|e| format!("reload frr failed: {e}"))?;
+        .map_err(|e| format!("{verb} frr failed: {e}"))?;
     if !rel.status.success() {
         return Err(String::from_utf8_lossy(&rel.stderr).trim().to_string());
     }
-    Ok("FRR BGP/EVPN validated, bgpd enabled, and frr reloaded".into())
+    Ok(format!("FRR BGP/EVPN validated and frr {verb}ed"))
 }
 
 pub fn frr_status() -> serde_json::Value {

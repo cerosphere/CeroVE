@@ -630,6 +630,60 @@ fn seed_cluster_known_hosts(state: &ClusterState, local_host: &str) -> bool {
     atomic_write_file(Path::new(CLUSTER_KNOWN_HOSTS), merged.as_bytes()).is_ok()
 }
 
+pub fn validate_repin_host(host: &str) -> Result<&str, String> {
+    let h = host.trim();
+    if h.is_empty()
+        || h.starts_with('-')
+        || is_loopback_host(h)
+        || !h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err(format!("Invalid peer SSH host '{host}'"));
+    }
+    Ok(h)
+}
+
+/// Refreshes a single established cluster peer's pinned SSH host key in cluster-known-hosts.
+pub fn repin_peer_ssh_host_key(peer_name: &str) -> Result<String, String> {
+    let cl = load_cluster().ok_or("No cluster configured")?;
+    let node = cl
+        .nodes
+        .iter()
+        .find(|n| n.name == peer_name)
+        .ok_or_else(|| format!("Peer '{peer_name}' not found in cluster"))?;
+    let raw_host = extract_host(&node.endpoint);
+    let host = validate_repin_host(&raw_host)?;
+    let out = std::process::Command::new("ssh-keyscan")
+        .args(["-T", "5", "-H", "-t", "ed25519,ecdsa", host])
+        .output()
+        .map_err(|e| format!("ssh-keyscan failed: {e}"))?;
+    let scanned: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if scanned.is_empty() {
+        return Err(format!("No SSH host keys returned by '{host}'"));
+    }
+    let kh_path = Path::new(CLUSTER_KNOWN_HOSTS);
+    if kh_path.is_file() {
+        let _ = std::process::Command::new("ssh-keygen")
+            .args(["-f", CLUSTER_KNOWN_HOSTS, "-R", host])
+            .output();
+        let _ = fs::remove_file(format!("{CLUSTER_KNOWN_HOSTS}.old"));
+    }
+    let mut merged = fs::read_to_string(kh_path).unwrap_or_default();
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    for line in &scanned {
+        merged.push_str(line);
+        merged.push('\n');
+    }
+    atomic_write_file(kh_path, merged.as_bytes())?;
+    Ok(format!("Repinned {} SSH host key(s) for {peer_name} ({host})", scanned.len()))
+}
+
 fn pin_opt(pin: &str) -> Option<&str> {
     let p = pin.trim();
     (!p.is_empty()).then_some(p)
@@ -4201,6 +4255,16 @@ mod tests {
         assert!(validate_kv_key("../bad").is_err());
         let _ = fs::remove_file(&p_a);
         let _ = fs::remove_file(&p_b);
+    }
+
+    #[test]
+    fn repin_host_rejects_invalid_and_loopback() {
+        assert_eq!(validate_repin_host("192.168.56.22").unwrap(), "192.168.56.22");
+        assert_eq!(validate_repin_host("node-2.local").unwrap(), "node-2.local");
+        assert!(validate_repin_host("").is_err());
+        assert!(validate_repin_host("127.0.0.1").is_err());
+        assert!(validate_repin_host("-oProxyCommand=x").is_err());
+        assert!(validate_repin_host("host;rm").is_err());
     }
 }
 

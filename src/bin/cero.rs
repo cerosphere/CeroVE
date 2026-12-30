@@ -89,6 +89,18 @@ async fn main() -> ExitCode {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
                 };
+            } else if args.get(1).map(String::as_str) == Some("repin-ssh") {
+                let Some(peer) = args.get(2) else {
+                    eprintln!("error: Usage: cero cluster repin-ssh <peer>");
+                    return ExitCode::FAILURE;
+                };
+                return match cero_core::cluster::repin_peer_ssh_host_key(peer) {
+                    Ok(msg) => {
+                        if as_json { println!("{}", serde_json::json!({"ok": true, "message": msg})); } else { println!("{msg}"); }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+                };
             } else {
                 match load_cluster() {
                     Some(c) => {
