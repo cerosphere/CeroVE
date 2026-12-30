@@ -89,7 +89,7 @@ export function renderCtView(t, host, toolbar) {
         <form id="ct-edit-form" class="drawer-form field-row" style="align-items:end;">
           ${state.editingCtMpIdx !== null ? `<input type="hidden" name="replace_mount_idx" value="${state.editingCtMpIdx}" />` : ""}
           <div class="field-group" style="margin:0;"><label>${state.editingCtMpIdx !== null ? `Replace Bind Mount mp${state.editingCtMpIdx}` : "Bind Mount"} (host:ct_path)</label><input id="ct-mp-input" name="add_mount" placeholder="/mnt/cero-disks/naspool:mnt/nas" /></div>
-          <div class="field-group" style="margin:0;"><label>Device Passthrough</label><input name="add_device" placeholder="/dev/dri (iGPU)" /></div>
+          <div class="field-group" style="margin:0;"><label>Device Passthrough</label><input name="add_device" placeholder="/dev/dri (iGPU) or /dev/nvidia (GPU)" /></div>
           <button type="submit" class="btn-secondary">${state.editingCtMpIdx !== null ? "Update Mount" : "Attach Bind/Dev"}</button>
         </form>` : ""}
         ${state.openDrawer === "ct-move-vol" ? `<form id="ct-move-vol-form" class="drawer-form field-row" style="align-items:end;">

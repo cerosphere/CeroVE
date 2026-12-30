@@ -109,28 +109,9 @@ async fn main() -> ExitCode {
             }
             Ok(())
         }
-        "ha" => {
-            let list = list_ha_resources();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
-            } else if list.is_empty() {
-                println!("No HA resources configured");
-            } else {
-                println!("{:<6} {:<6} {:<16} {:<10} {:<10} {}", "ID", "TYPE", "OWNER", "STATE", "GROUP", "ENABLED");
-                for r in list {
-                    println!(
-                        "{:<6} {:<6} {:<16} {:<10} {:<10} {}",
-                        r.vmid,
-                        r.resource_type,
-                        if r.owner_node.is_empty() { "-" } else { &r.owner_node },
-                        r.desired_state,
-                        if r.group.is_empty() { "-" } else { &r.group },
-                        r.enabled
-                    );
-                }
-            }
-            Ok(())
-        }
+        "ha" => handle_ha(&args[1..], as_json),
+        "node" => handle_node(&args[1..], as_json),
+        "network" => handle_network(&args[1..], as_json),
         "stonith" => {
             match args.get(1).map(String::as_str).unwrap_or("list") {
                 "fence" => match args.get(2) {
@@ -841,6 +822,184 @@ fn handle_sdn(args: &[String], as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn handle_ha(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "enable" => {
+            let rtype = args.get(1).ok_or("Usage: cero ha enable <vm|ct> <id> [group]")?;
+            if !matches!(rtype.as_str(), "vm" | "ct") {
+                return Err("Resource type must be 'vm' or 'ct'".into());
+            }
+            let vmid = parse_id(args.get(2))?;
+            let group = args.get(3).cloned();
+            let ct_name = if rtype == "ct" {
+                list_containers().ok().and_then(|cs| cs.into_iter().find(|c| c.ctid == vmid).map(|c| c.name))
+            } else {
+                None
+            };
+            let list = cero_core::cluster::upsert_ha_resource(cero_core::cluster::UpsertHaRequest {
+                vmid,
+                resource_type: Some(rtype.clone()),
+                ct_name,
+                group,
+                owner_node: None,
+                desired_state: "started".into(),
+                max_restart: None,
+                max_relocate: None,
+                enabled: Some(true),
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("Enabled HA for {rtype} {vmid}");
+            }
+        }
+        "disable" => {
+            let vmid = parse_id(args.get(1))?;
+            let list = cero_core::cluster::delete_ha_resource(vmid)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("Disabled HA for VMID {vmid}");
+            }
+        }
+        "groups" => {
+            let groups = cero_core::cluster::list_ha_groups();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&groups).unwrap_or_else(|_| "[]".into()));
+            } else if groups.is_empty() {
+                println!("No HA groups configured");
+            } else {
+                for g in groups {
+                    println!("{} nodes={} restricted={}", g.name, g.nodes.join(","), g.restricted);
+                }
+            }
+        }
+        "affinity" => {
+            let rules = cero_core::cluster::list_ha_affinity();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "[]".into()));
+            } else if rules.is_empty() {
+                println!("No HA affinity rules configured");
+            } else {
+                for r in rules {
+                    println!("{} kind={} resources={}", r.name, r.kind, r.resources.join(","));
+                }
+            }
+        }
+        _ => {
+            let list = list_ha_resources();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else if list.is_empty() {
+                println!("No HA resources configured");
+            } else {
+                println!("{:<6} {:<6} {:<16} {:<10} {:<10} {}", "ID", "TYPE", "OWNER", "STATE", "GROUP", "ENABLED");
+                for r in list {
+                    println!(
+                        "{:<6} {:<6} {:<16} {:<10} {:<10} {}",
+                        r.vmid,
+                        r.resource_type,
+                        if r.owner_node.is_empty() { "-" } else { &r.owner_node },
+                        r.desired_state,
+                        if r.group.is_empty() { "-" } else { &r.group },
+                        r.enabled
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_node(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("info") {
+        "disks" => {
+            let disks = list_disks_detailed();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&disks).unwrap_or_else(|_| "[]".into()));
+            } else {
+                for d in disks {
+                    println!("{:<12} {:>8}  {} {}", d.path, d.size, d.model, d.disk_type);
+                }
+            }
+        }
+        "updates" => {
+            let pkgs = cero_core::system::list_apt_updates();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&pkgs).unwrap_or_else(|_| "[]".into()));
+            } else if pkgs.is_empty() {
+                println!("No pending APT updates");
+            } else {
+                for p in pkgs { println!("{p}"); }
+            }
+        }
+        "repos" => {
+            let repos = cero_core::system::list_apt_repos();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&repos).unwrap_or_else(|_| "[]".into()));
+            } else {
+                for r in repos {
+                    println!("[{}] {} ({})", if r.enabled { "on" } else { "off" }, r.uri, r.file);
+                }
+            }
+        }
+        _ => {
+            let t = collect_telemetry();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!(
+                    "node={} kernel={} cpu={:.1}% ({} cores) mem={}/{} MiB kvm={}",
+                    t.hostname, t.kernel, t.cpu_usage_pct, t.cpu_cores,
+                    t.mem_used_bytes / 1_048_576, t.mem_total_bytes / 1_048_576, t.kvm_available
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_network(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "diff" => {
+            let diff = cero_core::network::get_network_pending_diff();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"diff": diff})).unwrap_or_else(|_| "{}".into()));
+            } else if diff.trim().is_empty() {
+                println!("No pending network changes");
+            } else {
+                println!("{diff}");
+            }
+        }
+        "apply" => {
+            cero_core::network::apply_network()?;
+            println!("Applied network configuration");
+        }
+        "revert" => {
+            cero_core::network::revert_network_pending()?;
+            println!("Reverted pending network changes");
+        }
+        _ => {
+            let ifaces = cero_core::network::list_interfaces();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&ifaces).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("{:<14} {:<10} {:<8} {}", "IFACE", "TYPE", "STATE", "CIDR");
+                for i in ifaces {
+                    println!(
+                        "{:<14} {:<10} {:<8} {}",
+                        i.name,
+                        i.kind,
+                        i.state,
+                        if i.ipv4.is_empty() { "-".into() } else { i.ipv4.join(",") }
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_tasks(args: &[String], as_json: bool) -> Result<(), String> {
     let limit: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(20).min(200);
     let raw = std::fs::read_to_string("/var/log/cero-ve/tasks/index.json").unwrap_or_else(|_| "[]".into());
@@ -910,7 +1069,9 @@ fn print_help() {
          \x20 cero tasks [limit] [--json]\n\
          \x20 cero audit [limit] [--json]\n\
          \x20 cero cluster [status|apply-synced] [--json]\n\
-         \x20 cero ha status [--json]\n\
+         \x20 cero node [info|disks|updates|repos] [--json]\n\
+         \x20 cero network [list|diff|apply|revert] [--json]\n\
+         \x20 cero ha [status|enable <vm|ct> <id> [group]|disable <id>|groups|affinity] [--json]\n\
          \x20 cero stonith [list|fence <node> <status|reset|off>] [--json]\n\
          \x20 cero qdevice [status] [--json]\n\
          \x20 cero firewall [status|list|add <in|out> <ACCEPT|DROP|REJECT> <proto> [port] [comment]|delete <id>|apply] [--json]\n\

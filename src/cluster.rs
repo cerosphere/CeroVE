@@ -536,20 +536,47 @@ fn host_in_cluster_known_hosts(host: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn cluster_ssh_strict(host: &str) -> &'static str {
-    if host_in_cluster_known_hosts(host) {
+fn is_known_cluster_peer(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() || is_loopback_host(h) {
+        return false;
+    }
+    load_cluster()
+        .map(|st| st.nodes.iter().any(|n| extract_host(&n.endpoint) == h))
+        .unwrap_or(false)
+}
+
+pub fn cluster_ssh_strict_for(in_known_hosts: bool, kh_file_exists: bool, known_cluster_peer: bool) -> &'static str {
+    // Fail closed for established cluster peers once cluster-known-hosts exists.
+    if in_known_hosts || (kh_file_exists && known_cluster_peer) {
         "StrictHostKeyChecking=yes"
     } else {
         "StrictHostKeyChecking=accept-new"
     }
 }
 
-pub fn cluster_ssh_kh(host: &str) -> &'static str {
-    if host_in_cluster_known_hosts(host) {
+pub fn cluster_ssh_kh_for(in_known_hosts: bool, kh_file_exists: bool, known_cluster_peer: bool) -> &'static str {
+    if in_known_hosts || (kh_file_exists && known_cluster_peer) {
         "UserKnownHostsFile=/etc/cero-ve/cluster-known-hosts"
     } else {
         "UserKnownHostsFile=/root/.ssh/known_hosts"
     }
+}
+
+pub fn cluster_ssh_strict(host: &str) -> &'static str {
+    cluster_ssh_strict_for(
+        host_in_cluster_known_hosts(host),
+        Path::new(CLUSTER_KNOWN_HOSTS).is_file(),
+        is_known_cluster_peer(host),
+    )
+}
+
+pub fn cluster_ssh_kh(host: &str) -> &'static str {
+    cluster_ssh_kh_for(
+        host_in_cluster_known_hosts(host),
+        Path::new(CLUSTER_KNOWN_HOSTS).is_file(),
+        is_known_cluster_peer(host),
+    )
 }
 
 pub fn cluster_ssh_opts_str(host: &str) -> String {
@@ -4050,5 +4077,14 @@ mod tests {
             assert!(!p.exists(), "drop must remove lock");
         }
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn ssh_policy_fails_closed_for_known_cluster_peers() {
+        assert_eq!(cluster_ssh_strict_for(true, true, true), "StrictHostKeyChecking=yes");
+        assert_eq!(cluster_ssh_strict_for(false, true, true), "StrictHostKeyChecking=yes");
+        assert_eq!(cluster_ssh_strict_for(false, true, false), "StrictHostKeyChecking=accept-new");
+        assert_eq!(cluster_ssh_strict_for(false, false, true), "StrictHostKeyChecking=accept-new");
+        assert_eq!(cluster_ssh_kh_for(false, true, true), "UserKnownHostsFile=/etc/cero-ve/cluster-known-hosts");
     }
 }

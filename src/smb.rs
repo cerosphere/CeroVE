@@ -38,6 +38,9 @@ pub struct SmbShare {
     pub guest_ok: bool,
     #[serde(default)]
     pub valid_users: String,
+    // Opt-in only for legacy mixed-UID NAS volumes (e.g. root:1001).
+    #[serde(default)]
+    pub legacy_force_root: bool,
 }
 
 fn default_true() -> bool {
@@ -52,6 +55,8 @@ pub struct AddShareRequest {
     pub read_only: Option<bool>,
     pub guest_ok: Option<bool>,
     pub valid_users: Option<String>,
+    #[serde(default)]
+    pub legacy_force_root: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +66,8 @@ pub struct UpdateShareRequest {
     pub read_only: Option<bool>,
     pub guest_ok: Option<bool>,
     pub valid_users: Option<String>,
+    #[serde(default)]
+    pub legacy_force_root: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,8 +236,9 @@ pub fn render_smb_conf(shares: &[SmbShare]) -> String {
         if s.guest_ok {
             conf.push_str("   force user = nobody\n");
         } else {
-            // Legacy/mixed-UID NAS volumes (e.g. root:1001) deny authenticated SMB users without force user.
-            conf.push_str("   force user = root\n");
+            if s.legacy_force_root {
+                conf.push_str("   force user = root\n");
+            }
             conf.push_str(&format!("   valid users = {vu}\n"));
         }
     }
@@ -356,6 +364,7 @@ pub fn add_share(req: AddShareRequest) -> Result<SmbShare, String> {
         read_only: req.read_only.unwrap_or(false),
         guest_ok,
         valid_users: vu,
+        legacy_force_root: !guest_ok && req.legacy_force_root.unwrap_or(false),
     };
     list.push(share.clone());
     save_shares(&list)?;
@@ -390,8 +399,14 @@ pub fn update_share(name: &str, req: UpdateShareRequest) -> Result<SmbShare, Str
     }
     if next.guest_ok {
         next.valid_users = String::new();
-    } else if let Some(vu) = req.valid_users {
-        next.valid_users = sanitize_valid_users(&vu)?;
+        next.legacy_force_root = false;
+    } else {
+        if let Some(vu) = req.valid_users {
+            next.valid_users = sanitize_valid_users(&vu)?;
+        }
+        if let Some(lfr) = req.legacy_force_root {
+            next.legacy_force_root = lfr;
+        }
     }
     list[idx] = next.clone();
     save_shares(&list)?;
@@ -1151,6 +1166,7 @@ mod tests {
             read_only: false,
             guest_ok: false,
             valid_users: "   ".into(),
+            legacy_force_root: true,
         }]);
         assert!(!conf.contains("[locked]"));
         assert!(!conf.contains("force user = root"));
@@ -1166,6 +1182,7 @@ mod tests {
                 read_only: false,
                 guest_ok: true,
                 valid_users: "should_be_ignored".into(),
+                legacy_force_root: false,
             },
             SmbShare {
                 name: "Storage".into(),
@@ -1174,14 +1191,27 @@ mod tests {
                 read_only: false,
                 guest_ok: false,
                 valid_users: "admin".into(),
+                legacy_force_root: false,
+            },
+            SmbShare {
+                name: "Legacy".into(),
+                path: "/mnt/cero-disks/Legacy".into(),
+                browseable: true,
+                read_only: false,
+                guest_ok: false,
+                valid_users: "admin".into(),
+                legacy_force_root: true,
             },
         ]);
         assert!(conf.contains("follow symlinks = no"));
         assert!(conf.contains("wide links = no"));
         assert!(conf.contains("force user = nobody"));
         assert!(!conf.contains("should_be_ignored"));
-        assert!(conf.contains("force user = root"));
         assert!(conf.contains("valid users = admin"));
+        let storage_sec = conf.split("[Storage]").nth(1).unwrap().split("[Legacy]").next().unwrap();
+        assert!(!storage_sec.contains("force user = root"));
+        let legacy_sec = conf.split("[Legacy]").nth(1).unwrap();
+        assert!(legacy_sec.contains("force user = root"));
     }
 
     #[test]

@@ -1,0 +1,108 @@
+use cero_core::cluster::{
+    cluster_ssh_kh_for, cluster_ssh_strict_for, peer_curl_tls_args, validate_tls_pin,
+};
+use cero_core::lxc::{parse_proc_device_majors, render_lxc_device_lines};
+use cero_core::smb::{render_smb_conf, sanitize_valid_users, SmbShare};
+use cero_core::storage_pools::{corpus_contains_token, is_cero_guest_vol_name, parse_multipath_ll};
+use cero_core::telemetry::parse_meminfo;
+
+#[test]
+fn smb_private_share_defaults_without_root_and_fail_closes() {
+    let conf = render_smb_conf(&[
+        SmbShare {
+            name: "blocked".into(),
+            path: "/mnt/cero-disks/blocked".into(),
+            browseable: true,
+            read_only: false,
+            guest_ok: false,
+            valid_users: "".into(),
+            legacy_force_root: true,
+        },
+        SmbShare {
+            name: "team".into(),
+            path: "/mnt/cero-disks/team".into(),
+            browseable: true,
+            read_only: false,
+            guest_ok: false,
+            valid_users: "alice".into(),
+            legacy_force_root: false,
+        },
+        SmbShare {
+            name: "pubshare".into(),
+            path: "/mnt/cero-disks/pub".into(),
+            browseable: true,
+            read_only: true,
+            guest_ok: true,
+            valid_users: "".into(),
+            legacy_force_root: false,
+        },
+    ]);
+    assert!(!conf.contains("[blocked]"));
+    let team_sec = conf.split("[team]").nth(1).unwrap().split("[pubshare]").next().unwrap();
+    assert!(team_sec.contains("valid users = alice"));
+    assert!(!team_sec.contains("force user = root"));
+    let pub_sec = conf.split("[pubshare]").nth(1).unwrap();
+    assert!(pub_sec.contains("force user = nobody"));
+    assert!(sanitize_valid_users("alice, @ops").is_ok());
+    assert!(sanitize_valid_users("alice\nforce user = root").is_err());
+}
+
+#[test]
+fn lxc_device_passthrough_handles_dri_and_nvidia() {
+    let proc_devs = "Character devices:\n195 nvidia-frontend\n236 nvidia-uvm\n238 nvidia-caps\n";
+    assert_eq!(parse_proc_device_majors(proc_devs, &["nvidia-uvm", "nvidia-caps"]), vec![236, 238]);
+
+    let dri = render_lxc_device_lines("/dev/dri", proc_devs);
+    assert!(dri.contains(&"lxc.cgroup2.devices.allow = c 226:* rwm".to_string()));
+    assert!(dri.iter().any(|l| l.contains("/dev/dri dev/dri")));
+
+    let nv = render_lxc_device_lines("/dev/nvidia", proc_devs);
+    assert!(nv.contains(&"lxc.cgroup2.devices.allow = c 195:* rwm".to_string()));
+    assert!(nv.contains(&"lxc.cgroup2.devices.allow = c 236:* rwm".to_string()));
+    assert!(nv.contains(&"lxc.cgroup2.devices.allow = c 238:* rwm".to_string()));
+    assert!(nv.iter().any(|l| l.contains("/dev/nvidiactl dev/nvidiactl")));
+    assert!(nv.iter().any(|l| l.contains("/dev/nvidia-uvm dev/nvidia-uvm")));
+    assert!(nv.iter().any(|l| l.contains("/dev/nvidia-caps dev/nvidia-caps")));
+    assert!(nv.iter().any(|l| l.contains("/dev/nvidia0 dev/nvidia0")));
+
+    let single = render_lxc_device_lines("/dev/nvidia0", proc_devs);
+    assert!(single.contains(&"lxc.cgroup2.devices.allow = c 195:* rwm".to_string()));
+    assert!(single.iter().any(|l| l.contains("/dev/nvidia0 dev/nvidia0")));
+}
+
+#[test]
+fn cluster_ssh_fails_closed_for_established_peer() {
+    assert_eq!(cluster_ssh_strict_for(true, true, true), "StrictHostKeyChecking=yes");
+    assert_eq!(cluster_ssh_strict_for(false, true, true), "StrictHostKeyChecking=yes");
+    assert_eq!(cluster_ssh_strict_for(false, true, false), "StrictHostKeyChecking=accept-new");
+    assert_eq!(cluster_ssh_strict_for(false, false, true), "StrictHostKeyChecking=accept-new");
+    assert_eq!(
+        cluster_ssh_kh_for(false, true, true),
+        "UserKnownHostsFile=/etc/cero-ve/cluster-known-hosts"
+    );
+    assert_eq!(
+        cluster_ssh_kh_for(false, true, false),
+        "UserKnownHostsFile=/root/.ssh/known_hosts"
+    );
+    let pin = format!("sha256//{}", "A".repeat(43) + "=");
+    assert!(validate_tls_pin(&pin));
+    let args = peer_curl_tls_args("https://10.0.0.2:8006", Some(&pin), "-fsS");
+    assert!(args.iter().any(|a| a == "--pinnedpubkey"));
+}
+
+#[test]
+fn storage_and_telemetry_helpers_work() {
+    assert!(is_cero_guest_vol_name("vm-100-disk-0"));
+    assert!(is_cero_guest_vol_name("ct-101-disk-0"));
+    assert!(!is_cero_guest_vol_name("data_tmeta"));
+    assert!(corpus_contains_token("rootfs=/dev/cerove/ct-100-disk-0\n", "ct-100-disk-0"));
+    assert!(!corpus_contains_token("rootfs=/dev/cerove/ct-100-disk-01\n", "ct-100-disk-0"));
+
+    let mp = parse_multipath_ll("mpatha (360014050000000000000000000000001) dm-2 LIO-ORG,LUN\nsize=20G features='0' hwhandler='0' wp=rw\n");
+    assert_eq!(mp.len(), 1);
+    assert_eq!(mp[0].name, "mpatha");
+
+    let (total, used) = parse_meminfo("MemTotal:       8000000 kB\nMemAvailable:   5000000 kB\n");
+    assert_eq!(total, 8_000_000 * 1024);
+    assert_eq!(used, 3_000_000 * 1024);
+}
