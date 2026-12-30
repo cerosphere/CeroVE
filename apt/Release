@@ -1,21 +1,21 @@
 Architectures: amd64
 Codename: trixie
-Date: Tue, 29 Dec 2026 09:50:43 +0000
+Date: Wed, 30 Dec 2026 04:10:14 +0000
 Label: Cero VE
 Origin: CeroSphere
 MD5Sum:
- 6c6163e2adeaf92f671add459df8e3e7             1117 Packages
- 0a0b0be0aac167934c62b17536569a31              762 Packages.gz
- 73b4fbf97db918501f6a43c3a75c0fb4              110 Release
+ 0488caf7b5faf2420fc5053cb6e619a0             1117 Packages
+ 22a218d5867baf466bb62229fb12ead9              763 Packages.gz
+ 8b56a4f518c6db02a4b5ce2cb28d003a              110 Release
 SHA1:
- 97413870dca48f8bf466e024bba45949dbce0dee             1117 Packages
- 15184dedbecaa2799d0e2c62a0325ed9a85076a5              762 Packages.gz
- 425df11ed6dae45f80ec12f8ebccfe2ff083f601              110 Release
+ 5f5dbacb0dfc99bf65f3d4ed33c5db6140e31db4             1117 Packages
+ 0af13f6f319b228cae360c11403dee2948e98f1d              763 Packages.gz
+ 00bc5f6a4f54abd777c0372962ea5a832dc2de3f              110 Release
 SHA256:
- 1c89a720a49712bc8717e9771e06ec4660d7a51ff47370cfa3ec4b2970617a91             1117 Packages
- 3efbe8659a9dfb655c23cf71f2c41d3b4b21b918b0dc79e4efb94856efefe3ba              762 Packages.gz
- 661be5d076517eef69d5723d2023329fcd3a15d1d5aff314450ba0ea70960b8d              110 Release
+ 89a8cff057293108d25c36fa87fa2ebb723751d666de1fd77fd7e8ae6f6c08e3             1117 Packages
+ b18e44ffd9e344f27936153f8344b7a66b7d6cc2bcde9bf808b09a714d5b112d              763 Packages.gz
+ 6139868c375c71892615041a53ac3e3d7654e977061dd54b2e3dbfa564233271              110 Release
 SHA512:
- 5084662a5e14945de1794df9ca274541a356202394ece341181de286142652b194f5253882b8b90d5760305b0a61b76dcd2fb44fa5be8940c34abaa133f1bec1             1117 Packages
- 4cfe8945f5214eeee9322d67410da0f26242df16ff07a5fe7db8a8d6a229a41de06302af2e81ea03d30f981f16a7cdebe413b1985ab8364e088da2ba8416d1ee              762 Packages.gz
- f871cac07581456d3dcfbca0e0f7a874a31a3ddaf5eb76b7452f16a865ccf5287ab46eaf1f92e89c2a1685022c4f43faffc1abd47b6ed3413c0572e7720731c6              110 Release
+ 3217dc0219853cba80cacb7c073ca34c7adc7cbb11db451fe8799e980eb1f811294be2eb1bb11091d4f7b17fb4e9ea59b46eabb118c00e255b7f43b9321f2ecf             1117 Packages
+ c024c1c0c520097b98b38aa649f5a9b86991c994d09a4e209bf6640169fc00978ef4054d77cfa516a5c478ba7241c245e77a1defc7921441e177eb112fc9d479              763 Packages.gz
+ fa501148fddc035503887a4b9fbdff436e93ade759e43ac01815bd1f4080cdd9dc0e19d2901d7daa0ac94fe552b52baa2482af692977a7fc9037f2a459a22430              110 Release

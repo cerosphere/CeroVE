@@ -1,14 +1,14 @@
 Package: cero-ve-native
-Version: 1.0.9
+Version: 1.1.0
 Architecture: amd64
 Maintainer: CeroSphere <cerosphere@gmail.com>
 Depends: qemu-system-x86, qemu-utils, novnc, libjs-xterm, lxc, lxcfs, uidmap, python3, curl, wget, xz-utils, zstd, bzip2, gnupg, rsync, e2fsprogs, usbutils, ca-certificates, iproute2, ifupdown2, nftables, genisoimage, openssl, pciutils, nfs-common, cifs-utils, samba, smartmontools, hdparm, mdadm, btrfs-progs, xfsprogs, ntfs-3g, lzop, ovmf, bridge-utils, swtpm, swtpm-tools, attr, openssh-client, parted, dosfstools, squashfs-tools
 Recommends: dnsmasq, lvm2, zfsutils-linux, open-iscsi, gdisk, certbot, corosync, ldap-utils, socat
-Filename: ./cero-ve-native_1.0.9_amd64.deb
-Size: 4038160
-MD5sum: aaf4adedd671d605df07590068d8932e
-SHA1: b876a8bdd5e47bec9f03eb60969a31559f9daa1d
-SHA256: 3b8bb70b9b388d0a266ed2c347403e3ba4ec022c792bf75b094b0c5ee33df121
+Filename: ./cero-ve-native_1.1.0_amd64.deb
+Size: 4239544
+MD5sum: de3f4110531093684fe3133a66db5303
+SHA1: 686e842f841578f288b18c2b99ed9cec276822a7
+SHA256: 903b9d2a2e4a895e0748d6a35e8060f44b4a768fff7a8b37d3739e035667aabc
 Section: admin
 Priority: optional
 Description: Cero VE Native 100% Rust Hypervisor (KVM/QEMU + LXC)
