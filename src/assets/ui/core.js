@@ -1465,14 +1465,18 @@ export function enhanceDataTables(root) {
     });
 
     if (ths.length >= 4 && panel) {
-      let head = panel.querySelector(".panel-head");
+      const tblWrap = table.closest(".table-wrap");
+      const prevHead = tblWrap?.previousElementSibling?.classList?.contains("panel-head")
+        ? tblWrap.previousElementSibling
+        : null;
+      const head = prevHead || panel.querySelector(".panel-head");
       let actions = head?.querySelector(".action-row");
       if (head && !actions) {
         actions = document.createElement("div");
         actions.className = "action-row";
         head.appendChild(actions);
       }
-      const existingFilter = panel.querySelector(`[data-table-filter="${tbody.id}"], #dc-search-input, #task-filter-status, #pbs-ns-filter`);
+      const existingFilter = head?.querySelector(`[data-table-filter="${tbody.id}"], #dc-search-input, #task-filter-status, #pbs-ns-filter`);
       if (actions && !existingFilter) {
         const inp = document.createElement("input");
         inp.type = "search";
@@ -1482,7 +1486,7 @@ export function enhanceDataTables(root) {
         inp.setAttribute("aria-label", "Filter rows...");
         actions.prepend(inp);
       }
-      if (actions && !panel.querySelector(`.col-picker-menu[data-col-for="${tblKey}"]`)) {
+      if (actions && !head.querySelector(`.col-picker-menu[data-col-for="${tblKey}"]`)) {
         const hidden = state.hiddenCols?.[tblKey] || [];
         const det = document.createElement("details");
         det.className = "btn-menu col-picker-menu";
