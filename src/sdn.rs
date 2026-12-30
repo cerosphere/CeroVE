@@ -28,6 +28,18 @@ pub struct SdnVnet {
     pub bgp_asn: u32,
     #[serde(default)]
     pub evpn_peers: String,
+    #[serde(default)]
+    pub vrf: String,
+    #[serde(default)]
+    pub l3vni: u32,
+    #[serde(default)]
+    pub anycast_gw: String,
+    #[serde(default)]
+    pub bfd: bool,
+    #[serde(default)]
+    pub ebgp_asn: u32,
+    #[serde(default)]
+    pub ebgp_peers: String,
 }
 
 fn default_vxlan_kind() -> String {
@@ -47,6 +59,12 @@ pub struct AddVnetRequest {
     pub snat: Option<bool>,
     pub bgp_asn: Option<u32>,
     pub evpn_peers: Option<String>,
+    pub vrf: Option<String>,
+    pub l3vni: Option<u32>,
+    pub anycast_gw: Option<String>,
+    pub bfd: Option<bool>,
+    pub ebgp_asn: Option<u32>,
+    pub ebgp_peers: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,9 +213,33 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
     let dhcp_range = validate_dhcp_range(req.dhcp_range.as_deref().unwrap_or(""))?;
     let evpn_peers = req.evpn_peers.unwrap_or_default().trim().to_string();
     if evpn_peers.starts_with('-')
-        || !evpn_peers.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | ':' | '-' | '_'))
+        || !evpn_peers.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | ':' | '-' | '_' | ' '))
     {
         return Err("Invalid EVPN peer list".into());
+    }
+    let vrf = match req.vrf.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => sanitize_tag(v)?,
+        None => String::new(),
+    };
+    let l3vni = req.l3vni.unwrap_or(0);
+    if l3vni > 16_777_215 {
+        return Err("L3VNI must be between 0 and 16777215".into());
+    }
+    let anycast_gw = req.anycast_gw.unwrap_or_default().trim().to_string();
+    if !anycast_gw.is_empty() {
+        let ok = anycast_gw
+            .split_once('/')
+            .map(|(ip, p)| ip.parse::<std::net::Ipv4Addr>().is_ok() && p.parse::<u8>().map(|n| n <= 32).unwrap_or(false))
+            .unwrap_or(false);
+        if !ok {
+            return Err(format!("Invalid anycast_gw CIDR '{anycast_gw}'"));
+        }
+    }
+    let ebgp_peers = req.ebgp_peers.unwrap_or_default().trim().to_string();
+    if ebgp_peers.starts_with('-')
+        || !ebgp_peers.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ',' | ':' | '-' | '_' | ' '))
+    {
+        return Err("Invalid eBGP peer list".into());
     }
     let item = SdnVnet {
         name,
@@ -214,6 +256,12 @@ pub fn add_vnet(req: AddVnetRequest) -> Result<SdnVnet, String> {
         snat: req.snat.unwrap_or(false),
         bgp_asn: req.bgp_asn.unwrap_or(0),
         evpn_peers,
+        vrf,
+        l3vni,
+        anycast_gw,
+        bfd: req.bfd.unwrap_or(false),
+        ebgp_asn: req.ebgp_asn.unwrap_or(0),
+        ebgp_peers,
     };
     list.push(item.clone());
     save_vnets(&list)?;
@@ -400,16 +448,41 @@ pub fn apply_sdn() -> Result<(), String> {
 }
 
 pub fn render_frr_config(vnets: &[SdnVnet]) -> String {
-    let mut by_asn: std::collections::BTreeMap<u32, Vec<String>> = std::collections::BTreeMap::new();
+    #[derive(Default)]
+    struct AsnGroup {
+        peers: Vec<String>,
+        bfd: bool,
+        ebgp: Vec<(String, u32)>,
+        vrfs: std::collections::BTreeMap<String, u32>,
+    }
+    let mut by_asn: std::collections::BTreeMap<u32, AsnGroup> = std::collections::BTreeMap::new();
+    let mut anycast_ifaces: Vec<(String, String, String)> = Vec::new();
     for v in vnets {
+        if !v.anycast_gw.is_empty() {
+            anycast_ifaces.push((v.name.clone(), v.vrf.clone(), v.anycast_gw.clone()));
+        }
         if v.bgp_asn == 0 {
             continue;
         }
-        let peers = by_asn.entry(v.bgp_asn).or_default();
+        let g = by_asn.entry(v.bgp_asn).or_default();
+        if v.bfd {
+            g.bfd = true;
+        }
+        if !v.vrf.is_empty() && v.l3vni > 0 {
+            g.vrfs.insert(v.vrf.clone(), v.l3vni);
+        }
         for raw in v.evpn_peers.split(',') {
             let p = raw.trim();
-            if !p.is_empty() && !peers.iter().any(|x| x == p) {
-                peers.push(p.to_string());
+            if !p.is_empty() && !g.peers.iter().any(|x| x == p) {
+                g.peers.push(p.to_string());
+            }
+        }
+        if v.ebgp_asn > 0 {
+            for raw in v.ebgp_peers.split(',') {
+                let p = raw.trim();
+                if !p.is_empty() && !g.ebgp.iter().any(|(ep, _)| ep == p) {
+                    g.ebgp.push((p.to_string(), v.ebgp_asn));
+                }
             }
         }
     }
@@ -417,16 +490,45 @@ pub fn render_frr_config(vnets: &[SdnVnet]) -> String {
         return String::new();
     }
     let mut out = String::from("frr defaults traditional\nservice integrated-vtysh-config\n!\n");
-    for (asn, peers) in by_asn {
+    for (_, g) in &by_asn {
+        for (vrf, l3vni) in &g.vrfs {
+            out.push_str(&format!("vrf {vrf}\n vni {l3vni}\nexit-vrf\n!\n"));
+        }
+    }
+    for (vnet, vrf, gw) in &anycast_ifaces {
+        if vrf.is_empty() {
+            out.push_str(&format!("interface {vnet}\n ip address {gw}\nexit\n!\n"));
+        } else {
+            out.push_str(&format!("interface {vnet} vrf {vrf}\n ip address {gw}\nexit\n!\n"));
+        }
+    }
+    for (asn, g) in by_asn {
         out.push_str(&format!("router bgp {asn}\n no bgp ebgp-requires-policy\n"));
-        for p in &peers {
+        for p in &g.peers {
             out.push_str(&format!(" neighbor {p} remote-as {asn}\n"));
+            if g.bfd {
+                out.push_str(&format!(" neighbor {p} bfd\n"));
+            }
+        }
+        for (ep, easn) in &g.ebgp {
+            out.push_str(&format!(" neighbor {ep} remote-as {easn}\n"));
+            if g.bfd {
+                out.push_str(&format!(" neighbor {ep} bfd\n"));
+            }
         }
         out.push_str(" !\n address-family l2vpn evpn\n");
-        for p in &peers {
+        for p in &g.peers {
             out.push_str(&format!("  neighbor {p} activate\n"));
         }
-        out.push_str("  advertise-all-vni\n exit-address-family\n!\n");
+        for (ep, _) in &g.ebgp {
+            out.push_str(&format!("  neighbor {ep} activate\n"));
+        }
+        out.push_str("  advertise-all-vni\n exit-address-family\nexit\n!\n");
+        for vrf in g.vrfs.keys() {
+            out.push_str(&format!(
+                "router bgp {asn} vrf {vrf}\n address-family ipv4 unicast\n  redistribute connected\n exit-address-family\n !\n address-family l2vpn evpn\n  advertise ipv4 unicast\n exit-address-family\nexit\n!\n"
+            ));
+        }
     }
     out.push_str("line vty\n!\n");
     out
@@ -881,9 +983,20 @@ mod tests {
             snat: false,
             bgp_asn: 65010,
             evpn_peers: "10.0.0.2, 10.0.0.3".into(),
+            vrf: "vrf-prod".into(),
+            l3vni: 10010,
+            anycast_gw: "10.100.0.1/24".into(),
+            bfd: true,
+            ebgp_asn: 65099,
+            ebgp_peers: "172.16.0.1".into(),
         }];
         let cfg = super::render_frr_config(&vnets);
         assert!(cfg.contains("router bgp 65010"));
+        assert!(cfg.contains("vrf vrf-prod\n vni 10010"));
+        assert!(cfg.contains("neighbor 10.0.0.2 bfd"));
+        assert!(cfg.contains("neighbor 172.16.0.1 remote-as 65099"));
+        assert!(cfg.contains("advertise ipv4 unicast"));
+        assert!(cfg.contains("interface vnet100 vrf vrf-prod\n ip address 10.100.0.1/24"));
         assert!(cfg.contains("neighbor 10.0.0.2 remote-as 65010"));
         assert!(cfg.contains("neighbor 10.0.0.3 activate"));
         assert!(cfg.contains("advertise-all-vni"));

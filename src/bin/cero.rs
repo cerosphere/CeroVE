@@ -870,6 +870,12 @@ fn handle_sdn(args: &[String], as_json: bool) -> Result<(), String> {
                 snat: None,
                 bgp_asn: None,
                 evpn_peers: None,
+                vrf: None,
+                l3vni: None,
+                anycast_gw: None,
+                bfd: None,
+                ebgp_asn: None,
+                ebgp_peers: None,
             })?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);

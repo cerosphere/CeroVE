@@ -3,6 +3,7 @@ use cero_core::cluster::{
 };
 use cero_core::enterprise::validate_rbd_mirror_pool_mode;
 use cero_core::esxi::{esxi_folder_url, parse_esxi_vm_path, parse_vmdk_extent_file, parse_vmx_firmware_tpm};
+use cero_core::sdn::{render_frr_config, SdnVnet};
 use cero_core::kvm::{parse_sysfs_iommu_group, qemu_mem_arg, validate_vfio_bind};
 use cero_core::lxc::{parse_proc_device_majors, render_lxc_device_lines};
 use cero_core::raid::{validate_encryption_passphrase, validate_luks_mapper};
@@ -149,4 +150,31 @@ fn esxi_streaming_and_rbd_mirror_validators() {
     assert_eq!(parse_vmx_firmware_tpm("firmware = \"efi\"\nvtpm.present = \"true\""), ("ovmf", true));
     assert_eq!(validate_rbd_mirror_pool_mode("image").unwrap(), "image");
     assert!(validate_rbd_mirror_pool_mode("bogus").is_err());
+}
+
+#[test]
+fn sdn_evpn_l3vni_vrf_bfd_ebgp_renders() {
+    let cfg = render_frr_config(&[SdnVnet {
+        name: "vnet200".into(),
+        zone: "evpn".into(),
+        zone_kind: "vxlan".into(),
+        vni: 200,
+        s_vlan: 0,
+        peers: String::new(),
+        cidr: "10.200.0.1/24".into(),
+        dhcp_range: String::new(),
+        snat: false,
+        bgp_asn: 65020,
+        evpn_peers: "10.0.0.2".into(),
+        vrf: "vrf-blue".into(),
+        l3vni: 10020,
+        anycast_gw: "10.200.0.1/24".into(),
+        bfd: true,
+        ebgp_asn: 65100,
+        ebgp_peers: "192.0.2.1".into(),
+    }]);
+    assert!(cfg.contains("vrf vrf-blue\n vni 10020"));
+    assert!(cfg.contains("neighbor 10.0.0.2 bfd"));
+    assert!(cfg.contains("neighbor 192.0.2.1 remote-as 65100"));
+    assert!(cfg.contains("advertise ipv4 unicast"));
 }

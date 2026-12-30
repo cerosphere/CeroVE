@@ -1995,6 +1995,100 @@ pub async fn proxy_peer_download_bytes(
 }
 
 /// Migrate an LXC container to a cluster peer node via rsync over SSH.
+pub fn ct_criu_preflight(name: &str) -> serde_json::Value {
+    let clean = match sanitize_tag(name) {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({ "ready": false, "error": e }),
+    };
+    let has_criu = std::process::Command::new("which").arg("criu").output().map(|o| o.status.success()).unwrap_or(false);
+    let has_lxc_cp = std::process::Command::new("which").arg("lxc-checkpoint").output().map(|o| o.status.success()).unwrap_or(false);
+    let running = crate::lxc::list_containers()
+        .unwrap_or_default()
+        .iter()
+        .any(|c| c.name == clean && c.state == "running");
+    let mut blockers = Vec::new();
+    if !has_criu { blockers.push("criu binary not installed on host"); }
+    if !has_lxc_cp { blockers.push("lxc-checkpoint binary not installed on host"); }
+    if !running { blockers.push("container is not currently running"); }
+    serde_json::json!({
+        "name": clean,
+        "ready": blockers.is_empty(),
+        "criu_installed": has_criu,
+        "lxc_checkpoint_installed": has_lxc_cp,
+        "running": running,
+        "blockers": blockers,
+    })
+}
+
+pub async fn migrate_ct_live_criu(name: &str, target_node: &str) -> Result<String, String> {
+    let clean = sanitize_tag(name)?;
+    let pre = ct_criu_preflight(&clean);
+    if pre.get("ready").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(format!(
+            "Live CRIU migration preflight failed for '{clean}': {}",
+            pre.get("blockers").cloned().unwrap_or_else(|| serde_json::json!([]))
+        ));
+    }
+    let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;
+    let peer = state.nodes.iter().find(|n| n.name == target_node)
+        .ok_or_else(|| format!("Peer node '{target_node}' not found"))?;
+    let host = extract_host(&peer.endpoint);
+    let local_host = fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "cerove".into());
+    if host.is_empty() || peer.name == local_host || is_loopback_host(&host) {
+        return Err(format!("Refusing live CT migration to local/loopback '{host}'"));
+    }
+    // Confirm target also has criu + lxc-checkpoint before checkpointing source.
+    let remote_chk = tokio::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), "which criu lxc-checkpoint >/dev/null 2>&1"])
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !remote_chk {
+        return Err(format!("Target node '{target_node}' is missing criu or lxc-checkpoint (install criu or use cold migration)"));
+    }
+    let dump_dir = format!("/var/tmp/cero-criu-{clean}");
+    let _ = fs::remove_dir_all(&dump_dir);
+    fs::create_dir_all(&dump_dir).map_err(|e| e.to_string())?;
+    let cp_out = tokio::process::Command::new("lxc-checkpoint")
+        .args(["-n", &clean, "-D", &dump_dir, "-s"])
+        .output()
+        .await
+        .map_err(|e| format!("lxc-checkpoint dump failed: {e}"))?;
+    if !cp_out.status.success() {
+        let _ = fs::remove_dir_all(&dump_dir);
+        return Err(format!("CRIU checkpoint failed: {}", String::from_utf8_lossy(&cp_out.stderr).trim()));
+    }
+    let ssh_opt = format!("ssh {}", cluster_ssh_opts_str(&host));
+    let sync_ct = tokio::process::Command::new("rsync")
+        .args(["-aHAX", "--numeric-ids", "-e", &ssh_opt, &format!("/var/lib/lxc/{clean}/"), &format!("root@{host}:/var/lib/lxc/{clean}/")])
+        .output()
+        .await
+        .map_err(|e| format!("rsync CT failed: {e}"))?;
+    let sync_cp = tokio::process::Command::new("rsync")
+        .args(["-a", "-e", &ssh_opt, &format!("{dump_dir}/"), &format!("root@{host}:{dump_dir}/")])
+        .output()
+        .await
+        .map_err(|e| format!("rsync CRIU dump failed: {e}"))?;
+    if !sync_ct.status.success() || !sync_cp.status.success() {
+        let _ = tokio::process::Command::new("lxc-checkpoint").args(["-n", &clean, "-D", &dump_dir, "-r"]).status().await;
+        let _ = fs::remove_dir_all(&dump_dir);
+        return Err("Failed syncing CT rootfs or CRIU checkpoint to target (attempted source restore)".into());
+    }
+    let restore = tokio::process::Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("lxc-checkpoint -n '{clean}' -D '{dump_dir}' -r && rm -rf '{dump_dir}'")])
+        .output()
+        .await
+        .map_err(|e| format!("remote restore failed: {e}"))?;
+    if !restore.status.success() {
+        let _ = tokio::process::Command::new("lxc-checkpoint").args(["-n", &clean, "-D", &dump_dir, "-r"]).status().await;
+        let _ = fs::remove_dir_all(&dump_dir);
+        return Err(format!("Remote CRIU restore failed: {}", String::from_utf8_lossy(&restore.stderr).trim()));
+    }
+    let _ = fs::remove_dir_all(&dump_dir);
+    Ok(format!("Live CRIU-migrated CT '{clean}' to '{target_node}'"))
+}
+
 pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target: bool) -> Result<String, String> {
     let clean = sanitize_tag(name)?;
     let state = load_cluster().ok_or_else(|| "Cluster not configured".to_string())?;

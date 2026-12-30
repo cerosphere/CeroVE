@@ -241,6 +241,7 @@ struct ResizeCtRequest {
 struct MigrateVmRequest {
     target_node: String,
     online: Option<bool>,
+    live: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -823,6 +824,7 @@ async fn main() {
         .route("/api/v1/containers/{name}/clone", post(api_clone_ct))
         .route("/api/v1/containers/{name}/template", post(api_template_ct))
         .route("/api/v1/containers/{name}/migrate", post(api_migrate_ct))
+        .route("/api/v1/containers/{name}/criu-check", get(api_ct_criu_check))
         .route("/api/v1/containers/{name}/rrd", get(api_ct_rrd))
         .route("/api/v1/containers/{name}/backup", post(api_backup_ct))
         .route("/api/v1/containers/{name}/snapshots", get(api_list_ct_snaps).post(api_create_ct_snap))
@@ -5898,12 +5900,21 @@ async fn api_cluster_proxy(State(state): State<AppState>, headers: HeaderMap, Js
     }
 }
 
+async fn api_ct_criu_check(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::cluster::ct_criu_preflight(&name) })).into_response()
+}
+
 async fn api_migrate_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<MigrateVmRequest>) -> impl IntoResponse {
     let info = match require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Migrate").await {
         Ok(i) => i,
         Err(e) => return e.into_response(),
     };
-    let res = migrate_ct_to_peer(&name, &req.target_node, req.online.unwrap_or(true)).await;
+    let res = if req.live == Some(true) {
+        cero_core::cluster::migrate_ct_live_criu(&name, &req.target_node).await
+    } else {
+        migrate_ct_to_peer(&name, &req.target_node, req.online.unwrap_or(true)).await
+    };
     state.tasks.record_instant("ct-migrate", &format!("{name}->{}", req.target_node), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     record_audit(&info.username, "ct-migrate", &name, res.is_ok(), &req.target_node);
     match res {
