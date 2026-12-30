@@ -841,7 +841,10 @@ export function renderDatacenterView(t, host, toolbar) {
             <button type="submit" class="btn-secondary">Discover &amp; Login</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Transport</th><th>Portal</th><th>Target IQN</th><th>Action</th></tr></thead>
-          <tbody>${(state.iscsi || []).map((s) => `<tr><td><code>${esc(s.transport)}</code></td><td><code>${esc(s.portal)}</code></td><td><code>${esc(s.iqn)}</code></td><td><button type="button" class="btn-danger btn-xs" data-iscsi-logout="${esc(s.portal)}|${esc(s.iqn)}">Logout</button></td></tr>`).join("") || `<tr><td colspan="4">No active iSCSI sessions.</td></tr>`}</tbody></table></div></section>
+          <tbody>${(state.iscsi || []).map((s) => `<tr><td><code>${esc(s.transport)}</code></td><td><code>${esc(s.portal)}</code></td><td><code>${esc(s.iqn)}</code></td><td><button type="button" class="btn-danger btn-xs" data-iscsi-logout="${esc(s.portal)}|${esc(s.iqn)}">Logout</button></td></tr>`).join("") || `<tr><td colspan="4">No active iSCSI sessions.</td></tr>`}</tbody></table></div>
+          <h3 style="margin:12px 0 6px;font-size:0.9rem;">Multipath Devices (dm-multipath)</h3>
+          <div class="table-wrap"><table><thead><tr><th>Name</th><th>WWID</th><th>DM</th><th>Size</th><th>Paths</th></tr></thead>
+          <tbody>${(state.multipath || []).map((m) => `<tr><td><strong>${esc(m.name)}</strong></td><td><code>${esc(m.wwid)}</code></td><td><code>${esc(m.dm_dev)}</code></td><td>${esc(m.size || "-")}</td><td>${(m.paths || []).map((p) => `<code>${esc(p)}</code>`).join("<br/>") || "-"}</td></tr>`).join("") || `<tr><td colspan="5">No multipath devices detected.</td></tr>`}</tbody></table></div></section>
         <section class="panel"><div class="panel-head"><h2>ESXi Import Sources (VMware .vmx / .vmdk &amp; vSphere SOAP)</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="dc-esxi-src" data-modal-title="Add ESXi Source">Add ESXi Source</button></div>
           <template data-modal-tpl="dc-esxi-src"><form id="esxi-src-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Name</label><input name="name" required placeholder="esxi-lab01" /></div>

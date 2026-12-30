@@ -72,6 +72,7 @@ export const state = {
   clusterPeers: [],
   cephPools: [],
   iscsi: [],
+  multipath: [],
   remoteBackup: {},
   secPolicy: { enforce_2fa: false },
   auditLog: [],
@@ -1348,6 +1349,7 @@ const I18N_ID = {
   "Orphan Guest Volumes": "Volume Guest Orphan",
   "Scan Orphans": "Pindai Orphan",
   "Purge": "Hapus",
+  "Multipath Devices (dm-multipath)": "Perangkat Multipath (dm-multipath)",
 };
 
 export function applyDomI18n(root = document) {

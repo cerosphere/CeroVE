@@ -1047,6 +1047,65 @@ mod tests {
         assert!(validate_iscsi_chap(Some("-flag"), Some("p")).is_err());
         assert!(validate_iscsi_chap(Some("u\n"), Some("p")).is_err());
     }
+
+    #[test]
+    fn parses_multipath_ll_output() {
+        let raw = "mpatha (36001405abc) dm-2 LIO-ORG,LUN0\nsize=100G features='0' hwhandler='0' wp=rw\n`-+- policy='service-time 0' prio=1 status=active\n  |- 2:0:0:0 sdb 8:16 active ready running\n  `- 3:0:0:0 sdc 8:32 active ready running\n";
+        let devs = parse_multipath_ll(raw);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "mpatha");
+        assert_eq!(devs[0].wwid, "36001405abc");
+        assert_eq!(devs[0].dm_dev, "dm-2");
+        assert_eq!(devs[0].size, "100G");
+        assert_eq!(devs[0].paths.len(), 2);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MultipathDevice {
+    pub name: String,
+    pub wwid: String,
+    pub dm_dev: String,
+    pub size: String,
+    pub paths: Vec<String>,
+}
+
+pub fn parse_multipath_ll(raw: &str) -> Vec<MultipathDevice> {
+    let mut out: Vec<MultipathDevice> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('`') && !line.starts_with('|') && t.contains(" dm-") {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let name = parts[0].to_string();
+                let wwid = parts[1].trim_matches(|c| c == '(' || c == ')').to_string();
+                let dm_dev = parts.iter().copied().find(|p| p.starts_with("dm-")).unwrap_or("").to_string();
+                out.push(MultipathDevice { name, wwid, dm_dev, size: String::new(), paths: Vec::new() });
+            }
+        } else if let Some(cur) = out.last_mut() {
+            if let Some(rest) = t.strip_prefix("size=") {
+                cur.size = rest.split_whitespace().next().unwrap_or("").to_string();
+            } else if t.starts_with("|-") || t.starts_with("`-") {
+                if !t.contains("policy=") {
+                    cur.paths.push(t.trim_start_matches(|c| c == '|' || c == '`' || c == '-' || c == ' ').to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn list_multipath_devices() -> Vec<MultipathDevice> {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "multipath", "-ll"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_multipath_ll(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

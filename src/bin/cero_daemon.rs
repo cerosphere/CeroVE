@@ -863,6 +863,7 @@ async fn main() {
         .route("/api/v1/storage/lvmthin", get(api_list_lvmthin).post(api_create_lvmthin))
         .route("/api/v1/storage/iscsi", get(api_list_iscsi).post(api_login_iscsi))
         .route("/api/v1/storage/iscsi/logout", post(api_logout_iscsi))
+        .route("/api/v1/storage/multipath", get(api_list_multipath))
         .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
         .route("/api/v1/storage/lxc-templates/update", post(api_update_lxc_templates))
         .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
@@ -5922,6 +5923,12 @@ async fn api_create_cephfs(State(state): State<AppState>, headers: HeaderMap, Js
 async fn api_list_iscsi(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_iscsi_sessions() })).into_response()
+}
+
+async fn api_list_multipath(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let list = tokio::task::spawn_blocking(cero_core::storage_pools::list_multipath_devices).await.unwrap_or_default();
+    Json(json!({ "data": list })).into_response()
 }
 
 async fn api_login_iscsi(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<IscsiRequest>) -> impl IntoResponse {

@@ -330,6 +330,7 @@ function collectLazyFetches(sc, tb) {
       lazy.push(api("/storage/zfs").then((r) => { state.zfsPools = r.data || []; state.zfsSnaps = r.snapshots || []; }).catch(() => {}));
       lazy.push(api("/storage/lvmthin").then((r) => { state.lvmThin = r.data || []; }).catch(() => {}));
       lazy.push(api("/storage/iscsi").then((r) => { state.iscsi = r.data || []; }).catch(() => {}));
+      lazy.push(api("/storage/multipath").then((r) => { state.multipath = r.data || []; }).catch(() => {}));
       lazy.push(api("/esxi/sources").then((r) => { state.esxiSources = r.data || []; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "acme") {
