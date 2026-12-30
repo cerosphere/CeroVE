@@ -194,6 +194,85 @@ export async function handleDcClick(e, ctx) {
       catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    const cRepin = e.target.closest("[data-cluster-repin]");
+    if (cRepin && (await uiConfirm("Repin SSH Host Key", `Refresh pinned SSH host key in cluster-known-hosts for peer '${cRepin.dataset.clusterRepin}'?`))) {
+      try {
+        const r = await api(`/cluster/peers/${encodeURIComponent(cRepin.dataset.clusterRepin)}/repin-ssh`, "POST", {});
+        flash(r.message || `Repinned SSH key for ${cRepin.dataset.clusterRepin}.`);
+      } catch (err) { await uiAlert("Repin SSH Failed", err.message); }
+      return true;
+    }
+    if (e.target.id === "kv-refresh-btn") {
+      try {
+        const r = await api("/cluster/kv");
+        state.clusterKv = r.data || [];
+        renderMain();
+      } catch (err) { await uiAlert("Cluster KV", err.message); }
+      return true;
+    }
+    if (e.target.id === "kv-sync-btn") {
+      try {
+        const r = await api("/cluster/kv/sync", "POST", {});
+        const l = await api("/cluster/kv");
+        state.clusterKv = l.data || [];
+        flash(r.data ? `Cluster KV synced (${JSON.stringify(r.data)}).` : "Cluster KV synced.");
+        renderMain();
+      } catch (err) { await uiAlert("Cluster KV Sync", err.message); }
+      return true;
+    }
+    const kvDel = e.target.closest("[data-kv-del]");
+    if (kvDel && (await uiConfirm("Delete Cluster KV Key", `Delete key '${kvDel.dataset.kvDel}' across cluster?`))) {
+      try {
+        await api(`/cluster/kv/${kvDel.dataset.kvDel.split("/").map(encodeURIComponent).join("/")}`, "DELETE");
+        const l = await api("/cluster/kv");
+        state.clusterKv = l.data || [];
+        flash("Cluster KV key deleted.");
+        renderMain();
+      } catch (err) { await uiAlert("Cluster KV Delete", err.message); }
+      return true;
+    }
+    if (e.target.id === "dedup-refresh-btn") {
+      try {
+        const r = await api("/backups/dedup");
+        state.dedupList = r.data || [];
+        renderMain();
+      } catch (err) { await uiAlert("Dedup Store", err.message); }
+      return true;
+    }
+    if (e.target.id === "dedup-gc-btn" && (await uiConfirm("Run Dedup GC", "Sweep unreferenced SHA-256 chunks from /var/lib/cero-ve/dedup-store?"))) {
+      try {
+        const r = await api("/backups/dedup/gc", "POST", {});
+        const d = r.data || {};
+        flash(`GC done: removed ${d.removed_chunks ?? 0} chunk(s), reclaimed ${d.reclaimed_bytes ?? 0} B.`);
+        const l = await api("/backups/dedup");
+        state.dedupList = l.data || [];
+        renderMain();
+      } catch (err) { await uiAlert("Dedup GC", err.message); }
+      return true;
+    }
+    const ddRes = e.target.closest("[data-dedup-restore]");
+    if (ddRes) {
+      const sid = ddRes.dataset.dedupRestore;
+      const dst = await uiPrompt("Restore Dedup Snapshot", `Destination path under /var/lib/cero-ve/backups for '${sid}':`, `/var/lib/cero-ve/backups/${sid}.restored`);
+      if (dst) {
+        try {
+          const r = await api(`/backups/dedup/${encodeURIComponent(sid)}/restore`, "POST", { dest_file: dst.trim() });
+          flash(`Restored ${sid} (${r.bytes ?? 0} B) to ${dst.trim()}.`);
+        } catch (err) { await uiAlert("Dedup Restore", err.message); }
+      }
+      return true;
+    }
+    const ddDel = e.target.closest("[data-dedup-del]");
+    if (ddDel && (await uiConfirm("Delete Dedup Snapshot", `Delete manifest '${ddDel.dataset.dedupDel}'? Run GC afterward to reclaim chunks.`))) {
+      try {
+        await api(`/backups/dedup/${encodeURIComponent(ddDel.dataset.dedupDel)}`, "DELETE");
+        const l = await api("/backups/dedup");
+        state.dedupList = l.data || [];
+        flash("Dedup snapshot deleted.");
+        renderMain();
+      } catch (err) { await uiAlert("Dedup Delete", err.message); }
+      return true;
+    }
     if (e.target.id === "apply-sdn-btn") {
       try { await api("/sdn/apply", "POST"); flash("SDN VXLAN VNets applied."); await refreshAll(); }
       catch (err) { state.error = err.message; renderMain(); }
@@ -403,8 +482,13 @@ export async function handleDcClick(e, ctx) {
     }
     if (e.target.id === "frr-copy-btn") {
       const txt = state.frrConfig?.config || "";
-      navigator.clipboard?.writeText(txt).catch(() => {});
-      flash(txt ? "FRR config copied." : "No FRR config to copy.");
+      if (!txt) { flash("No FRR config to copy."); return true; }
+      try {
+        await navigator.clipboard.writeText(txt);
+        flash("FRR config copied.");
+      } catch {
+        flash("Clipboard copy failed; select and copy manually.", true);
+      }
       return true;
     }
     if (e.target.id === "sdn-frr-btn") {
@@ -1274,6 +1358,54 @@ export async function handleDcSubmit(e, formId, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    if (formId === "kv-put-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const key = String(fd.get("key") || "").trim();
+      const raw = String(fd.get("value") || "");
+      let value = raw;
+      try { value = JSON.parse(raw); } catch {}
+      try {
+        await api(`/cluster/kv/${key.split("/").map(encodeURIComponent).join("/")}`, "PUT", { value });
+        const l = await api("/cluster/kv");
+        state.clusterKv = l.data || [];
+        e.target.reset();
+        flash(`Saved cluster KV key '${key}'.`);
+        renderMain();
+      } catch (err) { await uiAlert("Cluster KV Save", err.message); }
+      return true;
+    }
+    if (formId === "dedup-pull-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const peer = String(fd.get("peer") || "").trim();
+      const snap_id = String(fd.get("snap_id") || "").trim();
+      try {
+        const r = await api("/backups/dedup/pull", "POST", { peer, snap_id });
+        const d = r.data || {};
+        const l = await api("/backups/dedup");
+        state.dedupList = l.data || [];
+        e.target.reset();
+        flash(`Pulled '${snap_id}' from ${peer} (fetched ${d.fetched_chunks ?? 0}, reused ${d.reused_chunks ?? 0}).`);
+        renderMain();
+      } catch (err) { await uiAlert("Dedup Pull", err.message); }
+      return true;
+    }
+    if (formId === "dedup-add-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const snap_id = String(fd.get("snap_id") || "").trim();
+      const source_file = String(fd.get("source_file") || "").trim();
+      try {
+        const r = await api("/backups/dedup", "POST", { snap_id, source_file });
+        const l = await api("/backups/dedup");
+        state.dedupList = l.data || [];
+        e.target.reset();
+        flash(`Stored '${snap_id}' (${Number(r.data?.dedup_ratio_pct || 0).toFixed(1)}% saved).`);
+        renderMain();
+      } catch (err) { await uiAlert("Dedup Store", err.message); }
+      return true;
+    }
     if (formId === "sdn-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -1289,6 +1421,12 @@ export async function handleDcSubmit(e, formId, ctx) {
           dhcp_range: String(fd.get("dhcp_range") || ""),
           bgp_asn: Number(fd.get("bgp_asn") || 0),
           evpn_peers: String(fd.get("evpn_peers") || "").trim(),
+          vrf: String(fd.get("vrf") || "").trim() || null,
+          l3vni: Number(fd.get("l3vni") || 0),
+          anycast_gw: String(fd.get("anycast_gw") || "").trim() || null,
+          ebgp_asn: Number(fd.get("ebgp_asn") || 0),
+          ebgp_peers: String(fd.get("ebgp_peers") || "").trim() || null,
+          bfd: fd.get("bfd") === "1",
           snat: fd.get("snat") === "1",
         });
         e.target.reset(); flash("SDN VNet saved. Click 'Apply SDN' to activate."); await refreshAll();

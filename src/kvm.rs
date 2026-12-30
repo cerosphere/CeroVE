@@ -336,6 +336,37 @@ pub struct VmConfig {
     pub extra_disk_meta: Vec<ExtraDiskMeta>,
     #[serde(default)]
     pub hookscript: String,
+    #[serde(default)]
+    pub cpuset: String,
+}
+
+pub fn validate_cpuset(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    let mut parts = Vec::new();
+    for item in t.split(',') {
+        let s = item.trim();
+        if s.is_empty() {
+            return Err(format!("Invalid cpuset '{raw}'"));
+        }
+        if let Some((a, b)) = s.split_once('-') {
+            let start = a.parse::<u32>().map_err(|_| format!("Invalid cpuset range '{s}'"))?;
+            let end = b.parse::<u32>().map_err(|_| format!("Invalid cpuset range '{s}'"))?;
+            if start > end || end >= 4096 {
+                return Err(format!("Invalid cpuset range '{s}'"));
+            }
+            parts.push(format!("{start}-{end}"));
+        } else {
+            let cpu = s.parse::<u32>().map_err(|_| format!("Invalid cpu index '{s}'"))?;
+            if cpu >= 4096 {
+                return Err(format!("Invalid cpu index '{s}'"));
+            }
+            parts.push(cpu.to_string());
+        }
+    }
+    Ok(parts.join(","))
 }
 
 fn default_net_mode() -> String {
@@ -589,6 +620,8 @@ pub struct UpdateVmRequest {
     pub localtime: Option<bool>,
     #[serde(default)]
     pub hookscript: Option<String>,
+    #[serde(default)]
+    pub cpuset: Option<String>,
 }
 
 impl UpdateVmRequest {
@@ -601,7 +634,7 @@ impl UpdateVmRequest {
             usb_devices, virtiofs_shares, discard, io_mbps, io_iops, disk_cache,
             iothread, nic_model, mac_addr, startup_order, startup_delay, tags,
             clear_pending, remove_cloudinit, remove_virtiofs_idx, os_type,
-            secure_boot, protection, rng, tablet, localtime, hookscript,
+            secure_boot, protection, rng, tablet, localtime, hookscript, cpuset,
         } = self;
         iso.is_some()
             && name.is_none() && sockets.is_none() && cores.is_none() && cpu_type.is_none()
@@ -617,7 +650,7 @@ impl UpdateVmRequest {
             && clear_pending.is_none() && remove_cloudinit.is_none()
             && remove_virtiofs_idx.is_none() && os_type.is_none() && secure_boot.is_none()
             && protection.is_none() && rng.is_none() && tablet.is_none()
-            && localtime.is_none() && hookscript.is_none()
+            && localtime.is_none() && hookscript.is_none() && cpuset.is_none()
     }
 }
 
@@ -2261,6 +2294,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         localtime: req.localtime.unwrap_or(false),
         extra_disk_meta: Vec::new(),
         hookscript: validate_hookscript(req.hookscript.as_deref().unwrap_or(""))?,
+        cpuset: String::new(),
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -2472,6 +2506,9 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     }
     if let Some(ref hs) = req.hookscript {
         cfg.hookscript = validate_hookscript(hs)?;
+    }
+    if let Some(ref cs) = req.cpuset {
+        cfg.cpuset = validate_cpuset(cs)?;
     }
     if let Some(rm_fs) = req.remove_virtiofs_idx {
         if rm_fs < cfg.virtiofs_shares.len() {
@@ -3112,6 +3149,11 @@ fn apply_vm_cgroup_and_balloon(id: u32, cfg: &VmConfig) {
                 let _ = fs::write(format!("{cg_dir}/cpu.weight"), weight.to_string());
                 let _ = fs::write(format!("{cg_dir}/cgroup.procs"), pid.to_string());
             }
+        }
+        if !cfg.cpuset.is_empty() {
+            let _ = Command::new("taskset")
+                .args(["-apc", &cfg.cpuset, &pid.to_string()])
+                .output();
         }
     }
     #[cfg(unix)]
@@ -4910,4 +4952,19 @@ pub fn set_sriov_numvfs(bdf: &str, numvfs: u32) -> Result<String, String> {
     fs::write(dev_dir.join("sriov_numvfs"), format!("{numvfs}\n"))
         .map_err(|e| format!("Failed setting sriov_numvfs on {clean}: {e}"))?;
     Ok(format!("Set SR-IOV VFs on {clean} to {numvfs}/{total}"))
+}
+
+#[cfg(test)]
+mod cpuset_tests {
+    use super::validate_cpuset;
+
+    #[test]
+    fn cpuset_validates_strictly() {
+        assert_eq!(validate_cpuset("").unwrap(), "");
+        assert_eq!(validate_cpuset("0-3, 6").unwrap(), "0-3,6");
+        assert!(validate_cpuset("3-1").is_err());
+        assert!(validate_cpuset("0,abc").is_err());
+        assert!(validate_cpuset("0;id").is_err());
+        assert!(validate_cpuset("5000").is_err());
+    }
 }

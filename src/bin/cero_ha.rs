@@ -73,8 +73,35 @@ async fn main() {
             for p in cero_core::storage_pools::list_pools() {
                 if p.total_bytes > 0 {
                     let sp = (p.used_bytes as f64 / p.total_bytes as f64) * 100.0;
-                    if sp >= 90.0 {
+                    if sp >= 85.0 {
                         alerts.push((format!("pool-full-{}", p.id), format!("Storage pool '{}' is {sp:.1}% full", p.id)));
+                    }
+                }
+            }
+            // Root filesystem usage >= 85%
+            if let Ok(out) = std::process::Command::new("df").args(["-P", "/"]).output() {
+                if out.status.success() {
+                    if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().nth(1) {
+                        if let Some(pct_str) = line.split_whitespace().nth(4) {
+                            if let Ok(pct) = pct_str.trim_end_matches('%').parse::<u32>() {
+                                if pct >= 85 {
+                                    alerts.push(("root-disk-high".into(), format!("Root filesystem '/' usage is {pct}% on {}", tel.hostname)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Degraded mdadm RAID arrays
+            if let Ok(mdstat) = std::fs::read_to_string("/proc/mdstat") {
+                for line in mdstat.lines() {
+                    let degraded = line.split('[').skip(1).any(|part| {
+                        part.split_once(']')
+                            .is_some_and(|(s, _)| !s.is_empty() && s.contains('_') && s.bytes().all(|b| b == b'U' || b == b'_'))
+                    });
+                    if degraded {
+                        alerts.push(("mdadm-degraded".into(), format!("Degraded mdadm RAID detected on {}: {}", tel.hostname, line.trim())));
+                        break;
                     }
                 }
             }

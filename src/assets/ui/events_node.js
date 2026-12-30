@@ -86,6 +86,19 @@ export async function handleNodeClick(e, ctx) {
       } catch (err) { await uiAlert("Ceph OSD Action Failed", err.message); }
       return true;
     }
+    const cephPoolMirror = e.target.closest("[data-ceph-pool-mirror]");
+    if (cephPoolMirror) {
+      const pname = cephPoolMirror.dataset.cephPoolMirror;
+      try {
+        const cur = await api(`/ceph/mirror/${encodeURIComponent(pname)}`);
+        const mode = await uiPrompt("Ceph RBD Mirroring", `Current status for '${pname}':\n${JSON.stringify(cur.data || {})}\n\nSet mode (disabled | pool | image):`, "pool");
+        if (mode && ["disabled", "pool", "image"].includes(mode.trim())) {
+          const r = await api(`/ceph/mirror/${encodeURIComponent(pname)}`, "POST", { mode: mode.trim() });
+          flash(r.message || `Updated RBD mirroring for ${pname}.`);
+        }
+      } catch (err) { await uiAlert("Ceph RBD Mirror", err.message); }
+      return true;
+    }
     const cephPoolEdit = e.target.closest("[data-ceph-pool-edit]");
     if (cephPoolEdit) {
       const pname = cephPoolEdit.dataset.cephPoolEdit;
@@ -135,8 +148,65 @@ export async function handleNodeClick(e, ctx) {
     const dSub = e.target.closest("[data-disk-sub]");
     if (dSub) {
       state.diskSubTab = dSub.dataset.diskSub;
+      if (state.diskSubTab === "encrypt" && state.zfsEncrypted === null) {
+        api("/storage/zfs/encrypted").then((r) => { state.zfsEncrypted = r.data || []; renderMain(); }).catch(() => { state.zfsEncrypted = []; renderMain(); });
+      }
       renderContextNav();
       renderMain();
+      return true;
+    }
+    if (e.target.id === "zfs-enc-refresh-btn") {
+      try {
+        const r = await api("/storage/zfs/encrypted");
+        state.zfsEncrypted = r.data || [];
+        renderMain();
+      } catch (err) { await uiAlert("ZFS Encryption", err.message); }
+      return true;
+    }
+    const zfsKeyBtn = e.target.closest("[data-zfs-key]");
+    if (zfsKeyBtn) {
+      const [dataset, action] = zfsKeyBtn.dataset.zfsKey.split("|");
+      const body = { dataset, action };
+      if (action === "load") {
+        const pass = await uiPrompt("Load ZFS Key", `Enter passphrase for encrypted dataset '${dataset}':`, "", true);
+        if (!pass) return true;
+        body.passphrase = pass;
+      }
+      try {
+        const r = await api("/storage/zfs/key", "POST", body);
+        flash(r.message || `ZFS key ${action} succeeded.`);
+        const l = await api("/storage/zfs/encrypted");
+        state.zfsEncrypted = l.data || [];
+        renderMain();
+      } catch (err) { await uiAlert("ZFS Key Action", err.message); }
+      return true;
+    }
+    if (["luks-status-btn", "luks-open-btn", "luks-close-btn", "luks-format-btn"].includes(e.target.id)) {
+      const form = $("#luks-form");
+      const fd = new FormData(form);
+      const device = String(fd.get("device") || "").trim();
+      const mapper = String(fd.get("mapper") || "").trim();
+      const passphrase = String(fd.get("passphrase") || "");
+      try {
+        if (e.target.id === "luks-status-btn") {
+          if (!mapper) { await uiAlert("LUKS2 Status", "Enter mapper name."); return true; }
+          const r = await api(`/disks/luks/status/${encodeURIComponent(mapper)}`);
+          await uiAlert(`LUKS2 ${mapper}`, r.output || (r.active ? "Active" : "Inactive"));
+        } else if (e.target.id === "luks-open-btn") {
+          if (!device || !mapper || !passphrase) { await uiAlert("LUKS2 Open", "Device, mapper, and passphrase are required."); return true; }
+          const r = await api("/disks/luks/open", "POST", { device, mapper, passphrase });
+          form.reset(); flash(r.message || `Opened /dev/mapper/${mapper}.`);
+        } else if (e.target.id === "luks-close-btn") {
+          if (!mapper) { await uiAlert("LUKS2 Close", "Enter mapper name."); return true; }
+          const r = await api("/disks/luks/close", "POST", { mapper });
+          flash(r.message || `Closed /dev/mapper/${mapper}.`);
+        } else if (e.target.id === "luks-format-btn") {
+          if (!device || !passphrase) { await uiAlert("LUKS2 Format", "Device and passphrase are required."); return true; }
+          if (!(await uiConfirm("Format LUKS2", `DESTRUCTIVE: Erase all data on '${device}' and format as LUKS2?`))) return true;
+          const r = await api("/disks/luks/format", "POST", { device, passphrase });
+          form.reset(); flash(r.message || `Formatted ${device} as LUKS2.`);
+        }
+      } catch (err) { await uiAlert("LUKS2 Error", err.message); }
       return true;
     }
     const dDet = e.target.closest("[data-disk-detail]");
@@ -521,6 +591,23 @@ export async function handleNodeSubmit(e, formId, ctx) {
         await api("/ceph/osd", "POST", { device: String(fd.get("device")) });
         e.target.reset(); flash("Ceph OSD created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (formId === "zfs-enc-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api("/storage/zfs/encrypted", "POST", {
+          dataset: String(fd.get("dataset") || "").trim(),
+          passphrase: String(fd.get("passphrase") || ""),
+          compression: String(fd.get("compression") || "lz4"),
+        });
+        e.target.reset();
+        const l = await api("/storage/zfs/encrypted");
+        state.zfsEncrypted = l.data || [];
+        flash(r.message || "Encrypted ZFS dataset created.");
+        renderMain();
+      } catch (err) { await uiAlert("ZFS Encryption", err.message); }
       return true;
     }
     if (formId === "raid-create-form") {
