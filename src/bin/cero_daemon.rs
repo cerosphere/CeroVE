@@ -842,7 +842,10 @@ async fn main() {
         .route("/api/v1/backups/prune", post(api_prune_backups))
         .route("/api/v1/backups/dedup", get(api_list_dedup).post(api_put_dedup))
         .route("/api/v1/backups/dedup/gc", post(api_gc_dedup))
+        .route("/api/v1/backups/dedup/pull", post(api_pull_dedup))
+        .route("/api/v1/backups/dedup/chunks/{hash}", get(api_get_dedup_chunk))
         .route("/api/v1/backups/dedup/{snap_id}", delete(api_del_dedup))
+        .route("/api/v1/backups/dedup/{snap_id}/manifest", get(api_get_dedup_manifest))
         .route("/api/v1/backups/dedup/{snap_id}/restore", post(api_restore_dedup))
         .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
         .route("/api/v1/backups/s3-objects", get(api_s3_objects))
@@ -7440,6 +7443,39 @@ async fn api_del_dedup(State(state): State<AppState>, headers: HeaderMap, Path(s
     record_audit(&info.username, "backup-dedup-delete", &snap_id, res.is_ok(), "");
     match res {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DedupPullRequest { peer: String, snap_id: String }
+
+async fn api_get_dedup_manifest(State(state): State<AppState>, headers: HeaderMap, Path(snap_id): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match cero_core::backup::dedup_get_manifest(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT), &snap_id) {
+        Ok(m) => Json(json!({ "data": m })).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_dedup_chunk(State(state): State<AppState>, headers: HeaderMap, Path(hash): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(move || cero_core::backup::dedup_read_chunk(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT), &hash))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_pull_dedup(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DedupPullRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let target = format!("{}:{}", req.peer, req.snap_id);
+    let res = cero_core::cluster::pull_dedup_snapshot(&req.peer, &req.snap_id).await;
+    record_audit(&info.username, "backup-dedup-pull", &target, res.is_ok(), "");
+    match res {
+        Ok(v) => Json(json!({ "data": v })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

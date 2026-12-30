@@ -515,9 +515,15 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="action-row">
               <button type="button" class="btn-secondary btn-sm" id="dedup-refresh-btn">Load Snapshots</button>
               <button type="button" class="btn-secondary btn-sm" id="dedup-gc-btn">Run GC</button>
+              <button type="button" class="btn-secondary btn-sm" data-quick-modal="dedup-pull-modal" data-modal-title="Pull Dedup Snapshot from Peer">Pull from Peer</button>
               <button type="button" class="btn-primary btn-sm" data-quick-modal="dedup-add-modal" data-modal-title="Deduplicate Backup File">Add Snapshot</button>
             </div>
           </div>
+          <template data-modal-tpl="dedup-pull-modal"><form id="dedup-pull-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Peer Node</label><input name="peer" required placeholder="cero-lab1" /></div>
+            <div class="field-group" style="margin:0;"><label>Snapshot ID</label><input name="snap_id" required placeholder="vm100-daily" /></div>
+            <button type="submit" class="btn-primary">Pull</button>
+          </form></template>
           <template data-modal-tpl="dedup-add-modal"><form id="dedup-add-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Snapshot ID</label><input name="snap_id" required placeholder="vm100-daily" /></div>
             <div class="field-group" style="margin:0;"><label>Source File (under /var/lib/cero-ve/backups or images)</label><input name="source_file" required placeholder="/var/lib/cero-ve/backups/vzdump-qemu-100.vma" /></div>

@@ -684,6 +684,80 @@ pub fn repin_peer_ssh_host_key(peer_name: &str) -> Result<String, String> {
     Ok(format!("Repinned {} SSH host key(s) for {peer_name} ({host})", scanned.len()))
 }
 
+/// Pulls a deduplicated backup snapshot incrementally from an established cluster peer.
+pub async fn pull_dedup_snapshot(peer_name: &str, snap_id: &str) -> Result<serde_json::Value, String> {
+    let clean_id = crate::kvm::sanitize_tag(snap_id)?;
+    let cl = load_cluster().ok_or("No cluster configured")?;
+    let node = cl
+        .nodes
+        .iter()
+        .find(|n| n.name == peer_name)
+        .ok_or_else(|| format!("Peer '{peer_name}' not found in cluster"))?;
+    let base = node.endpoint.trim_end_matches('/');
+    let man_url = format!("{base}/api/v1/backups/dedup/{clean_id}/manifest");
+    let fetch = |url: String, max_time: &'static str| {
+        let ep = node.endpoint.clone();
+        let pin = node.tls_pin.clone();
+        let tok = cl.join_token.clone();
+        async move {
+            let mut cmd = tokio::process::Command::new("curl");
+            cmd.args(peer_curl_tls_args(&ep, pin_opt(&pin), "-sf"));
+            cmd.args(["--max-time", max_time, "-K", "-", &url])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| format!("curl spawn failed: {e}"))?;
+            if let Some(mut sin) = child.stdin.take() {
+                if let Some(hdr) = curl_cfg_header("X-Cero-Cluster-Token", &tok) {
+                    let _ = sin.write_all(hdr.as_bytes()).await;
+                }
+            }
+            let out = child.wait_with_output().await.map_err(|e| format!("curl failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("Peer request failed for {url}"));
+            }
+            Ok(out.stdout)
+        }
+    };
+    let man_raw = fetch(man_url, "15").await?;
+    let wrapped: serde_json::Value = serde_json::from_slice(&man_raw).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    let man: crate::backup::DedupManifest = serde_json::from_value(
+        wrapped.get("data").cloned().unwrap_or(wrapped),
+    )
+    .map_err(|e| format!("invalid dedup manifest: {e}"))?;
+    if man.id != clean_id {
+        return Err("Remote manifest ID mismatch".into());
+    }
+    let root = Path::new(crate::backup::DEDUP_DEFAULT_ROOT);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut fetched_chunks = 0usize;
+    let mut reused_chunks = 0usize;
+    let mut fetched_bytes = 0u64;
+    for h in &man.chunks {
+        if !seen.insert(h.as_str()) {
+            continue;
+        }
+        if crate::backup::dedup_has_chunk(root, h) {
+            reused_chunks += 1;
+            continue;
+        }
+        let chunk_url = format!("{base}/api/v1/backups/dedup/chunks/{h}");
+        let bytes = fetch(chunk_url, "60").await?;
+        crate::backup::dedup_write_verified_chunk(root, h, &bytes)?;
+        fetched_chunks += 1;
+        fetched_bytes = fetched_bytes.saturating_add(bytes.len() as u64);
+    }
+    crate::backup::dedup_write_manifest(root, &man)?;
+    Ok(serde_json::json!({
+        "snap_id": clean_id,
+        "peer": peer_name,
+        "total_chunks": man.chunks.len(),
+        "fetched_chunks": fetched_chunks,
+        "reused_chunks": reused_chunks,
+        "fetched_bytes": fetched_bytes,
+    }))
+}
+
 fn pin_opt(pin: &str) -> Option<&str> {
     let p = pin.trim();
     (!p.is_empty()).then_some(p)

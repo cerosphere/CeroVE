@@ -1375,6 +1375,22 @@ export async function handleDcSubmit(e, formId, ctx) {
       } catch (err) { await uiAlert("Cluster KV Save", err.message); }
       return true;
     }
+    if (formId === "dedup-pull-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const peer = String(fd.get("peer") || "").trim();
+      const snap_id = String(fd.get("snap_id") || "").trim();
+      try {
+        const r = await api("/backups/dedup/pull", "POST", { peer, snap_id });
+        const d = r.data || {};
+        const l = await api("/backups/dedup");
+        state.dedupList = l.data || [];
+        e.target.reset();
+        flash(`Pulled '${snap_id}' from ${peer} (fetched ${d.fetched_chunks ?? 0}, reused ${d.reused_chunks ?? 0}).`);
+        renderMain();
+      } catch (err) { await uiAlert("Dedup Pull", err.message); }
+      return true;
+    }
     if (formId === "dedup-add-form") {
       e.preventDefault();
       const fd = new FormData(e.target);

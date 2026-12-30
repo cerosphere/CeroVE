@@ -169,6 +169,7 @@ async fn main() -> ExitCode {
         }
         "firewall" => handle_firewall(&args[1..], as_json),
         "sdn" => handle_sdn(&args[1..], as_json),
+        "completion" => handle_completion(&args[1..]),
         "audit" => {
             let limit: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30).min(500);
             let logs = list_audit_log(limit);
@@ -763,6 +764,21 @@ async fn handle_backup(args: &[String], as_json: bool) -> Result<(), String> {
                     if as_json { println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?); }
                     else { println!("GC manifests={} kept={} removed={} reclaimed={}B", rep.manifests, rep.kept_chunks, rep.removed_chunks, rep.reclaimed_bytes); }
                 }
+                "pull" => {
+                    let peer = args.get(2).ok_or("Usage: cero backup dedup pull <peer> <snap_id>")?;
+                    let sid = args.get(3).ok_or("Missing <snap_id>")?;
+                    let rep = cero_core::cluster::pull_dedup_snapshot(peer, sid).await?;
+                    if as_json { println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?); }
+                    else {
+                        println!(
+                            "Pulled '{}' from {} (fetched={} reused={} bytes={})",
+                            sid, peer,
+                            rep["fetched_chunks"].as_u64().unwrap_or(0),
+                            rep["reused_chunks"].as_u64().unwrap_or(0),
+                            rep["fetched_bytes"].as_u64().unwrap_or(0)
+                        );
+                    }
+                }
                 _ => {
                     let list = cero_core::backup::dedup_list_manifests(root);
                     if as_json { println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?); }
@@ -1241,6 +1257,21 @@ async fn handle_cluster_kv(args: &[String], as_json: bool) -> Result<(), String>
     Ok(())
 }
 
+fn handle_completion(args: &[String]) -> Result<(), String> {
+    let shell = args.first().map(String::as_str).unwrap_or("bash");
+    let cmds = "status vm ct storage user backup services waf tasks audit cluster node network replication smb ha stonith qdevice firewall sdn completion";
+    match shell {
+        "bash" => println!(
+            "_cero() {{\n  local cur=${{COMP_WORDS[COMP_CWORD]}}\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _cero cero"
+        ),
+        "zsh" => println!(
+            "#compdef cero\n_cero() {{\n  local -a cmds=({cmds})\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  fi\n}}\n_cero \"$@\""
+        ),
+        _ => return Err("Usage: cero completion <bash|zsh>".into()),
+    }
+    Ok(())
+}
+
 fn handle_tasks(args: &[String], as_json: bool) -> Result<(), String> {
     let limit: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(20).min(200);
     let raw = std::fs::read_to_string("/var/log/cero-ve/tasks/index.json").unwrap_or_else(|_| "[]".into());
@@ -1304,7 +1335,7 @@ fn print_help() {
          \x20 cero ct [list|create --name N ...|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
          \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|luks <status|format|open|close>|zfs-encrypted [list|create|load-key|unload-key]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
          \x20 cero user [list|add <username> <role> <password|-> [comment]|delete <username>] [--json]\n\
-         \x20 cero backup [list|restore <archive>|delete <archive>|dedup [list|put|restore|delete|gc]] [--json]\n\
+         \x20 cero backup [list|restore <archive>|delete <archive>|dedup [list|put|restore|delete|gc|pull <peer> <snap_id>]] [--json]\n\
          \x20 cero services [list|start|stop|restart <unit>] [--json]\n\
          \x20 cero waf [status|bans] [--json]\n\
          \x20 cero tasks [limit] [--json]\n\
@@ -1318,7 +1349,8 @@ fn print_help() {
          \x20 cero stonith [list|fence <node> <status|reset|off>] [--json]\n\
          \x20 cero qdevice [status] [--json]\n\
          \x20 cero firewall [status|list|add <in|out> <ACCEPT|DROP|REJECT> <proto> [port] [comment]|delete <id>|apply] [--json]\n\
-         \x20 cero sdn [vnets|list|add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]|delete <name>|apply] [--json]",
+         \x20 cero sdn [vnets|list|add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]|delete <name>|apply] [--json]\n\
+         \x20 cero completion <bash|zsh>",
         env!("CARGO_PKG_VERSION")
     );
 }

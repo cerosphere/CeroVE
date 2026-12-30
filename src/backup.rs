@@ -2538,6 +2538,7 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         localtime: false,
         extra_disk_meta: Vec::new(),
         hookscript: String::new(),
+        cpuset: String::new(),
         pending_orig: None,
     }
 }
@@ -3843,6 +3844,58 @@ pub fn dedup_restore_file(store_root: &Path, snap_id: &str, dst_file: &Path) -> 
     Ok(written)
 }
 
+pub fn dedup_get_manifest(store_root: &Path, snap_id: &str) -> Result<DedupManifest, String> {
+    let clean_id = crate::kvm::sanitize_tag(snap_id)?;
+    let mp = store_root.join("manifests").join(format!("{clean_id}.json"));
+    let raw = fs::read_to_string(&mp).map_err(|e| format!("manifest '{clean_id}' not found: {e}"))?;
+    serde_json::from_str(&raw).map_err(|e| format!("corrupt manifest: {e}"))
+}
+
+pub fn dedup_has_chunk(store_root: &Path, hash: &str) -> bool {
+    is_valid_chunk_hash(hash) && dedup_chunk_path(store_root, hash).is_file()
+}
+
+pub fn dedup_read_chunk(store_root: &Path, hash: &str) -> Result<Vec<u8>, String> {
+    if !is_valid_chunk_hash(hash) {
+        return Err("Invalid chunk hash".into());
+    }
+    fs::read(dedup_chunk_path(store_root, hash)).map_err(|e| format!("chunk '{hash}' not found: {e}"))
+}
+
+pub fn dedup_write_verified_chunk(store_root: &Path, expected_hash: &str, data: &[u8]) -> Result<(), String> {
+    if !is_valid_chunk_hash(expected_hash) {
+        return Err("Invalid chunk hash".into());
+    }
+    if sha256_hex(data) != expected_hash {
+        return Err(format!("Chunk SHA-256 mismatch for '{expected_hash}'"));
+    }
+    let cp = dedup_chunk_path(store_root, expected_hash);
+    if cp.is_file() {
+        return Ok(());
+    }
+    if let Some(p) = cp.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let tmp = cp.with_extension("chunk.tmp");
+    fs::write(&tmp, data).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &cp).map_err(|e| e.to_string())
+}
+
+pub fn dedup_write_manifest(store_root: &Path, man: &DedupManifest) -> Result<(), String> {
+    let clean_id = crate::kvm::sanitize_tag(&man.id)?;
+    for h in &man.chunks {
+        if !is_valid_chunk_hash(h) {
+            return Err(format!("Invalid chunk hash in manifest '{clean_id}'"));
+        }
+    }
+    let man_dir = store_root.join("manifests");
+    fs::create_dir_all(&man_dir).map_err(|e| e.to_string())?;
+    let mp = man_dir.join(format!("{clean_id}.json"));
+    let tmp = mp.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(man).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &mp).map_err(|e| e.to_string())
+}
+
 pub fn dedup_list_manifests(store_root: &Path) -> Vec<DedupManifest> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(store_root.join("manifests")) else { return out; };
@@ -4197,6 +4250,14 @@ malformed line\n";
         let bad_chunk = dedup_chunk_path(&store, &m2.chunks[0]);
         fs::write(&bad_chunk, vec![0xFFu8; 65_536]).unwrap();
         assert!(dedup_restore_file(&store, "snap-2", &dst).is_err());
+        // Remote chunk write rejects SHA-256 mismatch and bad hash
+        let store2 = root.join("store2");
+        assert!(dedup_write_verified_chunk(&store2, "badhash", b"abc").is_err());
+        assert!(dedup_write_verified_chunk(&store2, &m2.chunks[0], b"tampered").is_err());
+        let good_data = vec![0x41u8; 65_536];
+        dedup_write_verified_chunk(&store2, &m2.chunks[0], &good_data).unwrap();
+        assert!(dedup_has_chunk(&store2, &m2.chunks[0]));
+        assert_eq!(dedup_read_chunk(&store2, &m2.chunks[0]).unwrap(), good_data);
         let _ = fs::remove_dir_all(&root);
     }
 }
