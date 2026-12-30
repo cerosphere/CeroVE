@@ -26,10 +26,14 @@ jobs:
           fetch-depth: 0
 
       - name: Run Rust unit tests (native hypervisor + installer)
-        run: cargo test
+        run: cargo test --locked
+
+      - name: Run clippy lint check (non-blocking)
+        continue-on-error: true
+        run: (rustup component add clippy || true) && cargo clippy --all-targets --locked
 
       - name: Build optimized release binaries
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package cero-ve-native .deb and stage cero-installer
         id: pkg
@@ -209,4 +213,4 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./apt-site
           publish_branch: gh-pages
-          force_orphan: true
+          force_orphan: false

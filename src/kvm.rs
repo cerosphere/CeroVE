@@ -1227,6 +1227,14 @@ pub fn vm_serial_path(id: u32) -> PathBuf {
     Path::new(RUN_ROOT).join(format!("vm-{id}.serial"))
 }
 
+pub fn vm_vnc_sock_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join("vnc").join(format!("vm-{id}.sock"))
+}
+
+pub fn vm_spice_pw_path(id: u32) -> PathBuf {
+    Path::new(RUN_ROOT).join(format!("vm-{id}.spice-pw"))
+}
+
 pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, String> {
     #[cfg(not(unix))]
     {
@@ -2485,13 +2493,23 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         cfg.machine.clone()
     };
     let safe_vm_name = cfg.name.replace([',', '\n', '\r'], "_");
+    let vnc_sock = vm_vnc_sock_path(id);
+    if let Some(vnc_dir) = vnc_sock.parent() {
+        let _ = fs::create_dir_all(vnc_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(vnc_dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _ = fs::remove_file(&vnc_sock);
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args([
         "-name", &safe_vm_name,
         "-machine", &machine_arg,
         "-smp", &format!("{total_vcpus},maxcpus={max_vcpus},sockets={sockets},cores={max_cores}"),
         "-m", &cfg.memory_mb.to_string(),
-        "-vnc", &format!("127.0.0.1:{}", cfg.vnc_port.saturating_sub(5900)),
+        "-vnc", &format!("unix:{}", vnc_sock.display()),
         "-qmp", &format!("unix:{},server,nowait", vm_qmp_path(id).display()),
         "-serial", &format!("unix:{},server,nowait", vm_serial_path(id).display()),
         "-pidfile", &vm_pid_path(id).to_string_lossy(),
@@ -2662,11 +2680,16 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         "qxl" => { cmd.args(["-vga", "qxl"]); }
         "spice" => {
             let spice_port = 6100u16 + ((id % 500) as u16);
+            let pw_path = vm_spice_pw_path(id);
+            let pw = crate::auth::random_hex(12);
+            let _ = crate::auth::write_secret_file(&pw_path, &pw);
             cmd.args([
                 "-vga",
                 "qxl",
+                "-object",
+                &format!("secret,id=spicesec,file={}", pw_path.display()),
                 "-spice",
-                &format!("port={spice_port},addr=127.0.0.1,disable-ticketing=on"),
+                &format!("port={spice_port},addr=127.0.0.1,password-secret=spicesec"),
             ]);
         }
         "serial0" => { cmd.args(["-vga", "none"]); }
@@ -2735,8 +2758,14 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         {
             let _ = fs::create_dir_all("/etc/qemu");
             let acl = fs::read_to_string("/etc/qemu/bridge.conf").unwrap_or_default();
-            if !acl.contains("allow all") && !acl.contains(&format!("allow {}", cfg.bridge)) {
-                let _ = fs::write("/etc/qemu/bridge.conf", format!("{acl}\nallow all\n"));
+            let br_safe = cfg.bridge.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if br_safe && !acl.lines().any(|l| l.trim() == format!("allow {}", cfg.bridge)) && !acl.lines().any(|l| l.trim() == "allow all") {
+                let mut next = acl;
+                if !next.is_empty() && !next.ends_with('\n') {
+                    next.push('\n');
+                }
+                next.push_str(&format!("allow {}\n", cfg.bridge));
+                let _ = fs::write("/etc/qemu/bridge.conf", next);
             }
             cmd.args([
                 "-netdev", &format!("bridge,id=net0,br={}", cfg.bridge),
@@ -3051,6 +3080,8 @@ fn cleanup_vm_runtime(id: u32) {
     }
     let _ = fs::remove_file(&tpm_pid);
     let _ = fs::remove_file(vm_tpm_sock_path(id));
+    let _ = fs::remove_file(vm_vnc_sock_path(id));
+    let _ = fs::remove_file(vm_spice_pw_path(id));
     let vfs_prefix = format!("vm-{id}-fs");
     if let Ok(entries) = fs::read_dir(RUN_ROOT) {
         for e in entries.flatten() {
@@ -3150,6 +3181,8 @@ pub fn delete_vm(id: u32) -> Result<(), String> {
     let _ = fs::remove_file(vm_qga_path(id));
     let _ = fs::remove_file(vm_serial_path(id));
     let _ = fs::remove_file(vm_tpm_sock_path(id));
+    let _ = fs::remove_file(vm_vnc_sock_path(id));
+    let _ = fs::remove_file(vm_spice_pw_path(id));
     let _ = fs::remove_file(vm_pid_path(id));
     crate::cluster::unregister_cluster_guest_id(id);
     Ok(())

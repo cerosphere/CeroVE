@@ -1432,8 +1432,14 @@ async fn api_vm_spice_ticket(
         String::new()
     };
     let safe_name = vm.name.replace(['\r', '\n'], "");
+    let pw_line = fs::read_to_string(cero_core::kvm::vm_spice_pw_path(id))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("password={s}\n"))
+        .unwrap_or_default();
     let vv = format!(
-        "[virt-viewer]\ntype=spice\nhost={ticket}.spice\nport={port}\nproxy={scheme}://{host_hdr}\n{ca_line}title=Cero VE VM {id} ({safe_name})\ndelete-this-file=1\nfullscreen=0\n"
+        "[virt-viewer]\ntype=spice\nhost={ticket}.spice\nport={port}\nproxy={scheme}://{host_hdr}\n{pw_line}{ca_line}title=Cero VE VM {id} ({safe_name})\ndelete-this-file=1\nfullscreen=0\n"
     );
     Json(json!({ "data": { "ticket": ticket, "port": port, "expires_in": 60, "vv": vv } })).into_response()
 }
@@ -2202,9 +2208,9 @@ async fn ws_vnc_proxy(
             }
         }
         if wants_binary {
-            return ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, port)).into_response();
+            return ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, id, port)).into_response();
         }
-        return ws.on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, port)).into_response();
+        return ws.on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, id, port)).into_response();
     }
     let cfg = match get_vm_config(id) {
         Ok(c) => c,
@@ -2212,21 +2218,24 @@ async fn ws_vnc_proxy(
     };
     let port = cfg.vnc_port;
     if wants_binary {
-        ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
+        ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_socket(socket, id, port)).into_response()
     } else {
-        ws.on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
+        ws.on_upgrade(move |socket| handle_vnc_socket(socket, id, port)).into_response()
     }
 }
 
-async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vnc_port: u16) {
+async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vm_id: u32, vnc_port: u16) {
+    let remote_cmd = format!(
+        "if [ -S /run/cero-ve/vnc/vm-{vm_id}.sock ]; then exec socat STDIO UNIX-CONNECT:/run/cero-ve/vnc/vm-{vm_id}.sock; else exec nc 127.0.0.1 {vnc_port}; fi"
+    );
     let Ok(mut child) = tokio::process::Command::new("ssh")
         .args([
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5",
             "-o", cero_core::cluster::cluster_ssh_strict(&host),
             "-o", cero_core::cluster::cluster_ssh_kh(&host),
-            "-W", &format!("127.0.0.1:{vnc_port}"),
             &format!("root@{host}"),
+            &remote_cmd,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2260,25 +2269,50 @@ async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vnc_port: u16) {
     let _ = child.kill().await;
 }
 
-async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
-    let Ok(tcp) = TcpStream::connect(("127.0.0.1", vnc_port)).await else { return };
-    let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let (mut ws_tx, mut ws_rx) = ws.split();
-    let mut to_ws = tokio::spawn(async move {
-        let mut buf = [0u8; 16384];
-        while let Ok(n) = tcp_read.read(&mut buf).await {
-            if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
+async fn handle_vnc_socket(ws: WebSocket, vm_id: u32, vnc_port: u16) {
+    let (mut to_ws, mut to_tcp) = match tokio::net::UnixStream::connect(cero_core::kvm::vm_vnc_sock_path(vm_id)).await {
+        Ok(us) => {
+            let (mut r, mut w) = us.into_split();
+            let (mut ws_tx, mut ws_rx) = ws.split();
+            let a = tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
+                }
+            });
+            let b = tokio::spawn(async move {
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    match msg {
+                        Message::Binary(data) => { if w.write_all(&data).await.is_err() { break; } }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            });
+            (a, b)
         }
-    });
-    let mut to_tcp = tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws_rx.next().await {
-            match msg {
-                Message::Binary(data) => { if tcp_write.write_all(&data).await.is_err() { break; } }
-                Message::Close(_) => break,
-                _ => {}
-            }
+        Err(_) => {
+            let Ok(tcp) = TcpStream::connect(("127.0.0.1", vnc_port)).await else { return };
+            let (mut tcp_read, mut tcp_write) = tcp.into_split();
+            let (mut ws_tx, mut ws_rx) = ws.split();
+            let a = tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                while let Ok(n) = tcp_read.read(&mut buf).await {
+                    if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
+                }
+            });
+            let b = tokio::spawn(async move {
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    match msg {
+                        Message::Binary(data) => { if tcp_write.write_all(&data).await.is_err() { break; } }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            });
+            (a, b)
         }
-    });
+    };
     tokio::select! {
         _ = &mut to_ws => { to_tcp.abort(); },
         _ = &mut to_tcp => { to_ws.abort(); },
@@ -6487,12 +6521,12 @@ struct WafBanReq {
 }
 
 async fn api_waf_overview(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": cero_core::waf::get_overview() })).into_response()
 }
 
 async fn api_waf_config(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     Json(json!({
         "data": cero_core::waf::get_config(),
         "status": cero_core::waf::get_runtime_status(),
@@ -6603,7 +6637,7 @@ async fn api_waf_events(
     headers: HeaderMap,
     Query(q): Query<WafEventsQuery>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let limit = q.limit.unwrap_or(200);
     let action = q.action.as_deref().unwrap_or("all");
     let risk = q.risk.as_deref().unwrap_or("all");

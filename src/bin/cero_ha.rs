@@ -78,6 +78,41 @@ async fn main() {
                     }
                 }
             }
+            // TLS certificate expiry (<14 days)
+            if let Ok(st) = std::process::Command::new("openssl")
+                .args(["x509", "-checkend", "1209600", "-noout", "-in", "/etc/cero-ve/tls/cert.pem"])
+                .status()
+            {
+                if st.code() == Some(1) {
+                    alerts.push(("tls-expiring".into(), format!("TLS certificate on {} expires within 14 days", tel.hostname)));
+                }
+            }
+            // ZFS pool health
+            if let Ok(out) = std::process::Command::new("timeout").args(["-k", "2", "5", "zpool", "status", "-x"]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !txt.is_empty() && !txt.contains("all pools are healthy") && !txt.contains("no pools available") {
+                        alerts.push(("zfs-unhealthy".into(), format!("ZFS alert on {}: {txt}", tel.hostname)));
+                    }
+                }
+            }
+            // Disk SMART health
+            if let Ok(out) = std::process::Command::new("timeout").args(["-k", "2", "5", "lsblk", "-ndo", "NAME,TYPE"]).output() {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() == 2 && cols[1] == "disk" {
+                            let dev = format!("/dev/{}", cols[0]);
+                            if let Ok(so) = std::process::Command::new("timeout").args(["-k", "2", "5", "smartctl", "-H", &dev]).output() {
+                                let txt = String::from_utf8_lossy(&so.stdout);
+                                if txt.contains("FAILED") {
+                                    alerts.push((format!("smart-fail-{}", cols[0]), format!("SMART health FAILED for {dev} on {}", tel.hostname)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for (key, msg) in alerts {
                 let prev = last_sent.get(&key).copied().unwrap_or(0);
                 if now.saturating_sub(prev) >= 3600 {

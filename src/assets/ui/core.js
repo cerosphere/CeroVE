@@ -1317,6 +1317,21 @@ const I18N_ID = {
   "Object": "Objek",
   "Modified": "Diubah",
   "Pull": "Tarik",
+  "24h Attack Activity (UTC)": "Aktivitas Serangan 24j (UTC)",
+  "Built-in L7 Rule Engines": "Engine Aturan L7 Bawaan",
+  "Country": "Negara",
+  "Domain": "Domain",
+  "Field": "Kolom",
+  "Hits": "Hit",
+  "IP": "IP",
+  "Pattern": "Pola",
+  "RPM": "RPM",
+  "Recent Events": "Kejadian Terbaru",
+  "Request": "Permintaan",
+  "Requests / Blocked": "Permintaan / Diblokir",
+  "Risk": "Risiko",
+  "Trigger": "Pemicu",
+  "Upstream": "Upstream",
 };
 
 export function applyDomI18n(root = document) {

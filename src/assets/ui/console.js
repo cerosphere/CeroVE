@@ -27,10 +27,12 @@ let activeRfb = null;
 let inlineRfb = null;
 let shellWs = null;
 let xtermTerm = null;
+let xtermFit = null;
 let shellResizeObs = null;
 export function closeActiveConsoles() {
   if (shellResizeObs) { try { shellResizeObs.disconnect(); } catch {} shellResizeObs = null; }
   if (shellWs) { try { shellWs.close(); } catch {} shellWs = null; }
+  xtermFit = null;
   if (xtermTerm) { try { xtermTerm.dispose(); } catch {} xtermTerm = null; }
   if (inlineRfb) { try { inlineRfb.disconnect(); } catch {} inlineRfb = null; }
   if (activeRfb) { try { activeRfb.disconnect(); } catch {} activeRfb = null; }
@@ -114,6 +116,17 @@ export async function connectShell(target) {
       });
       xtermTerm = term;
       term.open(box);
+      try {
+        if (!window.FitAddon) {
+          await loadScript("/xterm/xterm-addon-fit.js").catch(() => {});
+        }
+        const FitCtor = window.FitAddon?.FitAddon || window.FitAddon;
+        if (typeof FitCtor === "function") {
+          xtermFit = new FitCtor();
+          term.loadAddon(xtermFit);
+          xtermFit.fit();
+        }
+      } catch { xtermFit = null; }
       term.focus();
       usingXterm = true;
     }
@@ -133,9 +146,13 @@ export async function connectShell(target) {
         if (ws !== shellWs || term !== xtermTerm) return;
         clearTimeout(rTimer);
         rTimer = setTimeout(() => {
-          const c = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8.2));
-          const r = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17.5));
-          try { term.resize(c, r); } catch {}
+          let c = Math.max(52, Math.floor(((box.clientWidth || 720) - 24) / 8.2));
+          let r = Math.max(18, Math.floor(((box.clientHeight || 420) - 16) / 17.5));
+          if (xtermFit) {
+            try { xtermFit.fit(); c = term.cols; r = term.rows; } catch {}
+          } else {
+            try { term.resize(c, r); } catch {}
+          }
           if (ws === shellWs && ws.readyState === WebSocket.OPEN) {
             ws.send(`\x1bcero-resize:${c}x${r}`);
           }
