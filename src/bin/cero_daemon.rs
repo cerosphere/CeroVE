@@ -852,6 +852,8 @@ async fn main() {
         .route("/api/v1/backups/{name}/download-file", get(api_download_backup_file))
         .route("/api/v1/storage/pools", get(api_list_pools).post(api_add_pool))
         .route("/api/v1/storage/pools/{id}", put(api_update_pool).delete(api_delete_pool))
+        .route("/api/v1/storage/orphans", get(api_list_orphan_volumes))
+        .route("/api/v1/storage/orphans/purge", post(api_purge_orphan_volumes))
         .route("/api/v1/storage/zfs", get(api_list_zfs).post(api_create_zfs_pool))
         .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
         .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
@@ -3908,6 +3910,33 @@ async fn api_delete_pool(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_pool(&id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OrphanPurgeReq {
+    uris: Vec<String>,
+}
+
+async fn api_list_orphan_volumes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let list = tokio::task::spawn_blocking(cero_core::storage_pools::find_orphan_volumes).await.unwrap_or_default();
+    Json(json!({ "data": list })).into_response()
+}
+
+async fn api_purge_orphan_volumes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OrphanPurgeReq>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = tokio::task::spawn_blocking(move || cero_core::storage_pools::purge_orphan_volumes(&req.uris))
+        .await
+        .unwrap_or_else(|e| Err(format!("purge task failed: {e}")));
+    record_audit(&info.username, "storage-orphan-purge", "storage", res.is_ok(), "");
+    match res {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

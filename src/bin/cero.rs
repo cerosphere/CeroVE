@@ -1,8 +1,8 @@
 use std::env;
 use std::process::{Command, ExitCode};
 
-use cero_core::auth::list_audit_log;
-use cero_core::backup::{create_ct_backup, create_vm_backup, list_backups, restore_backup};
+use cero_core::auth::{create_user, delete_user, list_audit_log, list_users, CreateUserRequest};
+use cero_core::backup::{create_ct_backup, create_vm_backup, delete_backup, list_backups, restore_backup};
 use cero_core::cluster::{list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer};
 use cero_core::kvm::{
     clone_vm, create_snapshot, delete_vm, list_vms, move_vm_disk, qmp_hotplug_memory,
@@ -14,7 +14,10 @@ use cero_core::lxc::{
     list_containers, list_ct_snapshots, resize_ct_disk,
 };
 use cero_core::raid::list_disks_detailed;
-use cero_core::storage_pools::{ensure_remote_pools_mounted, list_pools};
+use cero_core::storage_pools::{
+    add_pool, delete_pool, ensure_remote_pools_mounted, find_orphan_volumes, list_pools,
+    purge_orphan_volumes, AddPoolRequest,
+};
 use cero_core::system::{list_services, service_action};
 use cero_core::telemetry::collect_telemetry;
 use cero_core::waf::{get_overview, get_runtime_status, list_temp_bans};
@@ -66,6 +69,7 @@ async fn main() -> ExitCode {
         "vm" => handle_vm(&args[1..], as_json).await,
         "ct" => handle_ct(&args[1..], as_json).await,
         "storage" => handle_storage(&args[1..], as_json),
+        "user" => handle_user(&args[1..], as_json),
         "backup" => handle_backup(&args[1..], as_json).await,
         "services" => handle_services(&args[1..], as_json),
         "waf" => handle_waf(&args[1..], as_json),
@@ -435,6 +439,56 @@ fn handle_storage(args: &[String], as_json: bool) -> Result<(), String> {
             println!("Mounted {n} remote storage pool(s)");
             Ok(())
         }
+        Some("add") => {
+            let id = args.get(1).ok_or("Usage: cero storage add <id> <dir|nfs|cifs|zfs|lvmthin|rbd|cephfs> <target> [content]")?;
+            let kind = args.get(2).ok_or("Missing storage kind")?;
+            let target = args.get(3).ok_or("Missing storage target")?;
+            let content = args.get(4).cloned();
+            let p = add_pool(AddPoolRequest {
+                id: id.clone(),
+                kind: kind.clone(),
+                target: target.clone(),
+                content,
+                username: None,
+                password: None,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?);
+            } else {
+                println!("Added storage pool '{}' ({}) -> {}", p.id, p.kind, p.mountpoint);
+            }
+            Ok(())
+        }
+        Some("delete") => {
+            let id = args.get(1).ok_or("Usage: cero storage delete <id>")?;
+            delete_pool(id)?;
+            println!("Deleted storage pool '{id}'");
+            Ok(())
+        }
+        Some("orphans") => {
+            if args.get(1).map(String::as_str) == Some("--purge") {
+                let uris: Vec<String> = args.iter().skip(2).cloned().collect();
+                let deleted = purge_orphan_volumes(&uris)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&deleted).map_err(|e| e.to_string())?);
+                } else {
+                    println!("Purged {} orphan volume(s)", deleted.len());
+                    for u in deleted { println!("  - {u}"); }
+                }
+            } else {
+                let list = find_orphan_volumes();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+                } else if list.is_empty() {
+                    println!("No orphan guest volumes found");
+                } else {
+                    for v in list {
+                        println!("{:<12} {:<8} {:<10} {}", v.pool_id, v.kind, v.size_bytes, v.uri);
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => {
             let pools = list_pools();
             if as_json {
@@ -457,11 +511,67 @@ fn handle_storage(args: &[String], as_json: bool) -> Result<(), String> {
     }
 }
 
+fn handle_user(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            let users = list_users();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&users).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<18} {:<16} {:<8} {}", "USERNAME", "ROLE", "ENABLED", "COMMENT");
+                for u in users {
+                    println!("{:<18} {:<16} {:<8} {}", u.username, u.role, u.enabled, u.comment);
+                }
+            }
+            Ok(())
+        }
+        Some("add") => {
+            let username = args.get(1).ok_or("Usage: cero user add <username> <role> <password|-> [comment]")?;
+            let role = args.get(2).ok_or("Missing role (Administrator|PVEAdmin|PVEVMUser|PVEAuditor)")?;
+            let raw_pw = args.get(3).ok_or("Missing password (use '-' to read from stdin)")?;
+            let password = if raw_pw == "-" {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+                line.trim_end_matches(&['\r', '\n'][..]).to_string()
+            } else {
+                raw_pw.clone()
+            };
+            let comment = args.get(4).cloned();
+            let (u, _, _) = create_user(CreateUserRequest {
+                username: username.clone(),
+                password,
+                role: role.clone(),
+                comment,
+                enable_totp: Some(false),
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&u).map_err(|e| e.to_string())?);
+            } else {
+                println!("Created user '{}' ({})", u.username, u.role);
+            }
+            Ok(())
+        }
+        Some("delete") => {
+            let username = args.get(1).ok_or("Usage: cero user delete <username>")?;
+            delete_user(username)?;
+            println!("Deleted user '{username}'");
+            Ok(())
+        }
+        _ => Err("Usage: cero user [list|add <user> <role> <pass|-> [comment]|delete <user>] [--json]".into()),
+    }
+}
+
 async fn handle_backup(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("restore") => {
             let archive = args.get(1).ok_or("Usage: cero backup restore <filename>")?;
             println!("{}", restore_backup(archive).await?);
+            Ok(())
+        }
+        Some("delete") => {
+            let archive = args.get(1).ok_or("Usage: cero backup delete <filename>")?;
+            delete_backup(archive)?;
+            println!("Deleted backup '{archive}'");
             Ok(())
         }
         _ => {
@@ -572,8 +682,9 @@ fn print_help() {
          \x20 cero status [--json]\n\
          \x20 cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup] ...\n\
          \x20 cero ct [list|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
-         \x20 cero storage [list|disks|sync-mounts] [--json]\n\
-         \x20 cero backup [list|restore <archive>] [--json]\n\
+         \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
+         \x20 cero user [list|add <username> <role> <password|-> [comment]|delete <username>] [--json]\n\
+         \x20 cero backup [list|restore <archive>|delete <archive>] [--json]\n\
          \x20 cero services [list|start|stop|restart <unit>] [--json]\n\
          \x20 cero waf [status|bans] [--json]\n\
          \x20 cero tasks [limit] [--json]\n\

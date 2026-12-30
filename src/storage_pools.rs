@@ -848,13 +848,13 @@ pub fn provision_block_volume(storage_id: &str, vol_name: &str, size_gb: u64) ->
 pub fn destroy_block_volume(volume_uri: &str) {
     match parse_block_volume_uri(volume_uri) {
         Ok(BlockVolumeRef::Zfs(ds)) => {
-            let _ = Command::new("zfs").args(["destroy", "-r", &ds]).status();
+            let _ = Command::new("zfs").args(["destroy", "-r", &ds]).output();
         }
         Ok(BlockVolumeRef::Rbd(spec)) => {
-            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).output();
         }
         Ok(BlockVolumeRef::Lvm { vg, lv }) => {
-            let _ = Command::new("lvremove").args(["-f", &format!("/dev/{vg}/{lv}")]).status();
+            let _ = Command::new("lvremove").args(["-f", &format!("/dev/{vg}/{lv}")]).output();
         }
         Err(_) => {}
     }
@@ -986,4 +986,169 @@ mod tests {
         assert!(!is_shared_volume_path_in_pools("/mnt/cero-storage/e2e-nfs-local/images/vm-121.qcow2", &pools));
         assert!(!is_shared_volume_path_in_pools("/var/lib/cero-ve/images/vm-100.qcow2", &pools));
     }
+
+    #[test]
+    fn detects_cero_guest_vol_names_and_token_boundaries() {
+        assert!(is_cero_guest_vol_name("vm-100-disk-0"));
+        assert!(is_cero_guest_vol_name("ct-101-disk-2"));
+        assert!(!is_cero_guest_vol_name("vm-100-disk-0@snap1"));
+        assert!(!is_cero_guest_vol_name("thinpool"));
+        assert!(!is_cero_guest_vol_name("vm-abc-disk-0"));
+        let corpus = r#"{"disk_path":"/dev/zvol/rpool/vm-100-disk-0"}"#;
+        assert!(corpus_contains_token(corpus, "vm-100-disk-0"));
+        assert!(!corpus_contains_token(corpus, "vm-10-disk-0"));
+        assert!(!corpus_contains_token(corpus, "vm-100-disk-01"));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrphanVolume {
+    pub pool_id: String,
+    pub kind: String,
+    pub uri: String,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+pub fn is_cero_guest_vol_name(name: &str) -> bool {
+    let rest = if let Some(r) = name.strip_prefix("vm-") {
+        r
+    } else if let Some(r) = name.strip_prefix("ct-") {
+        r
+    } else {
+        return false;
+    };
+    let Some((id, idx)) = rest.split_once("-disk-") else {
+        return false;
+    };
+    !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_digit())
+        && !idx.is_empty()
+        && idx.chars().all(|c| c.is_ascii_digit())
+}
+
+pub fn corpus_contains_token(corpus: &str, token: &str) -> bool {
+    let bytes = corpus.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'@';
+    let mut start = 0;
+    while let Some(pos) = corpus[start..].find(token) {
+        let abs = start + pos;
+        let end = abs + token.len();
+        let left_ok = abs == 0 || !is_word(bytes[abs - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn read_guest_config_corpus() -> String {
+    let mut buf = String::new();
+    for dir in ["/var/lib/cero-ve/vms", "/var/lib/lxc"] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(s) = fs::read_to_string(&p) {
+                        buf.push_str(&s);
+                        buf.push('\n');
+                    }
+                } else if p.is_dir() {
+                    let cfg = p.join("config");
+                    if let Ok(s) = fs::read_to_string(&cfg) {
+                        buf.push_str(&s);
+                        buf.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    buf
+}
+
+pub fn find_orphan_volumes() -> Vec<OrphanVolume> {
+    let corpus = read_guest_config_corpus();
+    let mut out = Vec::new();
+    for pool in load_custom_pools() {
+        if !pool.enabled {
+            continue;
+        }
+        match pool.kind.as_str() {
+            "zfs" => {
+                let target = pool.target.trim_matches('/');
+                if target.is_empty() || target.starts_with('-') {
+                    continue;
+                }
+                if let Ok(o) = Command::new("timeout")
+                    .args(["-k", "2", "5", "zfs", "list", "-H", "-p", "-o", "name,volsize", "-t", "volume", "-r", target])
+                    .output()
+                {
+                    if o.status.success() {
+                        for line in String::from_utf8_lossy(&o.stdout).lines() {
+                            let mut cols = line.split_whitespace();
+                            let Some(ds) = cols.next() else { continue };
+                            let size_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            let leaf = ds.rsplit('/').next().unwrap_or(ds);
+                            if is_cero_guest_vol_name(leaf) && !corpus_contains_token(&corpus, leaf) {
+                                out.push(OrphanVolume {
+                                    pool_id: pool.id.clone(),
+                                    kind: "zfs".into(),
+                                    uri: format!("/dev/zvol/{ds}"),
+                                    name: leaf.to_string(),
+                                    size_bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "lvmthin" => {
+                let raw_vg = pool.target.split_once('/').map(|(v, _)| v).unwrap_or(&pool.target);
+                let Ok(vg) = sanitize_pool_seg(raw_vg) else { continue };
+                if let Ok(o) = Command::new("timeout")
+                    .args(["-k", "2", "5", "lvs", "--noheadings", "--nosuffix", "--units", "b", "-o", "vg_name,lv_name,lv_size", &vg])
+                    .output()
+                {
+                    if o.status.success() {
+                        for line in String::from_utf8_lossy(&o.stdout).lines() {
+                            let mut cols = line.split_whitespace();
+                            let Some(vgn) = cols.next() else { continue };
+                            let Some(lvn) = cols.next() else { continue };
+                            let size_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            if is_cero_guest_vol_name(lvn) && !corpus_contains_token(&corpus, lvn) {
+                                out.push(OrphanVolume {
+                                    pool_id: pool.id.clone(),
+                                    kind: "lvmthin".into(),
+                                    uri: format!("/dev/{vgn}/{lvn}"),
+                                    name: lvn.to_string(),
+                                    size_bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn purge_orphan_volumes(uris: &[String]) -> Result<Vec<String>, String> {
+    if uris.is_empty() {
+        return Err("Provide at least one orphan volume URI".into());
+    }
+    let current: std::collections::HashSet<String> = find_orphan_volumes().into_iter().map(|v| v.uri).collect();
+    let mut deleted = Vec::new();
+    for u in uris {
+        let trimmed = u.trim();
+        if !current.contains(trimmed) {
+            return Err(format!("Refusing to delete '{trimmed}': not detected as an orphan guest volume"));
+        }
+        destroy_block_volume(trimmed);
+        deleted.push(trimmed.to_string());
+    }
+    Ok(deleted)
 }
