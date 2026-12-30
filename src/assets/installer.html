@@ -841,6 +841,7 @@
         $("#next-btn").textContent = n === 1 ? "I agree" : "Next \u00bb";
         $("#install-btn").hidden = n !== 6;
         $("#abort-btn").hidden = n === 7 && state.installing;
+        if (n === 6) $("#install-btn").focus();
 
         if (n === 6) {
           const diskDesc = state.selectedDisks
