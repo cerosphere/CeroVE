@@ -1,6 +1,7 @@
 use cero_core::cluster::{
     cluster_ssh_kh_for, cluster_ssh_strict_for, peer_curl_tls_args, validate_tls_pin,
 };
+use cero_core::kvm::{parse_sysfs_iommu_group, qemu_mem_arg, validate_vfio_bind};
 use cero_core::lxc::{parse_proc_device_majors, render_lxc_device_lines};
 use cero_core::smb::{render_smb_conf, sanitize_valid_users, SmbShare};
 use cero_core::storage_pools::{corpus_contains_token, is_cero_guest_vol_name, parse_multipath_ll};
@@ -105,4 +106,13 @@ fn storage_and_telemetry_helpers_work() {
     let (total, used) = parse_meminfo("MemTotal:       8000000 kB\nMemAvailable:   5000000 kB\n");
     assert_eq!(total, 8_000_000 * 1024);
     assert_eq!(used, 3_000_000 * 1024);
+}
+
+#[test]
+fn kvm_mem_hotplug_and_vfio_guards() {
+    assert_eq!(qemu_mem_arg(2048, 0), "2048");
+    assert_eq!(qemu_mem_arg(2048, 8192), "2048,slots=8,maxmem=8192M");
+    assert_eq!(parse_sysfs_iommu_group("/sys/kernel/iommu_groups/12"), "12");
+    assert!(validate_vfio_bind("0000:01:00.0", "VGA compatible controller: NVIDIA").is_ok());
+    assert!(validate_vfio_bind("0000:00:1f.2", "SATA controller: AHCI").is_err());
 }

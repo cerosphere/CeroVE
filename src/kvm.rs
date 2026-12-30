@@ -243,6 +243,8 @@ pub struct VmConfig {
     pub cpu_type: String,
     pub memory_mb: u64,
     #[serde(default)]
+    pub max_memory_mb: u64,
+    #[serde(default)]
     pub balloon_min_mb: u64,
     #[serde(default)]
     pub numa: bool,
@@ -443,6 +445,16 @@ fn default_display() -> String {
 pub struct PciDeviceView {
     pub bdf: String,
     pub description: String,
+    #[serde(default)]
+    pub iommu_group: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub bound_vfio: bool,
+    #[serde(default)]
+    pub group_members: Vec<String>,
+    #[serde(default)]
+    pub assigned_vm_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -532,6 +544,7 @@ pub struct UpdateVmRequest {
     pub cores: Option<u32>,
     pub cpu_type: Option<String>,
     pub memory_mb: Option<u64>,
+    pub max_memory_mb: Option<u64>,
     pub balloon_min_mb: Option<u64>,
     pub numa: Option<bool>,
     pub cpu_limit: Option<f64>,
@@ -582,7 +595,7 @@ impl UpdateVmRequest {
     /// Returns true only when `iso` is set and every other field is `None`.
     pub fn is_cdrom_only(&self) -> bool {
         let Self {
-            name, sockets, cores, cpu_type, memory_mb, balloon_min_mb, numa,
+            name, sockets, cores, cpu_type, memory_mb, max_memory_mb, balloon_min_mb, numa,
             cpu_limit, cpu_units, iso, bridge, net_mode, vlan, net0_rate_mbps, bios, machine,
             onboot, extra_nics, pci_devices, tpm2, agent, boot_order, display,
             usb_devices, virtiofs_shares, discard, io_mbps, io_iops, disk_cache,
@@ -592,7 +605,7 @@ impl UpdateVmRequest {
         } = self;
         iso.is_some()
             && name.is_none() && sockets.is_none() && cores.is_none() && cpu_type.is_none()
-            && memory_mb.is_none() && balloon_min_mb.is_none() && numa.is_none()
+            && memory_mb.is_none() && max_memory_mb.is_none() && balloon_min_mb.is_none() && numa.is_none()
             && cpu_limit.is_none() && cpu_units.is_none() && bridge.is_none() && net_mode.is_none()
             && vlan.is_none() && net0_rate_mbps.is_none() && bios.is_none() && machine.is_none()
             && onboot.is_none() && extra_nics.is_none() && pci_devices.is_none()
@@ -1235,6 +1248,16 @@ pub fn vm_spice_pw_path(id: u32) -> PathBuf {
     Path::new(RUN_ROOT).join(format!("vm-{id}.spice-pw"))
 }
 
+pub fn qemu_mem_arg(memory_mb: u64, max_memory_mb: u64) -> String {
+    if max_memory_mb > memory_mb {
+        let aligned_max = ((max_memory_mb.min(524_288) + 127) / 128) * 128;
+        if aligned_max > memory_mb {
+            return format!("{memory_mb},slots=8,maxmem={aligned_max}M");
+        }
+    }
+    memory_mb.to_string()
+}
+
 pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, String> {
     #[cfg(not(unix))]
     {
@@ -1243,18 +1266,62 @@ pub async fn qmp_hotplug_memory(id: u32, memory_mb: u64) -> Result<String, Strin
     }
     #[cfg(unix)]
     {
-    let cfg = get_vm_config(id)?;
+    let mut cfg = get_vm_config(id)?;
     let mb = memory_mb.clamp(256, 524_288);
-    if mb > cfg.memory_mb {
-        return Err(format!("Balloon shrink/expand cannot exceed boot RAM ({} MiB); use Hardware Edit + reboot to increase max RAM", cfg.memory_mb));
+    if mb <= cfg.memory_mb {
+        let bytes = mb * 1024 * 1024;
+        let mut reader = qmp_connect_handshake(id).await?;
+        let cmd = format!("{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n");
+        reader.get_mut().write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+        let _ = reader.get_mut().flush().await;
+        let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await?;
+        return Ok(format!("Adjusted VM {id} active balloon target to {mb} MiB (boot max {} MiB)", cfg.memory_mb));
     }
-    let bytes = mb * 1024 * 1024;
+    if cfg.max_memory_mb <= cfg.memory_mb {
+        return Err(format!("RAM hot-add requires max_memory_mb > {} MiB; set Max RAM Hotplug in Hardware Edit + reboot", cfg.memory_mb));
+    }
+    let aligned_max = ((cfg.max_memory_mb.min(524_288) + 127) / 128) * 128;
+    let delta_mb = ((mb - cfg.memory_mb + 127) / 128) * 128;
+    let target_mb = cfg.memory_mb.saturating_add(delta_mb);
+    if target_mb > aligned_max {
+        return Err(format!("Requested {target_mb} MiB exceeds configured max_memory_mb ({aligned_max} MiB)"));
+    }
     let mut reader = qmp_connect_handshake(id).await?;
-    let cmd = format!("{{\"execute\":\"balloon\",\"arguments\":{{\"value\":{bytes}}}}}\n");
-    reader.get_mut().write_all(cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    reader.get_mut().write_all(b"{\"execute\":\"query-memory-devices\"}\n").await.map_err(|e| e.to_string())?;
     let _ = reader.get_mut().flush().await;
-    let _ = qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await?;
-    Ok(format!("Adjusted VM {id} active balloon target to {mb} MiB (boot max {} MiB)", cfg.memory_mb))
+    let qrep = qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await?;
+    let used_slots = qrep.get("return").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    if used_slots >= 8 {
+        return Err("All 8 pc-dimm hotplug slots are in use; reboot VM to consolidate RAM".into());
+    }
+    let obj_id = format!("mem-dimm-{used_slots}");
+    let dev_id = format!("dimm-{used_slots}");
+    let delta_bytes = delta_mb * 1024 * 1024;
+    let obj_cmd = format!(
+        "{{\"execute\":\"object-add\",\"arguments\":{{\"qom-type\":\"memory-backend-ram\",\"id\":\"{obj_id}\",\"size\":{delta_bytes}}}}}\n"
+    );
+    reader.get_mut().write_all(obj_cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let obj_rep = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await?;
+    if let Some(err) = obj_rep.get("error") {
+        return Err(format!("QMP object-add failed: {err}"));
+    }
+    let dev_cmd = format!(
+        "{{\"execute\":\"device_add\",\"arguments\":{{\"driver\":\"pc-dimm\",\"id\":\"{dev_id}\",\"memdev\":\"{obj_id}\"}}}}\n"
+    );
+    reader.get_mut().write_all(dev_cmd.as_bytes()).await.map_err(|e| e.to_string())?;
+    let _ = reader.get_mut().flush().await;
+    let dev_rep = qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await?;
+    if let Some(err) = dev_rep.get("error") {
+        let cleanup = format!("{{\"execute\":\"object-del\",\"arguments\":{{\"id\":\"{obj_id}\"}}}}\n");
+        let _ = reader.get_mut().write_all(cleanup.as_bytes()).await;
+        let _ = reader.get_mut().flush().await;
+        return Err(format!("QMP device_add pc-dimm failed: {err}"));
+    }
+    cfg.memory_mb = target_mb;
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(vm_config_path(id), json).map_err(|e| e.to_string())?;
+    Ok(format!("Hot-added +{delta_mb} MiB via pc-dimm ({dev_id}); VM {id} now has {target_mb}/{aligned_max} MiB"))
     }
 }
 
@@ -2139,6 +2206,7 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         cores: req.cores.clamp(1, 128),
         cpu_type: req.cpu_type.unwrap_or_else(default_cpu_type),
         memory_mb: req.memory_mb.max(256),
+        max_memory_mb: 0,
         balloon_min_mb: req.balloon_min_mb.unwrap_or(0),
         numa: req.numa.unwrap_or(false),
         cpu_limit: req.cpu_limit.unwrap_or(0.0).clamp(0.0, 128.0),
@@ -2242,6 +2310,9 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     if let Some(m) = req.memory_mb {
         cfg.memory_mb = m.max(256);
     }
+    if let Some(mm) = req.max_memory_mb {
+        cfg.max_memory_mb = if mm == 0 { 0 } else { mm.clamp(cfg.memory_mb, 524_288) };
+    }
     if let Some(bmin) = req.balloon_min_mb {
         cfg.balloon_min_mb = bmin;
     }
@@ -2290,15 +2361,18 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
             .collect();
     }
     if let Some(pcis) = req.pci_devices {
-        cfg.pci_devices = pcis
+        let next_pcis: Vec<String> = pcis
             .into_iter()
             .map(|p| p.trim().to_string())
             .filter(|p| {
                 !p.is_empty()
                     && p.chars()
-                        .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+                        .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.' || c == '-' || c == '_')
             })
             .collect();
+        let all_vms: Vec<VmConfig> = list_vms().unwrap_or_default().into_iter().map(|v| v.config).collect();
+        check_pci_conflicts(id, &next_pcis, &all_vms, &list_pci_devices(), &list_mappings())?;
+        cfg.pci_devices = next_pcis;
     }
     if let Some(tpm2) = req.tpm2 {
         cfg.tpm2 = tpm2;
@@ -2508,7 +2582,7 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
         "-name", &safe_vm_name,
         "-machine", &machine_arg,
         "-smp", &format!("{total_vcpus},maxcpus={max_vcpus},sockets={sockets},cores={max_cores}"),
-        "-m", &cfg.memory_mb.to_string(),
+        "-m", &qemu_mem_arg(cfg.memory_mb, cfg.max_memory_mb),
         "-vnc", &format!("unix:{}", vnc_sock.display()),
         "-qmp", &format!("unix:{},server,nowait", vm_qmp_path(id).display()),
         "-serial", &format!("unix:{},server,nowait", vm_serial_path(id).display()),
@@ -2942,6 +3016,10 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
             raw.to_string()
         }
     };
+    if !cfg.pci_devices.is_empty() {
+        let all_vms: Vec<VmConfig> = list_vms().unwrap_or_default().into_iter().map(|v| v.config).collect();
+        check_pci_conflicts(id, &cfg.pci_devices, &all_vms, &list_pci_devices(), &mappings)?;
+    }
     for raw_pci in &cfg.pci_devices {
         let bdf = resolve_mapping(raw_pci, "pci");
         cmd.args(["-device", &format!("vfio-pci,host={bdf}")]);
@@ -4320,20 +4398,158 @@ pub fn import_vm_disk(id: u32, source_path: &str) -> Result<VmConfig, String> {
     Ok(cfg)
 }
 
+pub fn parse_sysfs_iommu_group(link_target: &str) -> String {
+    let trimmed = link_target.trim().trim_end_matches('/');
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn validate_vfio_bind(bdf: &str, description: &str) -> Result<String, String> {
+    let clean = validate_pci_bdf(bdf)?;
+    let low = description.to_lowercase();
+    for blocked in ["host bridge", "isa bridge", "pci bridge", "smbus", "nvme", "sata controller", "ahci", "raid bus"] {
+        if low.contains(blocked) {
+            return Err(format!("Refusing to bind critical host device {clean} ({blocked}) to vfio-pci"));
+        }
+    }
+    Ok(clean)
+}
+
+pub fn check_pci_conflicts(
+    vmid: u32,
+    target_raw: &[String],
+    vms: &[VmConfig],
+    pci_views: &[PciDeviceView],
+    mappings: &[ResourceMapping],
+) -> Result<(), String> {
+    let resolve = |raw: &str| -> String {
+        mappings
+            .iter()
+            .find(|m| m.kind == "pci" && m.id == raw)
+            .map(|m| m.device_id.clone())
+            .unwrap_or_else(|| raw.to_string())
+    };
+    let targets: Vec<String> = target_raw.iter().map(|r| resolve(r)).collect();
+    for other in vms {
+        if other.id == vmid || other.pci_devices.is_empty() {
+            continue;
+        }
+        let other_bdfs: Vec<String> = other.pci_devices.iter().map(|r| resolve(r)).collect();
+        for tb in &targets {
+            if other_bdfs.iter().any(|ob| ob == tb) {
+                return Err(format!("PCI device {tb} is already assigned to VM {}", other.id));
+            }
+            if let Some(tv) = pci_views.iter().find(|p| &p.bdf == tb) {
+                if !tv.iommu_group.is_empty() {
+                    if let Some(ob) = other_bdfs.iter().find(|ob| {
+                        pci_views
+                            .iter()
+                            .any(|pv| &pv.bdf == *ob && pv.iommu_group == tv.iommu_group)
+                    }) {
+                        return Err(format!(
+                            "IOMMU group {} conflict: {tb} shares group with {ob} (assigned to VM {})",
+                            tv.iommu_group, other.id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn bind_pci_vfio(bdf: &str, bind: bool) -> Result<String, String> {
+    let clean = validate_pci_bdf(bdf)?;
+    let desc = list_pci_devices()
+        .into_iter()
+        .find(|p| p.bdf == clean)
+        .map(|p| p.description)
+        .ok_or_else(|| format!("PCI device {clean} not found"))?;
+    if bind {
+        validate_vfio_bind(&clean, &desc)?;
+        let _ = Command::new("modprobe").arg("vfio-pci").status();
+    }
+    let dev_dir = Path::new("/sys/bus/pci/devices").join(&clean);
+    if !dev_dir.exists() {
+        return Err(format!("Sysfs path missing for {clean}"));
+    }
+    let unbind_path = dev_dir.join("driver/unbind");
+    if unbind_path.exists() {
+        fs::write(&unbind_path, format!("{clean}\n"))
+            .map_err(|e| format!("Failed unbinding current driver for {clean}: {e}"))?;
+    }
+    let ov_val = if bind { "vfio-pci\n" } else { "\n" };
+    fs::write(dev_dir.join("driver_override"), ov_val)
+        .map_err(|e| format!("Failed setting driver_override for {clean}: {e}"))?;
+    fs::write("/sys/bus/pci/drivers_probe", format!("{clean}\n"))
+        .map_err(|e| format!("Failed probing driver for {clean}: {e}"))?;
+    Ok(if bind {
+        format!("Bound {clean} to vfio-pci")
+    } else {
+        format!("Unbound {clean} from vfio-pci and re-probed host driver")
+    })
+}
+
 pub fn list_pci_devices() -> Vec<PciDeviceView> {
     let Ok(out) = Command::new("lspci").args(["-D", "-nn"]).output() else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
+    let all_vms = list_vms().unwrap_or_default();
+    let mappings = list_mappings();
+    let mut assigned = std::collections::HashMap::<String, u32>::new();
+    for vm in &all_vms {
+        for raw in &vm.config.pci_devices {
+            let bdf = mappings
+                .iter()
+                .find(|m| m.kind == "pci" && m.id == *raw)
+                .map(|m| m.device_id.clone())
+                .unwrap_or_else(|| raw.clone());
+            assigned.insert(bdf, vm.config.id);
+        }
+    }
+    let mut views: Vec<PciDeviceView> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
-            let (bdf, desc) = line.split_once(' ')?;
+            let (bdf_raw, desc) = line.split_once(' ')?;
+            let bdf = bdf_raw.trim().to_string();
+            let dev_dir = Path::new("/sys/bus/pci/devices").join(&bdf);
+            let iommu_group = fs::read_link(dev_dir.join("iommu_group"))
+                .ok()
+                .map(|p| parse_sysfs_iommu_group(&p.to_string_lossy()))
+                .unwrap_or_default();
+            let driver = fs::read_link(dev_dir.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_default();
+            let bound_vfio = driver == "vfio-pci";
+            let group_members = if !iommu_group.is_empty() {
+                let mut m: Vec<String> = fs::read_dir(format!("/sys/kernel/iommu_groups/{iommu_group}/devices"))
+                    .ok()
+                    .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+                    .unwrap_or_default();
+                m.sort();
+                m
+            } else {
+                Vec::new()
+            };
+            let assigned_vm_id = assigned.get(&bdf).copied();
             Some(PciDeviceView {
-                bdf: bdf.trim().to_string(),
+                bdf,
                 description: desc.trim().to_string(),
+                iommu_group,
+                driver,
+                bound_vfio,
+                group_members,
+                assigned_vm_id,
             })
         })
-        .collect()
+        .collect();
+    views.sort_by(|a, b| a.bdf.cmp(&b.bdf));
+    views
 }
 
 pub fn list_usb_devices() -> Vec<UsbDeviceView> {
@@ -4469,6 +4685,32 @@ mod tests {
 
         let req2: UpdateVmRequest = serde_json::from_str(r#"{"iso":"ubuntu.iso","hookscript":"/tmp/pwn"}"#).unwrap();
         assert!(!req2.is_cdrom_only());
+    }
+
+    #[test]
+    fn computes_qemu_mem_arg_and_vfio_iommu_guards() {
+        assert_eq!(qemu_mem_arg(2048, 0), "2048");
+        assert_eq!(qemu_mem_arg(2048, 2048), "2048");
+        assert_eq!(qemu_mem_arg(2048, 8192), "2048,slots=8,maxmem=8192M");
+        assert_eq!(qemu_mem_arg(2048, 4100), "2048,slots=8,maxmem=4224M");
+        assert_eq!(parse_sysfs_iommu_group("../../../../kernel/iommu_groups/14"), "14");
+        assert_eq!(parse_sysfs_iommu_group(""), "");
+        assert!(validate_vfio_bind("0000:01:00.0", "VGA compatible controller: NVIDIA AD107").is_ok());
+        assert!(validate_vfio_bind("0000:00:00.0", "Host bridge: Intel").is_err());
+        assert!(validate_vfio_bind("0000:02:00.0", "Non-Volatile memory controller: NVMe").is_err());
+
+        let views = vec![
+            PciDeviceView { bdf: "0000:01:00.0".into(), description: "GPU".into(), iommu_group: "7".into(), driver: "vfio-pci".into(), bound_vfio: true, group_members: vec!["0000:01:00.0".into(), "0000:01:00.1".into()], assigned_vm_id: Some(100) },
+            PciDeviceView { bdf: "0000:01:00.1".into(), description: "Audio".into(), iommu_group: "7".into(), driver: "vfio-pci".into(), bound_vfio: true, group_members: vec!["0000:01:00.0".into(), "0000:01:00.1".into()], assigned_vm_id: None },
+            PciDeviceView { bdf: "0000:03:00.0".into(), description: "NIC".into(), iommu_group: "9".into(), driver: "e1000e".into(), bound_vfio: false, group_members: vec!["0000:03:00.0".into()], assigned_vm_id: None },
+        ];
+        let mut other: VmConfig = serde_json::from_str(
+            r#"{"id":100,"name":"gpu-vm","cores":2,"memory_mb":2048,"disk_gb":20,"bridge":"vmbr0","bios":"ovmf","machine":"q35","vnc_port":5900}"#,
+        ).unwrap();
+        other.pci_devices = vec!["0000:01:00.0".into()];
+        assert!(check_pci_conflicts(101, &["0000:01:00.0".into()], &[other.clone()], &views, &[]).is_err());
+        assert!(check_pci_conflicts(101, &["0000:01:00.1".into()], &[other.clone()], &views, &[]).is_err());
+        assert!(check_pci_conflicts(101, &["0000:03:00.0".into()], &[other], &views, &[]).is_ok());
     }
 
     #[test]

@@ -226,6 +226,7 @@ export function renderVmView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>CPU Limit (0=unlim)</label><input class="in-num" name="cpu_limit" type="number" min="0" max="128" step="0.5" value="${vm.cpu_limit || 0}" /></div>
             <div class="field-group" style="margin:0;"><label>CPU Units</label><input class="in-num" name="cpu_units" type="number" min="8" max="10000" value="${vm.cpu_units || 1024}" /></div>
             <div class="field-group" style="margin:0;"><label>Memory (MiB)</label><input name="memory_mb" type="number" min="256" step="256" value="${vm.memory_mb}" /></div>
+            <div class="field-group" style="margin:0;"><label>Max RAM Hotplug (MiB, 0=off)</label><input name="max_memory_mb" type="number" min="0" step="128" value="${vm.max_memory_mb || 0}" /></div>
             <div class="field-group" style="margin:0;"><label>Balloon Min (MiB)</label><input name="balloon_min_mb" type="number" min="0" step="128" value="${vm.balloon_min_mb || 0}" /></div>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="numa" value="1" ${vm.numa ? "checked" : ""} /> NUMA</label>
             <div class="field-group" style="margin:0;"><label>BIOS</label><select name="bios"><option value="seabios" ${vm.bios === "seabios" ? "selected" : ""}>SeaBIOS</option><option value="ovmf" ${vm.bios === "ovmf" ? "selected" : ""}>OVMF (UEFI)</option></select></div>

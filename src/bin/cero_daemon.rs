@@ -82,7 +82,7 @@ use cero_core::firewall::{
     FwOptions, GuestFwOptions, UpdateFirewallRuleRequest,
 };
 use cero_core::kvm::{
-    add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, clone_vm_online_opts, convert_to_template, create_snapshot,
+    add_vm_disk_opts, bind_pci_vfio, change_vm_cdrom, clone_vm_full_opts, clone_vm_online_opts, convert_to_template, create_snapshot,
     create_vm, delete_custom_cpu_model, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
     generate_cloudinit_iso, get_vm_config, import_vm_disk, list_custom_cpu_models, list_mappings, list_mdev_devices, list_pci_devices, list_qemu_machine_types, list_sriov_devices,
     list_snapshots, list_usb_devices, list_vms, move_vm_disk_live_opts, qga_exec,
@@ -608,6 +608,7 @@ async fn main() {
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
         .route("/api/v1/node/pci", get(api_list_pci))
+        .route("/api/v1/node/pci/{bdf}/vfio", post(api_set_pci_vfio))
         .route("/api/v1/node/usb", get(api_list_usb))
         .route("/api/v1/node/ksm", get(api_get_ksm).post(api_set_ksm))
         .route("/api/v1/mappings", get(api_list_mappings).post(api_upsert_mapping))
@@ -3670,6 +3671,29 @@ async fn api_delete_token(
 async fn api_list_pci(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_pci_devices() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct VfioBindRequest {
+    bind: bool,
+}
+
+async fn api_set_pci_vfio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bdf): Path<String>,
+    Json(req): Json<VfioBindRequest>,
+) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await {
+        Ok(i) => i,
+        Err(e) => return e.into_response(),
+    };
+    let res = bind_pci_vfio(&bdf, req.bind);
+    record_audit(&info.username, "pci-vfio", &bdf, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_list_usb(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

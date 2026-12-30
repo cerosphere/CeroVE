@@ -2489,6 +2489,7 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         cores,
         cpu_type: "host".into(),
         memory_mb,
+        max_memory_mb: 0,
         balloon_min_mb: 0,
         numa: false,
         cpu_limit: 0.0,

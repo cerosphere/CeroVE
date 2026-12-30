@@ -283,8 +283,8 @@ export function renderNodeView(t, host, toolbar) {
           <div class="shell-box" data-scroll-key="node-ceph-diag" style="height:320px;">${esc(cd ? (cd.installed ? `=== ceph osd tree ===\n${cd.crush || "(empty)"}\n\n=== ceph log last 30 ===\n${cd.logs || "(empty)"}` : (cd.message || "Ceph CLI not installed on host.")) : "Click 'Refresh Logs' to load CRUSH tree and cluster log.")}</div></section>` : ""}`;
     } else if (state.tab === "pci") {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
-        <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
-        <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${esc(d.description)}</td></tr>`).join("") || `<tr><td colspan="2">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>
+        <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>IOMMU</th><th>Driver</th><th>Assigned VM</th><th>Device</th><th>VFIO</th></tr></thead>
+        <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${d.iommu_group ? `<code>#${esc(d.iommu_group)}</code>` : `<span class="muted">-</span>`}</td><td><code>${esc(d.driver || "-")}</code></td><td>${d.assigned_vm_id ? `VM ${esc(d.assigned_vm_id)}` : "-"}</td><td>${esc(d.description)}</td><td><button type="button" class="${d.bound_vfio ? "btn-secondary" : "btn-primary"} btn-xs" data-pci-vfio="${esc(d.bdf)}" data-pci-bind="${d.bound_vfio ? "0" : "1"}">${d.bound_vfio ? "Unbind" : "Bind VFIO"}</button></td></tr>`).join("") || `<tr><td colspan="6">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>
         <section class="panel"><div class="panel-head"><h2>PVE 9 Hardware Resource Mappings (PCI / USB / Dir)</h2></div>
         <form id="mapping-form" class="field-row" style="margin-bottom:10px;align-items:end;">
           <div class="field-group" style="margin:0;"><label>Mapping ID</label><input name="id" required placeholder="gpu-rtx" /></div>
