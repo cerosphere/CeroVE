@@ -84,25 +84,32 @@ async fn main() -> ExitCode {
                 match load_cluster() {
                     Some(c) => {
                         let qs = cero_core::enterprise::quorum_status();
-                        println!(
-                            "Cluster: {} ({} nodes, quorate={}, corosync={})",
-                            c.cluster_name,
-                            c.nodes.len(),
-                            qs.quorate,
-                            qs.corosync_installed
-                        );
-                        for n in c.nodes {
-                            println!("  - {} ({}, {})", n.name, n.role, n.endpoint);
+                        if as_json {
+                            let safe_nodes: Vec<serde_json::Value> = c.nodes.iter().map(|n| serde_json::json!({"name": n.name, "endpoint": n.endpoint, "role": n.role, "status": n.status, "tls_pin": n.tls_pin})).collect();
+                            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"cluster_name": c.cluster_name, "quorate": qs.quorate, "corosync_installed": qs.corosync_installed, "nodes": safe_nodes})).unwrap_or_else(|_| "{}".into()));
+                        } else {
+                            println!(
+                                "Cluster: {} ({} nodes, quorate={}, corosync={})",
+                                c.cluster_name,
+                                c.nodes.len(),
+                                qs.quorate,
+                                qs.corosync_installed
+                            );
+                            for n in c.nodes {
+                                println!("  - {} ({}, {})", n.name, n.role, n.endpoint);
+                            }
                         }
                     }
-                    None => println!("Standalone node (no cluster configured)"),
+                    None => if as_json { println!("{{\"standalone\":true}}"); } else { println!("Standalone node (no cluster configured)"); },
                 }
             }
             Ok(())
         }
         "ha" => {
             let list = list_ha_resources();
-            if list.is_empty() {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else if list.is_empty() {
                 println!("No HA resources configured");
             } else {
                 println!("{:<6} {:<6} {:<16} {:<10} {:<10} {}", "ID", "TYPE", "OWNER", "STATE", "GROUP", "ENABLED");
@@ -117,6 +124,62 @@ async fn main() -> ExitCode {
                         r.enabled
                     );
                 }
+            }
+            Ok(())
+        }
+        "stonith" => {
+            match args.get(1).map(String::as_str).unwrap_or("list") {
+                "fence" => match args.get(2) {
+                    Some(node) => {
+                        let act = args.get(3).map(String::as_str).unwrap_or("status");
+                        cero_core::cluster::fence_node(node, act).await.map(|m| println!("{m}"))
+                    }
+                    None => Err("Usage: cero stonith fence <node> [status|reset|off]".into()),
+                },
+                _ => {
+                    let mut list = cero_core::cluster::list_stonith_devices();
+                    for d in &mut list {
+                        if !d.password.is_empty() { d.password = "********".into(); }
+                    }
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+                    } else if list.is_empty() {
+                        println!("No STONITH devices configured");
+                    } else {
+                        for d in list {
+                            println!("{} {} {} enabled={}", d.node, d.kind, d.host, d.enabled);
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        "qdevice" => {
+            let st = cero_core::enterprise::qdevice_status();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("{st}");
+            }
+            Ok(())
+        }
+        "firewall" => {
+            let rules = cero_core::firewall::list_rules();
+            let opts = cero_core::firewall::get_fw_options();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"options": opts, "rules": rules})).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("Firewall enabled={} rules={}", opts.enabled, rules.len());
+            }
+            Ok(())
+        }
+        "sdn" => {
+            let vnets = cero_core::sdn::list_vnets();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&vnets).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("SDN vnets={}", vnets.len());
+                for v in vnets { println!("  - {} ({})", v.name, v.zone); }
             }
             Ok(())
         }
@@ -515,8 +578,12 @@ fn print_help() {
          \x20 cero waf [status|bans] [--json]\n\
          \x20 cero tasks [limit] [--json]\n\
          \x20 cero audit [limit] [--json]\n\
-         \x20 cero cluster [status|apply-synced]\n\
-         \x20 cero ha status",
+         \x20 cero cluster [status|apply-synced] [--json]\n\
+         \x20 cero ha status [--json]\n\
+         \x20 cero stonith [list|fence <node> <status|reset|off>] [--json]\n\
+         \x20 cero qdevice [status] [--json]\n\
+         \x20 cero firewall [status] [--json]\n\
+         \x20 cero sdn [vnets] [--json]",
         env!("CARGO_PKG_VERSION")
     );
 }

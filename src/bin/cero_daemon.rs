@@ -43,9 +43,9 @@ use cero_core::auth::{
 use cero_core::backup::{
     add_pbs_job, add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts,
     create_vm_incremental_backup, delete_backup_in, delete_pbs_job, delete_schedule,
-    delete_s3_backup, encrypt_backup_in, extract_backup_file, get_remote_backup_config, inspect_backup_config,
-    list_backup_files, list_backups_in, list_pbs_jobs, list_pbs_snapshots, list_s3_backups, list_schedules,
-    prune_backups_in, prune_s3_backups, pull_s3_backup, restore_backup_opts_ext, run_pbs_job_now, run_schedule_now,
+    delete_remote_backup, delete_s3_backup, encrypt_backup_in, extract_backup_file, get_remote_backup_config, inspect_backup_config,
+    list_backup_files, list_backups_in, list_pbs_jobs, list_pbs_snapshots, list_remote_backups, list_s3_backups, list_schedules,
+    prune_backups_in, prune_s3_backups, pull_remote_backup, pull_s3_backup, restore_backup_opts_ext, run_pbs_job_now, run_schedule_now,
     save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
     verify_backup_in, vm_dirty_bitmap_op, AddPbsJobRequest, AddScheduleRequest,
     RemoteBackupConfig, RestoreOptions,
@@ -830,6 +830,9 @@ async fn main() {
         .route("/api/v1/backups/s3-pull", post(api_s3_pull))
         .route("/api/v1/backups/s3-prune", post(api_s3_prune))
         .route("/api/v1/backups/s3-objects/{name}", delete(api_s3_delete))
+        .route("/api/v1/backups/remote-objects", get(api_remote_objects))
+        .route("/api/v1/backups/remote-pull", post(api_remote_pull))
+        .route("/api/v1/backups/remote-objects/{name}", delete(api_remote_delete))
         .route("/api/v1/backups/pbs-jobs", get(api_list_pbs_jobs).post(api_add_pbs_job))
         .route("/api/v1/backups/pbs-jobs/{id}", delete(api_delete_pbs_job))
         .route("/api/v1/backups/pbs-jobs/{id}/run", post(api_run_pbs_job))
@@ -6820,6 +6823,31 @@ async fn api_s3_prune(State(state): State<AppState>, headers: HeaderMap, Json(re
     record_audit(&info.username, "s3-prune", "s3", res.is_ok(), &format!("keep_last={}", req.keep_last));
     match res {
         Ok((deleted, kept)) => Json(json!({ "ok": true, "deleted": deleted, "kept": kept })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_remote_objects(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_remote_backups().await })).into_response()
+}
+
+async fn api_remote_pull(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<S3PullReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = pull_remote_backup(req.storage.as_deref(), &req.name).await;
+    record_audit(&info.username, "remote-pull", &req.name, res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_remote_delete(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = delete_remote_backup(&name).await;
+    record_audit(&info.username, "remote-delete", &name, res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

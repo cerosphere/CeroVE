@@ -3066,6 +3066,167 @@ pub async fn prune_s3_backups(keep_last: usize) -> Result<(Vec<String>, Vec<Stri
     Ok((deleted, kept))
 }
 
+fn parse_ssh_remote_target(spec: &str) -> Result<(String, String, String), String> {
+    let t = spec.trim().trim_end_matches('/');
+    let (target, dir) = t.split_once(':').ok_or("SSH remote path must be user@host:/path")?;
+    let host = target.rsplit_once('@').map(|(_, h)| h).unwrap_or(target).trim();
+    if host.is_empty() || host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
+        return Err("Invalid SSH remote host".into());
+    }
+    let clean_dir = dir.trim();
+    if clean_dir.is_empty() || clean_dir.starts_with('-') || clean_dir.contains("..") || clean_dir.chars().any(|c| matches!(c, '\r' | '\n' | '\0' | '\'')) {
+        return Err("Invalid SSH remote directory".into());
+    }
+    Ok((target.to_string(), host.to_string(), clean_dir.to_string()))
+}
+
+pub fn parse_rclone_lsjson(raw: &[u8]) -> Vec<serde_json::Value> {
+    let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter(|v| v.get("IsDir").and_then(|x| x.as_bool()) != Some(true))
+        .filter_map(|v| {
+            let name = v.get("Name").and_then(|x| x.as_str())?.trim().to_string();
+            (!name.is_empty()).then(|| serde_json::json!({
+                "name": name,
+                "size_bytes": v.get("Size").and_then(|x| x.as_u64()).unwrap_or(0),
+                "modified": v.get("ModTime").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            }))
+        })
+        .collect()
+}
+
+pub async fn list_remote_backups() -> serde_json::Value {
+    let cfg = get_remote_backup_config();
+    match cfg.kind.as_str() {
+        "s3" => list_s3_backups().await,
+        "rclone" => {
+            let dest = cfg.bucket_or_path.trim().trim_end_matches('/');
+            if dest.is_empty() || dest.starts_with('-') {
+                return serde_json::json!({"installed": false, "configured": false, "kind": "rclone", "objects": [], "message": "Invalid rclone remote path"});
+            }
+            match tokio::process::Command::new("timeout").args(["-k", "2", "15", "rclone", "lsjson", "--files-only", dest]).output().await {
+                Ok(o) if o.status.success() => serde_json::json!({"installed": true, "configured": true, "kind": "rclone", "bucket": dest, "objects": parse_rclone_lsjson(&o.stdout), "message": "ok"}),
+                Ok(o) if o.status.code() == Some(127) => serde_json::json!({"installed": false, "configured": true, "kind": "rclone", "objects": [], "message": "rclone not installed on host"}),
+                Ok(o) => serde_json::json!({"installed": true, "configured": true, "kind": "rclone", "objects": [], "message": String::from_utf8_lossy(&o.stderr).trim().to_string()}),
+                Err(e) => serde_json::json!({"installed": false, "configured": true, "kind": "rclone", "objects": [], "message": format!("rclone failed: {e}")}),
+            }
+        }
+        "ssh" => {
+            let (target, host, dir) = match parse_ssh_remote_target(&cfg.bucket_or_path) {
+                Ok(v) => v,
+                Err(e) => return serde_json::json!({"installed": false, "configured": false, "kind": "ssh", "objects": [], "message": e}),
+            };
+            let cmd_str = format!("ls -1p -- '{dir}' 2>/dev/null | grep -v '/$'");
+            match tokio::process::Command::new("timeout")
+                .args(["-k", "2", "15", "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &target, &cmd_str])
+                .output()
+                .await
+            {
+                Ok(o) if o.status.success() => {
+                    let objs: Vec<serde_json::Value> = String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| serde_json::json!({"name": n, "size_bytes": 0, "modified": ""}))
+                        .collect();
+                    serde_json::json!({"installed": true, "configured": true, "kind": "ssh", "bucket": cfg.bucket_or_path.trim(), "objects": objs, "message": "ok"})
+                }
+                Ok(o) => serde_json::json!({"installed": true, "configured": true, "kind": "ssh", "objects": [], "message": String::from_utf8_lossy(&o.stderr).trim().to_string()}),
+                Err(e) => serde_json::json!({"installed": false, "configured": true, "kind": "ssh", "objects": [], "message": format!("ssh failed: {e}")}),
+            }
+        }
+        _ => serde_json::json!({"installed": false, "configured": false, "kind": cfg.kind, "objects": [], "message": "Configure S3, rclone, or SSH remote target first."}),
+    }
+}
+
+pub async fn pull_remote_backup(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let cfg = get_remote_backup_config();
+    match cfg.kind.as_str() {
+        "s3" => pull_s3_backup(storage, name).await,
+        "rclone" => {
+            let clean = sanitize_filename(name)?;
+            let dest = cfg.bucket_or_path.trim().trim_end_matches('/');
+            if dest.is_empty() || dest.starts_with('-') {
+                return Err("Invalid rclone remote path".into());
+            }
+            let dir = backups_dir_for(storage);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let dst = dir.join(&clean);
+            let tmp = dir.join(format!("{clean}.rcpart"));
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "300", "rclone", "copyto", &format!("{dest}/{clean}"), &tmp.to_string_lossy()])
+                .output()
+                .await
+                .map_err(|e| { let _ = fs::remove_file(&tmp); format!("rclone failed: {e}") })?;
+            if !out.status.success() {
+                let _ = fs::remove_file(&tmp);
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            fs::rename(&tmp, &dst).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
+            Ok(format!("Pulled {clean} via rclone"))
+        }
+        "ssh" => {
+            let clean = sanitize_filename(name)?;
+            let (target, host, dir_r) = parse_ssh_remote_target(&cfg.bucket_or_path)?;
+            let dir = backups_dir_for(storage);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let dst = dir.join(&clean);
+            let tmp = dir.join(format!("{clean}.sshpart"));
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "300", "scp", "-o", "BatchMode=yes", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("{target}:{dir_r}/{clean}"), &tmp.to_string_lossy()])
+                .output()
+                .await
+                .map_err(|e| { let _ = fs::remove_file(&tmp); format!("scp failed: {e}") })?;
+            if !out.status.success() {
+                let _ = fs::remove_file(&tmp);
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            fs::rename(&tmp, &dst).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
+            Ok(format!("Pulled {clean} via SSH"))
+        }
+        _ => Err("Configure S3, rclone, or SSH remote target first".into()),
+    }
+}
+
+pub async fn delete_remote_backup(name: &str) -> Result<String, String> {
+    let cfg = get_remote_backup_config();
+    match cfg.kind.as_str() {
+        "s3" => delete_s3_backup(name).await,
+        "rclone" => {
+            let clean = sanitize_filename(name)?;
+            let dest = cfg.bucket_or_path.trim().trim_end_matches('/');
+            if dest.is_empty() || dest.starts_with('-') {
+                return Err("Invalid rclone remote path".into());
+            }
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "30", "rclone", "deletefile", &format!("{dest}/{clean}")])
+                .output()
+                .await
+                .map_err(|e| format!("rclone failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Deleted {clean} via rclone"))
+        }
+        "ssh" => {
+            let clean = sanitize_filename(name)?;
+            let (target, host, dir_r) = parse_ssh_remote_target(&cfg.bucket_or_path)?;
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "30", "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &target, &format!("rm -f -- '{dir_r}/{clean}'")])
+                .output()
+                .await
+                .map_err(|e| format!("ssh failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Deleted {clean} via SSH"))
+        }
+        _ => Err("Configure S3, rclone, or SSH remote target first".into()),
+    }
+}
+
 pub async fn verify_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
     let clean = sanitize_filename(name)?;
     let path = backups_dir_for(storage).join(&clean);
@@ -3603,6 +3764,14 @@ malformed line\n";
         let (del0, kept0) = select_s3_prune_keys(&objs, 0);
         assert_eq!(kept0.len(), 1, "keep_last=0 clamps to 1");
         assert_eq!(del0.len(), 2);
+
+        let rj = br#"[{"Name":"a.vma.zst","Size":10,"ModTime":"2026-12-30T01:00:00Z","IsDir":false},{"Name":"sub","Size":0,"IsDir":true}]"#;
+        let parsed = parse_rclone_lsjson(rj);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["name"], "a.vma.zst");
+        assert!(parse_ssh_remote_target("root@192.168.1.5:/backups").is_ok());
+        assert!(parse_ssh_remote_target("-bad:/backups").is_err());
+        assert!(parse_ssh_remote_target("root@192.168.1.5:/../etc").is_err());
     }
 
     #[test]

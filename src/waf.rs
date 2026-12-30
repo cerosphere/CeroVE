@@ -21,7 +21,7 @@ const WAF_BAN_IPSET: &str = "waf_ban";
 const CERO_TLS_CERT: &str = "/etc/cero-ve/tls/cert.pem";
 const CERO_TLS_KEY: &str = "/etc/cero-ve/tls/key.pem";
 const MAX_HEAD_BYTES: usize = 32 * 1024;
-const INSPECT_BODY_BYTES: usize = 64 * 1024;
+const INSPECT_BODY_BYTES: usize = 256 * 1024;
 const MAX_ALLOWED_BODY_MB: u32 = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1638,15 +1638,50 @@ fn effective_tls_paths(cfg: &WafConfig) -> (String, String) {
     }
 }
 
+const WAF_HMAC_KEY_FILE: &str = "/etc/cero-ve/.waf-hmac.key";
+
+fn load_or_create_waf_hmac_raw() -> [u8; 32] {
+    if let Ok(raw) = fs::read_to_string(WAF_HMAC_KEY_FILE) {
+        let h = raw.trim();
+        if h.len() == 64 {
+            let mut out = [0u8; 32];
+            if (0..32).all(|i| {
+                u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+                    .map(|b| { out[i] = b; true })
+                    .unwrap_or(false)
+            }) {
+                return out;
+            }
+        }
+    }
+    let hex = crate::auth::random_hex(32);
+    let _ = fs::create_dir_all("/etc/cero-ve");
+    if crate::auth::write_secret_new_file(WAF_HMAC_KEY_FILE, hex.as_bytes()).is_err() {
+        if let Ok(raw) = fs::read_to_string(WAF_HMAC_KEY_FILE) {
+            let h = raw.trim();
+            if h.len() == 64 {
+                let mut out = [0u8; 32];
+                if (0..32).all(|i| {
+                    u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+                        .map(|b| { out[i] = b; true })
+                        .unwrap_or(false)
+                }) {
+                    return out;
+                }
+            }
+        }
+        eprintln!("cero-waf: using ephemeral HMAC challenge key (could not persist {WAF_HMAC_KEY_FILE})");
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    out
+}
+
 fn challenge_key() -> &'static ring::hmac::Key {
     static KEY: OnceLock<ring::hmac::Key> = OnceLock::new();
-    KEY.get_or_init(|| {
-        use ring::rand::SecureRandom;
-        let rng = ring::rand::SystemRandom::new();
-        let mut raw = [0u8; 32];
-        let _ = rng.fill(&mut raw);
-        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &raw)
-    })
+    KEY.get_or_init(|| ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &load_or_create_waf_hmac_raw()))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

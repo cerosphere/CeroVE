@@ -80,6 +80,8 @@ export const state = {
   haGroups: [],
   haAffinity: [],
   haWatchdog: { softdog_enabled: false, device_present: false },
+  stonithDevices: [],
+  qdeviceStatus: null,
   groups: [],
   mappings: [],
   sdnIpam: [],
@@ -1332,6 +1334,12 @@ const I18N_ID = {
   "Risk": "Risiko",
   "Trigger": "Pemicu",
   "Upstream": "Upstream",
+  "STONITH Fencing (IPMI / Redfish)": "Fencing STONITH (IPMI / Redfish)",
+  "Save STONITH": "Simpan STONITH",
+  "Corosync QDevice (Net Quorum Tiebreaker)": "QDevice Corosync (Penyeimbang Quorum)",
+  "Save QDevice": "Simpan QDevice",
+  "Remove QDevice": "Hapus QDevice",
+  "Fence Reset": "Reset Fence",
 };
 
 export function applyDomI18n(root = document) {

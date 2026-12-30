@@ -425,6 +425,40 @@ export async function handleDcClick(e, ctx) {
       } catch (err) { await uiAlert("Apply FRR Failed", err.message); await refreshAll(); }
       return true;
     }
+    if (e.target.id === "qdevice-del-btn") {
+      if (!(await uiConfirm("Remove QDevice", "Remove Corosync QDevice configuration?"))) return true;
+      try {
+        await api("/cluster/qdevice", "DELETE");
+        const qr = await api("/cluster/qdevice");
+        state.qdeviceStatus = qr.data || null;
+        flash("QDevice configuration removed.");
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const stFence = e.target.closest("[data-stonith-fence]");
+    if (stFence) {
+      const node = stFence.dataset.stonithFence;
+      const action = stFence.dataset.stonithAct || "status";
+      if (action !== "status" && !(await uiConfirm("Fence Node", `Send STONITH '${action}' to node '${node}'?`))) return true;
+      try {
+        const r = await api(`/cluster/stonith/${encodeURIComponent(node)}/fence`, "POST", { action });
+        flash(r.message || `STONITH ${action} sent to ${node}.`);
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const stDel = e.target.closest("[data-stonith-del]");
+    if (stDel) {
+      const node = stDel.dataset.stonithDel;
+      if (!(await uiConfirm("Delete STONITH Device", `Delete STONITH config for '${node}'?`))) return true;
+      try {
+        const r = await api(`/cluster/stonith/${encodeURIComponent(node)}`, "DELETE");
+        state.stonithDevices = r.data || [];
+        flash(`STONITH device '${node}' deleted.`);
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (e.target.id === "pbs-list-btn") {
       try {
         const r = await api("/backups/pbs-snapshots");
@@ -646,6 +680,41 @@ export async function handleDcSubmit(e, formId, ctx) {
         state.haWatchdog = { ...(res.data || {}), device_present: state.haWatchdog?.device_present || false };
         flash("HA watchdog configuration updated.");
         await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (formId === "stonith-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api("/cluster/stonith", "POST", {
+          node: String(fd.get("node") || "").trim(),
+          kind: String(fd.get("kind") || "ipmi"),
+          host: String(fd.get("host") || "").trim(),
+          username: String(fd.get("username") || "").trim(),
+          password: String(fd.get("password") || ""),
+          tls_verify: fd.get("tls_verify") === "1",
+          enabled: fd.get("enabled") === "1",
+        });
+        state.stonithDevices = res.data || [];
+        flash("STONITH device saved.");
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (formId === "qdevice-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/cluster/qdevice", "POST", {
+          host: String(fd.get("host") || "").trim(),
+          port: Number(fd.get("port") || 5403),
+          algorithm: String(fd.get("algorithm") || "ffsplit"),
+        });
+        const qr = await api("/cluster/qdevice");
+        state.qdeviceStatus = qr.data || null;
+        flash("Corosync QDevice configuration saved.");
+        renderMain();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }

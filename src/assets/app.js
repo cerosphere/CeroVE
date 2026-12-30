@@ -263,6 +263,8 @@ function collectLazyFetches(sc, tb) {
       lazy.push(api("/ha/affinity").then((r) => { state.haAffinity = r.data || []; }).catch(() => {}));
       lazy.push(api("/ha/maintenance").then((r) => { state.haMaintenance = r.data || { maintenance_nodes: [] }; }).catch(() => {}));
       lazy.push(api("/ha/watchdog").then((r) => { state.haWatchdog = { ...(r.data || {}), device_present: Boolean(r.device_present) }; }).catch(() => {}));
+      lazy.push(api("/cluster/stonith").then((r) => { state.stonithDevices = r.data || []; }).catch(() => {}));
+      lazy.push(api("/cluster/qdevice").then((r) => { state.qdeviceStatus = r.data || null; }).catch(() => {}));
     }
     if ((sc === "datacenter" || sc === "node") && tb === "firewall") {
       lazy.push(api("/firewall").then((r) => { state.firewall = r.data || []; }).catch(() => {}));

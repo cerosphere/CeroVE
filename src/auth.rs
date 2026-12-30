@@ -498,6 +498,70 @@ pub fn validate_realm_endpoint(kind: &str, raw: &str) -> Result<String, String> 
     Ok(ep.to_string())
 }
 
+/// Verifies a JWT signature (`RS256` or `ES256`) against a JWKS JSON document. Rejects `alg: none` and HS* confusion.
+pub fn verify_jwt_with_jwks(id_token: &str, jwks: &serde_json::Value) -> Result<(), String> {
+    let mut parts = id_token.split('.');
+    let h_b64 = parts.next().ok_or("Malformed JWT")?;
+    let p_b64 = parts.next().ok_or("Malformed JWT")?;
+    let s_b64 = parts.next().ok_or("Malformed JWT signature")?;
+    if parts.next().is_some() {
+        return Err("Malformed JWT segment count".into());
+    }
+    let header_bytes = base64url_decode(h_b64).map_err(|_| "Invalid JWT header encoding")?;
+    let header: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|_| "Invalid JWT header JSON")?;
+    let alg = header.get("alg").and_then(|v| v.as_str()).unwrap_or("");
+    let kid = header.get("kid").and_then(|v| v.as_str());
+    if !matches!(alg, "RS256" | "ES256") {
+        return Err(format!("Unsupported OIDC JWT alg '{alg}' (expected RS256 or ES256)"));
+    }
+    let sig = base64url_decode(s_b64).map_err(|_| "Invalid JWT signature encoding")?;
+    let signed_msg = format!("{h_b64}.{p_b64}");
+    let keys = jwks.get("keys").and_then(|v| v.as_array()).ok_or("JWKS missing keys array")?;
+    let want_kty = if alg == "RS256" { "RSA" } else { "EC" };
+    let candidates: Vec<&serde_json::Value> = keys
+        .iter()
+        .filter(|k| {
+            k.get("kty").and_then(|v| v.as_str()) == Some(want_kty)
+                && match kid {
+                    Some(id) => k.get("kid").and_then(|v| v.as_str()) == Some(id),
+                    None => true,
+                }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err("No matching JWK found for OIDC id_token".into());
+    }
+    for jwk in candidates {
+        let ok = if alg == "RS256" {
+            let (Some(n_s), Some(e_s)) = (jwk.get("n").and_then(|v| v.as_str()), jwk.get("e").and_then(|v| v.as_str())) else { continue };
+            let (Ok(n), Ok(e)) = (base64url_decode(n_s), base64url_decode(e_s)) else { continue };
+            ring::signature::RsaPublicKeyComponents { n, e }
+                .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signed_msg.as_bytes(), &sig)
+                .is_ok()
+        } else {
+            if jwk.get("crv").and_then(|v| v.as_str()) != Some("P-256") {
+                continue;
+            }
+            let (Some(x_s), Some(y_s)) = (jwk.get("x").and_then(|v| v.as_str()), jwk.get("y").and_then(|v| v.as_str())) else { continue };
+            let (Ok(x), Ok(y)) = (base64url_decode(x_s), base64url_decode(y_s)) else { continue };
+            if x.len() != 32 || y.len() != 32 {
+                continue;
+            }
+            let mut sec1 = Vec::with_capacity(65);
+            sec1.push(0x04);
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, sec1)
+                .verify(signed_msg.as_bytes(), &sig)
+                .is_ok()
+        };
+        if ok {
+            return Ok(());
+        }
+    }
+    Err("OIDC id_token signature verification failed".into())
+}
+
 pub fn validate_oidc_id_claims(
     id_tok: &str,
     expected_issuer: &str,
@@ -1650,6 +1714,27 @@ impl AuthStore {
             .unwrap_or(0);
         match tok_json.get("id_token").and_then(|v| v.as_str()) {
             Some(id_tok) => {
+                let jwks_uri = doc
+                    .get("jwks_uri")
+                    .and_then(|v| v.as_str())
+                    .filter(|u| valid_oidc_http_url(u) && (!realm.tls_verify || u.starts_with("https://")))
+                    .ok_or("Missing or invalid jwks_uri for OIDC signature verification")?;
+                let mut jwks_cmd = tokio::process::Command::new("curl");
+                jwks_cmd.args(["-sf", "--proto", "=https,http", "--max-time", "5"]);
+                if !realm.ca_cert_path.trim().is_empty() {
+                    jwks_cmd.args(["--cacert", realm.ca_cert_path.trim()]);
+                }
+                let jwks_out = jwks_cmd
+                    .args(["--", jwks_uri])
+                    .output()
+                    .await
+                    .map_err(|e| format!("OIDC JWKS fetch failed: {e}"))?;
+                if !jwks_out.status.success() {
+                    return Err("Failed fetching OIDC JWKS".into());
+                }
+                let jwks: serde_json::Value = serde_json::from_slice(&jwks_out.stdout)
+                    .map_err(|_| "Invalid OIDC JWKS JSON".to_string())?;
+                verify_jwt_with_jwks(id_tok, &jwks)?;
                 validate_oidc_id_claims(id_tok, &issuer, &realm.base_dn_or_client, &pending.nonce, now_s)?;
             }
             None if !pending.nonce.is_empty() => {
@@ -2549,6 +2634,40 @@ mod tests {
         assert!(validate_oidc_id_claims(&tok, "https://idp.example.com", "other", "n1", 1900000000).is_err());
         assert!(validate_oidc_id_claims(&tok, "https://idp.example.com", "cero-ui", "bad", 1900000000).is_err());
         assert!(validate_oidc_id_claims(&tok, "https://idp.example.com", "cero-ui", "n1", 2000000100).is_err());
+    }
+
+    #[test]
+    fn verifies_oidc_jwt_es256_jwks() {
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pub_b = kp.public_key().as_ref();
+        assert_eq!(pub_b.len(), 65);
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "EC",
+                "crv": "P-256",
+                "kid": "k1",
+                "x": base64url_nopad(&pub_b[1..33]),
+                "y": base64url_nopad(&pub_b[33..65]),
+            }]
+        });
+        let h = base64url_nopad(br#"{"alg":"ES256","kid":"k1"}"#);
+        let p = base64url_nopad(br#"{"iss":"https://idp.example.com","aud":"cero-ui","exp":1999999999}"#);
+        let msg = format!("{h}.{p}");
+        let sig = kp.sign(&rng, msg.as_bytes()).unwrap();
+        let jwt = format!("{msg}.{}", base64url_nopad(sig.as_ref()));
+        assert!(verify_jwt_with_jwks(&jwt, &jwks).is_ok());
+
+        let tampered = format!("{h}.{}.{}", base64url_nopad(br#"{"iss":"https://evil.example.com"}"#), base64url_nopad(sig.as_ref()));
+        assert!(verify_jwt_with_jwks(&tampered, &jwks).is_err());
+
+        let none_jwt = format!("{}.{}.", base64url_nopad(br#"{"alg":"none"}"#), p);
+        assert!(verify_jwt_with_jwks(&none_jwt, &jwks).is_err());
+
+        let wrong_kid = serde_json::json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "other", "x": base64url_nopad(&pub_b[1..33]), "y": base64url_nopad(&pub_b[33..65])}]});
+        assert!(verify_jwt_with_jwks(&jwt, &wrong_kid).is_err());
     }
 
     #[test]

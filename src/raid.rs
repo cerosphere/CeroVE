@@ -462,7 +462,7 @@ pub fn scan_and_import_raid() -> Result<String, String> {
             notes.push("mdadm scan ok");
         }
     }
-    if let Ok(o) = Command::new("zpool").args(["import", "-a", "-f"]).output() {
+    if let Ok(o) = Command::new("zpool").args(["import", "-a"]).output() {
         if o.status.success() {
             notes.push("zpool import ok");
         }

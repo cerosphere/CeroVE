@@ -259,6 +259,31 @@ export function renderDatacenterView(t, host, toolbar) {
             <label class="check-row" style="margin:0;"><input type="checkbox" name="softdog_enabled" value="1" ${state.haWatchdog?.softdog_enabled ? "checked" : ""} /> Enable Linux softdog fencing on quorum loss (30s timeout)</label>
             <button type="submit" class="btn-secondary btn-sm">Save Watchdog</button>
           </form>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>STONITH Fencing (IPMI / Redfish)</h2></div>
+          <form id="stonith-form" class="field-row" style="align-items:end;margin-bottom:10px;">
+            <div class="field-group" style="margin:0;"><label>Node</label><input name="node" required placeholder="cero-lab2" /></div>
+            <div class="field-group" style="margin:0;"><label>Kind</label><select name="kind"><option value="ipmi">IPMI</option><option value="redfish">Redfish</option></select></div>
+            <div class="field-group" style="margin:0;flex:1;"><label>BMC Host / URL</label><input name="host" required placeholder="192.168.10.22 or https://bmc.local" /></div>
+            <div class="field-group" style="margin:0;"><label>Username</label><input name="username" placeholder="admin" /></div>
+            <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" placeholder="Optional" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="tls_verify" value="1" checked /> Verify TLS</label>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" checked /> Enabled</label>
+            <button type="submit" class="btn-secondary btn-sm">Save STONITH</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Node</th><th>Kind</th><th>Host</th><th>User</th><th>Enabled</th><th>Action</th></tr></thead>
+          <tbody>${(state.stonithDevices || []).map((d) => `<tr><td><strong>${esc(d.node)}</strong></td><td><code>${esc(d.kind)}</code></td><td><code>${esc(d.host)}</code></td><td>${esc(d.username || "-")}</td><td>${d.enabled ? "yes" : "no"}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-stonith-fence="${esc(d.node)}" data-stonith-act="status">Status</button><button type="button" class="btn-secondary btn-xs" data-stonith-fence="${esc(d.node)}" data-stonith-act="reset">Fence Reset</button><button type="button" class="btn-danger btn-xs" data-stonith-del="${esc(d.node)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="6">No STONITH devices configured.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Corosync QDevice (Net Quorum Tiebreaker)</h2><span class="status-tag status-${state.qdeviceStatus?.active ? "running" : "stopped"}">${state.qdeviceStatus?.installed ? (state.qdeviceStatus.active ? "Active" : "Installed") : "Not installed"}</span></div>
+          <form id="qdevice-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;flex:1;"><label>QNetd Host</label><input name="host" value="${esc(state.qdeviceStatus?.config?.host || "")}" placeholder="192.168.56.99" required /></div>
+            <div class="field-group" style="margin:0;"><label>Port</label><input class="in-num" name="port" type="number" min="1" max="65535" value="${esc(state.qdeviceStatus?.config?.port || 5403)}" /></div>
+            <div class="field-group" style="margin:0;"><label>Algorithm</label><select name="algorithm"><option value="ffsplit" ${(state.qdeviceStatus?.config?.algorithm || "ffsplit") === "ffsplit" ? "selected" : ""}>ffsplit</option><option value="lms" ${state.qdeviceStatus?.config?.algorithm === "lms" ? "selected" : ""}>lms</option></select></div>
+            <button type="submit" class="btn-secondary btn-sm">Save QDevice</button>
+            ${state.qdeviceStatus?.config ? `<button type="button" class="btn-danger btn-sm" id="qdevice-del-btn">Remove QDevice</button>` : ""}
+          </form>
         </section>`;
     } else if (state.tab === "firewall") {
       const fsub = state.fwSubTab || "rules";
