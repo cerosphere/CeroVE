@@ -205,6 +205,18 @@ jobs:
           name: cero-ve-native-artifacts
           path: build
 
+      - name: Preserve previous .deb versions from gh-pages (up to 5 total)
+        shell: bash
+        run: |
+          if git fetch --depth=1 origin gh-pages 2>/dev/null; then
+            mkdir -p prev-apt
+            git archive origin/gh-pages apt 2>/dev/null | tar -x -C prev-apt || true
+            ls -1t prev-apt/apt/cero-ve-native_*_amd64.deb 2>/dev/null | head -n 4 | while read -r deb; do
+              cp -n "$deb" build/ || true
+            done
+            rm -rf prev-apt
+          fi
+
       - name: Build Debian APT repository index (GPG-signed when APT_GPG_PRIVATE_KEY secret is set)
         shell: bash
         env:

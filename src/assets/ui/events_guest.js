@@ -501,6 +501,9 @@ export async function handleGuestClick(e, ctx) {
       if ($("#mgm-source")) $("#mgm-source").value = id;
       if ($("#mgm-source-node")) $("#mgm-source-node").value = srcNode === localHost ? "" : srcNode;
       if ($("#mgm-online")) $("#mgm-online").checked = vmMig.dataset.vmOnline === "1";
+      if ($("#mgm-criu-wrap")) $("#mgm-criu-wrap").hidden = true;
+      if ($("#mgm-live")) $("#mgm-live").checked = false;
+      if ($("#mgm-criu-out")) $("#mgm-criu-out").textContent = "";
       const allNodes = [{ name: localHost, online: true }, ...(state.clusterPeers || [])].filter((p) => p.name !== srcNode);
       if ($("#mgm-target")) {
         $("#mgm-target").innerHTML = allNodes.length
@@ -620,6 +623,9 @@ export async function handleGuestClick(e, ctx) {
       if ($("#mgm-source")) $("#mgm-source").value = cname;
       if ($("#mgm-source-node")) $("#mgm-source-node").value = srcNode === localHost ? "" : srcNode;
       if ($("#mgm-online")) $("#mgm-online").checked = true;
+      if ($("#mgm-criu-wrap")) $("#mgm-criu-wrap").hidden = false;
+      if ($("#mgm-live")) $("#mgm-live").checked = false;
+      if ($("#mgm-criu-out")) $("#mgm-criu-out").textContent = "";
       const allNodes = [{ name: localHost, online: true }, ...(state.clusterPeers || [])].filter((p) => p.name !== srcNode);
       if ($("#mgm-target")) {
         $("#mgm-target").innerHTML = allNodes.length
@@ -628,6 +634,19 @@ export async function handleGuestClick(e, ctx) {
       }
       updateMigrateSpaceWarn();
       $("#migrate-modal")?.showModal();
+      return true;
+    }
+    if (e.target.id === "mgm-criu-btn") {
+      const cname = $("#mgm-source")?.value || "";
+      const out = $("#mgm-criu-out");
+      if (out) out.textContent = "Checking CRIU...";
+      try {
+        const r = await api(`/containers/${encodeURIComponent(cname)}/criu-check`);
+        const d = r.data || {};
+        if (out) out.textContent = d.ready ? "CRIU ready for live migration." : `Not ready: ${(d.blockers || [d.error || "missing CRIU"]).join("; ")}`;
+      } catch (err) {
+        if (out) out.textContent = `Check failed: ${err.message}`;
+      }
       return true;
     }
     const bakVerify = e.target.closest("[data-bak-verify]");
@@ -1181,12 +1200,14 @@ export async function handleGuestSubmit(e, formId, ctx) {
       const target = String(fd.get("target_node") || "").trim();
       if (!target) { await uiAlert("Target Required", "Select or add a target cluster peer node first."); return true; }
       const online = fd.get("online") === "1";
+      const live = kind === "ct" && fd.get("live") === "1";
+      const payload = live ? { target_node: target, online, live: true } : { target_node: target, online };
       try {
         const path = kind === "vm" ? `/vms/${src}/migrate` : `/containers/${encodeURIComponent(src)}/migrate`;
         flash(`Migrating ${kind.toUpperCase()} ${src}${srcNode ? ` (${srcNode} -> ${target})` : ` -> ${target}`}...`);
         const res = srcNode && srcNode !== localHost
-          ? await api("/cluster/proxy", "POST", { node: srcNode, method: "POST", path: `/api/v1${path}`, body: { target_node: target, online } })
-          : await api(path, "POST", { target_node: target, online });
+          ? await api("/cluster/proxy", "POST", { node: srcNode, method: "POST", path: `/api/v1${path}`, body: payload })
+          : await api(path, "POST", payload);
         $("#migrate-modal")?.close();
         flash(res.message || "Migration initiated.");
         await refreshAll();

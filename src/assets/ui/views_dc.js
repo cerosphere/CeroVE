@@ -198,6 +198,23 @@ export function renderDatacenterView(t, host, toolbar) {
                    <button type="submit" class="btn-primary">Join Cluster</button>
                  </form>`
           }
+        </section>
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Distributed Config Store (CRDT / pmxcfs-lite)</h2>
+            <div class="action-row">
+              <button type="button" class="btn-secondary btn-sm" id="kv-refresh-btn">Refresh KV</button>
+              <button type="button" class="btn-secondary btn-sm" id="kv-sync-btn">Sync Peers</button>
+              <button type="button" class="btn-primary btn-sm" data-quick-modal="kv-put-modal" data-modal-title="Set Cluster KV">Set Key</button>
+            </div>
+          </div>
+          <template data-modal-tpl="kv-put-modal"><form id="kv-put-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Key</label><input name="key" required placeholder="datacenter/banner" /></div>
+            <div class="field-group" style="margin:0;"><label>Value (JSON or text)</label><input name="value" required placeholder='{"enabled":true}' /></div>
+            <button type="submit" class="btn-primary">Save</button>
+          </form></template>
+          <div class="table-wrap"><table><thead><tr><th>Key</th><th>Value</th><th>Lamport TS</th><th>Origin</th><th>Action</th></tr></thead>
+          <tbody>${state.clusterKv === null ? `<tr><td colspan="5">Click 'Refresh KV' to load replicated cluster entries.</td></tr>` : (state.clusterKv.length ? state.clusterKv.map((e) => `<tr><td><code>${esc(e.key)}</code></td><td><code>${esc(typeof e.value === "string" ? e.value : JSON.stringify(e.value))}</code></td><td>${esc(e.lamport_ts)}</td><td>${esc(e.origin_node || "-")}</td><td><button type="button" class="btn-danger btn-xs" data-kv-del="${esc(e.key)}">Delete</button></td></tr>`).join("") : `<tr><td colspan="5">No cluster KV entries stored.</td></tr>`)}</tbody></table></div>
         </section>`;
     } else if (state.tab === "ha") {
       const maintSet = new Set(state.haMaintenance?.maintenance_nodes || []);
@@ -492,6 +509,22 @@ export function renderDatacenterView(t, host, toolbar) {
               <div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead>
               <tbody>${objs.map((o) => `<tr><td><code>${esc(o.name)}</code></td><td>${o.size_bytes ? formatBytes(o.size_bytes) : "-"}</td><td>${esc(o.modified || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-s3-pull="${esc(o.name)}">Pull</button><button type="button" class="btn-danger btn-xs" data-s3-del="${esc(o.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="4">No remote objects found.</td></tr>`}</tbody></table></div>`;
           })()}
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Chunked Deduplication Store (SHA-256)</h2>
+            <div class="action-row">
+              <button type="button" class="btn-secondary btn-sm" id="dedup-refresh-btn">Load Snapshots</button>
+              <button type="button" class="btn-secondary btn-sm" id="dedup-gc-btn">Run GC</button>
+              <button type="button" class="btn-primary btn-sm" data-quick-modal="dedup-add-modal" data-modal-title="Deduplicate Backup File">Add Snapshot</button>
+            </div>
+          </div>
+          <template data-modal-tpl="dedup-add-modal"><form id="dedup-add-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;"><label>Snapshot ID</label><input name="snap_id" required placeholder="vm100-daily" /></div>
+            <div class="field-group" style="margin:0;"><label>Source File (under /var/lib/cero-ve/backups or images)</label><input name="source_file" required placeholder="/var/lib/cero-ve/backups/vzdump-qemu-100.vma" /></div>
+            <button type="submit" class="btn-primary">Store</button>
+          </form></template>
+          <div class="table-wrap"><table><thead><tr><th>Snap ID</th><th>Source</th><th>Total</th><th>Unique New</th><th>Saved</th><th>Chunks</th><th>Actions</th></tr></thead>
+          <tbody>${state.dedupList === null ? `<tr><td colspan="7">Click 'Load Snapshots' to inspect dedup manifests.</td></tr>` : (state.dedupList.length ? state.dedupList.map((m) => `<tr><td><strong><code>${esc(m.id)}</code></strong></td><td><code>${esc(m.source_name || "-")}</code></td><td>${formatBytes(m.total_bytes || 0)}</td><td>${formatBytes(m.unique_new_bytes || 0)}</td><td>${Number(m.dedup_ratio_pct || 0).toFixed(1)}%</td><td>${Array.isArray(m.chunks) ? m.chunks.length : 0}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-dedup-restore="${esc(m.id)}">Restore</button><button type="button" class="btn-danger btn-xs" data-dedup-del="${esc(m.id)}">Delete</button></div></td></tr>`).join("") : `<tr><td colspan="7">No deduplicated snapshots yet.</td></tr>`)}</tbody></table></div>
         </section>`;
     } else if (state.tab === "replication") {
       html = `
@@ -535,11 +568,17 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group" style="margin:0;"><label>DHCP Range (Simple)</label><input name="dhcp_range" placeholder="10.99.0.50,10.99.0.200" /></div>
             <div class="field-group" style="margin:0;"><label>BGP ASN (meta)</label><input name="bgp_asn" type="number" min="0" max="4294967295" placeholder="65000" /></div>
             <div class="field-group" style="margin:0;"><label>EVPN Peers (meta)</label><input name="evpn_peers" placeholder="10.0.0.2,10.0.0.3" /></div>
+            <div class="field-group" style="margin:0;"><label>VRF (EVPN)</label><input name="vrf" placeholder="vrf-prod" /></div>
+            <div class="field-group" style="margin:0;"><label>L3VNI (EVPN)</label><input name="l3vni" type="number" min="0" max="16777215" placeholder="104000" /></div>
+            <div class="field-group" style="margin:0;"><label>Anycast GW CIDR</label><input name="anycast_gw" placeholder="10.99.0.1/24" /></div>
+            <div class="field-group" style="margin:0;"><label>eBGP ASN</label><input name="ebgp_asn" type="number" min="0" max="4294967295" placeholder="65100" /></div>
+            <div class="field-group" style="margin:0;"><label>eBGP Peers</label><input name="ebgp_peers" placeholder="192.0.2.1:65101" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="bfd" value="1" /> BFD</label>
             <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="snat" value="1" checked /> SNAT</label>
             <button type="submit" class="btn-primary">Add VNet</button>
           </form></template>
           <div class="table-wrap"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>Peers / Dev</th><th>CIDR / DHCP</th><th>Action</th></tr></thead>
-          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}${v.bgp_asn ? ` · ASN:${v.bgp_asn}` : ""}${v.evpn_peers ? ` · EVPN:${esc(v.evpn_peers)}` : ""}</code></td><td><code>${esc(v.cidr || "-")}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-goto-fw-vnet="${esc(v.name)}">VNet Firewall</button><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
+          <tbody>${state.sdn.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${v.zone_kind === "qinq" ? `S:${v.s_vlan}/C:${v.vni}` : v.vni}</code></td><td><code>${esc(v.peers || "-")}${v.bgp_asn ? ` · ASN:${v.bgp_asn}` : ""}${v.evpn_peers ? ` · EVPN:${esc(v.evpn_peers)}` : ""}${v.vrf ? ` · VRF:${esc(v.vrf)}` : ""}${v.l3vni ? ` · L3VNI:${esc(v.l3vni)}` : ""}${v.bfd ? " [BFD]" : ""}</code></td><td><code>${esc(v.cidr || "-")}${v.anycast_gw ? ` (AGW ${esc(v.anycast_gw)})` : ""}${v.dhcp_range ? ` (DHCP ${esc(v.dhcp_range)})` : ""}${v.snat ? " [SNAT]" : ""}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-goto-fw-vnet="${esc(v.name)}">VNet Firewall</button><button type="button" class="btn-danger btn-xs" data-sdn-del="${esc(v.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="6">No SDN VNets configured.</td></tr>`}</tbody></table></div>
         </section>` : ""}
         ${ssub === "ipam" ? `<section class="panel">
           <div class="panel-head"><h2>SDN IPAM (Live DHCP Leases &amp; Guest IP Allocations)</h2><div class="action-row">${state.sdn.filter((v) => v.cidr).map((v) => `<button type="button" class="btn-secondary btn-xs" data-sdn-alloc="${esc(v.name)}">Alloc Next IP (${esc(v.name)})</button>`).join("")}<button type="button" class="btn-primary btn-sm" id="apply-sdn-btn">Apply SDN</button></div></div>
@@ -548,7 +587,7 @@ export function renderDatacenterView(t, host, toolbar) {
         </section>` : ""}
         ${ssub === "frr" ? (() => {
           const frr = state.frrConfig;
-          const bgpVnets = state.sdn.filter((v) => v.bgp_asn || v.evpn_peers);
+          const bgpVnets = state.sdn.filter((v) => v.bgp_asn || v.evpn_peers || v.vrf || v.l3vni || v.ebgp_asn);
           return `<section class="panel">
             <div class="panel-head"><h2>FRR / BGP / EVPN Controllers</h2>
               <div class="action-row">
@@ -558,8 +597,8 @@ export function renderDatacenterView(t, host, toolbar) {
                 <button type="button" class="btn-primary btn-sm" id="frr-apply-btn">Apply FRR</button>
               </div>
             </div>
-            <div class="table-wrap" style="margin-bottom:10px;"><table><thead><tr><th>VNet</th><th>Zone Type</th><th>VNI / Tag</th><th>BGP ASN</th><th>EVPN Peers</th></tr></thead>
-            <tbody>${bgpVnets.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.zone_kind || v.zone)}</code></td><td><code>${esc(v.vni)}</code></td><td><code>${esc(v.bgp_asn || "-")}</code></td><td><code>${esc(v.evpn_peers || "-")}</code></td></tr>`).join("") || `<tr><td colspan="5">No VNets with BGP ASN or EVPN peers configured. Add them under VNets &amp; Subnets.</td></tr>`}</tbody></table></div>
+            <div class="table-wrap" style="margin-bottom:10px;"><table><thead><tr><th>VNet</th><th>VNI / L3VNI</th><th>VRF / Anycast GW</th><th>BGP / eBGP</th><th>EVPN Peers / BFD</th></tr></thead>
+            <tbody>${bgpVnets.map((v) => `<tr><td><strong>${esc(v.name)}</strong></td><td><code>${esc(v.vni)}${v.l3vni ? ` / ${esc(v.l3vni)}` : ""}</code></td><td><code>${esc(v.vrf || "-")}${v.anycast_gw ? ` (${esc(v.anycast_gw)})` : ""}</code></td><td><code>${esc(v.bgp_asn || "-")}${v.ebgp_asn ? ` / eBGP:${esc(v.ebgp_asn)} (${esc(v.ebgp_peers || "-")})` : ""}</code></td><td><code>${esc(v.evpn_peers || "-")}${v.bfd ? " [BFD]" : ""}</code></td></tr>`).join("") || `<tr><td colspan="5">No VNets with BGP ASN, VRF, L3VNI, or EVPN peers configured. Add them under VNets &amp; Subnets.</td></tr>`}</tbody></table></div>
             <div class="shell-box" data-scroll-key="sdn-frr" style="height:220px;">${esc(frr ? (`Path: ${frr.path || "/etc/cero-ve/frr.conf"} | bgpd: ${frr.bgpd_enabled ? "yes" : "no"}\n\n` + (frr.config || "(No VNets with BGP ASN > 0 configured.)") + (frr.bgp_summary ? `\n\n=== show bgp l2vpn evpn summary ===\n${frr.bgp_summary}` : "")) : "Click 'Refresh' to render FRR configuration.")}</div>
           </section>`;
         })() : ""}`;

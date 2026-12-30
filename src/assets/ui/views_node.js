@@ -272,7 +272,7 @@ export function renderNodeView(t, host, toolbar) {
           <div class="table-wrap"><table><thead><tr><th>OSD</th><th>Name</th><th>Status</th><th>Device Class</th><th>Weight</th><th>Actions</th></tr></thead><tbody>${osds.map((o) => `<tr><td>${esc(o.id ?? "-")}</td><td><strong>${esc(o.name || "-")}</strong></td><td><span class="status-tag status-${o.status === "up" ? "running" : "stopped"}">${esc(o.status || "-")}</span></td><td><code>${esc(o.device_class || "-")}</code></td><td>${esc(o.crush_weight ?? "-")}</td><td>${o.id !== undefined ? `<div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ceph-osd-act="${esc(o.id)}|in">In</button><button type="button" class="btn-secondary btn-xs" data-ceph-osd-act="${esc(o.id)}|out">Out</button><button type="button" class="btn-secondary btn-xs" data-ceph-osd-act="${esc(o.id)}|reweight">Reweight</button><button type="button" class="btn-danger btn-xs" data-ceph-osd-act="${esc(o.id)}|destroy">Destroy</button></div>` : "-"}</td></tr>`).join("") || `<tr><td colspan="6">No Ceph OSDs reported.</td></tr>`}</tbody></table></div></section>` : ""}
         ${csub === "pools" ? `<section class="panel"><div class="panel-head"><h2>Ceph RBD Pools</h2>${c.installed ? `<button type="button" class="btn-primary btn-sm" data-quick-modal="ceph-pool-add" data-modal-title="Create Pool">Create Pool</button>` : ""}</div>
           ${c.installed ? `<template data-modal-tpl="ceph-pool-add"><form id="ceph-pool-form" class="field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Create RBD Pool</label><input name="name" required placeholder="ceph-vm" /></div><div class="field-group" style="margin:0;"><label>PG Num</label><input name="pg_num" type="number" min="8" max="512" value="32" /></div><button type="submit" class="btn-primary">Create Pool</button></form></template>` : `<p class="helper-text">Install Ceph in the Status tab to manage RBD pools.</p>`}
-          <div class="table-wrap"><table><thead><tr><th>Pool ID</th><th>Pool Name</th><th>Action</th></tr></thead><tbody>${pools.map((p) => `<tr><td>${esc(p.id)}</td><td><strong>${esc(p.name)}</strong></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ceph-pool-edit="${esc(p.name)}">Edit</button><button type="button" class="btn-danger btn-xs" data-ceph-pool-del="${esc(p.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="3">No Ceph pools yet.</td></tr>`}</tbody></table></div></section>` : ""}
+          <div class="table-wrap"><table><thead><tr><th>Pool ID</th><th>Pool Name</th><th>Action</th></tr></thead><tbody>${pools.map((p) => `<tr><td>${esc(p.id)}</td><td><strong>${esc(p.name)}</strong></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-ceph-pool-mirror="${esc(p.name)}">Mirror</button><button type="button" class="btn-secondary btn-xs" data-ceph-pool-edit="${esc(p.name)}">Edit</button><button type="button" class="btn-danger btn-xs" data-ceph-pool-del="${esc(p.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="3">No Ceph pools yet.</td></tr>`}</tbody></table></div></section>` : ""}
         ${csub === "cephfs" ? `<section class="panel"><div class="panel-head"><h2>CephFS / Metadata Servers (MDS)</h2>${c.installed ? `<button type="button" class="btn-primary btn-sm" data-quick-modal="ceph-fs-add" data-modal-title="Create CephFS">Create CephFS</button>` : ""}</div>
           ${c.installed ? `<template data-modal-tpl="ceph-fs-add"><form id="ceph-fs-form" class="field-row" style="align-items:end;"><div class="field-group" style="margin:0;"><label>Create CephFS (MDS + Shared Storage)</label><input name="name" required placeholder="cephfs" /></div><button type="submit" class="btn-primary">Create CephFS</button></form></template>` : `<p class="helper-text">Install Ceph in the Status tab to create CephFS.</p>`}
           <div class="shell-box" style="height:180px;">${esc(String(c.summary || "").split("\n").filter((ln) => /mds|fs:|cephfs/i.test(ln)).join("\n") || "No active CephFS / MDS entries reported.")}</div></section>` : ""}
@@ -351,6 +351,7 @@ export function renderNodeView(t, host, toolbar) {
           <button type="button" class="sub-tab ${sub === "physical" ? "active" : ""}" data-disk-sub="physical">Physical Disks &amp; Import</button>
           <button type="button" class="sub-tab ${sub === "raid" ? "active" : ""}" data-disk-sub="raid">RAID Arrays (mdadm / Btrfs / ZFS)</button>
           <button type="button" class="sub-tab ${sub === "mounted" ? "active" : ""}" data-disk-sub="mounted">Mounted Storage Pools</button>
+          <button type="button" class="sub-tab ${sub === "encrypt" ? "active" : ""}" data-disk-sub="encrypt">Encryption (LUKS2 / ZFS)</button>
         </div>
         ${state.openDrawer === "raid-create" ? `<form id="raid-create-form" class="drawer-form field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Array / Pool Name</label><input name="name" required placeholder="nas-raid1" /></div>
@@ -366,6 +367,37 @@ export function renderNodeView(t, host, toolbar) {
             : sub === "mounted"
             ? `<div class="table-wrap"><table><thead><tr><th>Pool ID</th><th>Type</th><th>Mountpoint</th><th>Content</th><th>Action</th></tr></thead>
                <tbody>${state.pools.map((p) => `<tr><td><strong>${esc(p.id)}</strong></td><td><code>${esc(p.kind)}</code></td><td><code>${esc(p.mountpoint)}</code></td><td>${esc(p.content)}</td><td><button type="button" class="btn-secondary btn-xs" data-quick-smb="${esc(p.id)}|${esc(p.mountpoint)}">Share via SMB</button></td></tr>`).join("")}</tbody></table></div>`
+            : sub === "encrypt"
+            ? `<div style="display:grid;gap:14px;">
+                 <div>
+                   <div class="panel-head" style="padding:0 0 8px;"><h3>Encrypted ZFS Datasets (AES-256-GCM)</h3>
+                     <div class="action-row">
+                       <button type="button" class="btn-secondary btn-sm" id="zfs-enc-refresh-btn">Refresh</button>
+                       <button type="button" class="btn-primary btn-sm" data-quick-modal="zfs-enc-add" data-modal-title="Create Encrypted ZFS Dataset">Create Dataset</button>
+                     </div>
+                   </div>
+                   <template data-modal-tpl="zfs-enc-add"><form id="zfs-enc-form" class="field-row" style="align-items:end;">
+                     <div class="field-group" style="margin:0;"><label>Dataset</label><input name="dataset" required placeholder="rpool/secret" /></div>
+                     <div class="field-group" style="margin:0;"><label>Passphrase</label><input name="passphrase" type="password" required minlength="8" autocomplete="new-password" /></div>
+                     <div class="field-group" style="margin:0;"><label>Compression</label><select name="compression"><option value="lz4">lz4</option><option value="zstd">zstd</option><option value="off">off</option></select></div>
+                     <button type="submit" class="btn-primary">Create</button>
+                   </form></template>
+                   <div class="table-wrap"><table><thead><tr><th>Dataset</th><th>Encryption</th><th>Key Status</th><th>Mountpoint</th><th>Actions</th></tr></thead>
+                   <tbody>${state.zfsEncrypted === null ? `<tr><td colspan="5">Click 'Refresh' to load encrypted ZFS datasets.</td></tr>` : (state.zfsEncrypted.length ? state.zfsEncrypted.map((z) => `<tr><td><code>${esc(z.name)}</code></td><td><code>${esc(z.encryption)}</code></td><td><span class="status-tag status-${z.keystatus === "available" ? "running" : "stopped"}">${esc(z.keystatus)}</span></td><td><code>${esc(z.mountpoint || "-")}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-zfs-key="${esc(z.name)}|load">Load Key</button><button type="button" class="btn-danger btn-xs" data-zfs-key="${esc(z.name)}|unload">Unload Key</button></div></td></tr>`).join("") : `<tr><td colspan="5">No encrypted ZFS datasets found.</td></tr>`)}</tbody></table></div>
+                 </div>
+                 <div>
+                   <h3 style="margin:0 0 8px;">LUKS2 Volume Controls</h3>
+                   <form id="luks-form" class="field-row" style="align-items:end;flex-wrap:wrap;">
+                     <div class="field-group" style="margin:0;"><label>Device</label><input name="device" placeholder="/dev/sdb" /></div>
+                     <div class="field-group" style="margin:0;"><label>Mapper Name</label><input name="mapper" placeholder="cero-crypt" /></div>
+                     <div class="field-group" style="margin:0;"><label>Passphrase</label><input name="passphrase" type="password" autocomplete="new-password" placeholder="Required for format/open" /></div>
+                     <button type="button" class="btn-secondary btn-sm" id="luks-status-btn">Status</button>
+                     <button type="button" class="btn-primary btn-sm" id="luks-open-btn">Open</button>
+                     <button type="button" class="btn-secondary btn-sm" id="luks-close-btn">Close</button>
+                     <button type="button" class="btn-danger btn-sm" id="luks-format-btn">Format LUKS2</button>
+                   </form>
+                 </div>
+               </div>`
             : `<div class="table-wrap"><table><thead><tr><th>Device</th><th>Size</th><th>Type</th><th>Format</th><th>Mountpoint</th><th>Model</th><th>Actions</th></tr></thead>
                <tbody>${state.detailedDisks.map((d) => `<tr>
                  <td><code>${esc(d.path)}</code></td><td>${esc(d.size)}</td><td>${esc(d.disk_type)}</td><td><code>${esc(d.fstype)}</code></td><td><code>${esc(d.mountpoint)}</code></td><td>${esc(d.model)}</td>
