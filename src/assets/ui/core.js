@@ -72,6 +72,7 @@ export const state = {
   clusterPeers: [],
   cephPools: [],
   iscsi: [],
+  multipath: [],
   remoteBackup: {},
   secPolicy: { enforce_2fa: false },
   auditLog: [],
@@ -80,6 +81,8 @@ export const state = {
   haGroups: [],
   haAffinity: [],
   haWatchdog: { softdog_enabled: false, device_present: false },
+  stonithDevices: [],
+  qdeviceStatus: null,
   groups: [],
   mappings: [],
   sdnIpam: [],
@@ -115,6 +118,7 @@ export const state = {
   editingNet: null,
   editingPool: null,
   historyRange: "hour",
+  guestHistRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
   tplSearch: "",
@@ -167,6 +171,11 @@ export const state = {
   sdnSubTab: "zones",
   cephSubTab: "status",
   pbsSnapshots: null,
+  s3Objects: null,
+  s3Loading: false,
+  s3KeepLast: 5,
+  orphanVolumes: null,
+  orphanLoading: false,
   pbsFilterNs: "",
   pbsJobs: [],
   esxiSources: [],
@@ -1278,6 +1287,69 @@ const I18N_ID = {
   "ZFS Dataset": "Dataset ZFS",
   "ZFS Snapshots": "Snapshot ZFS",
   "Zone": "Zona",
+  "Attack Origin Map": "Peta Asal Serangan",
+  "Top Source IPs": "IP Sumber Teratas",
+  "Total Requests": "Total Permintaan",
+  "Blocked": "Diblokir",
+  "Logged (Dry-Run)": "Dicatat (Dry-Run)",
+  "Protected Sites": "Situs Terlindungi",
+  "Banned IPs": "IP Diblokir",
+  "Blocked Countries (ISO-2)": "Negara Diblokir (ISO-2)",
+  "Blocked Countries (ISO-2, comma)": "Negara Diblokir (ISO-2, koma)",
+  "WAF Engine Settings": "Pengaturan Engine WAF",
+  "Add Rule": "Tambah Aturan",
+  "Clear Logs": "Hapus Log",
+  "Save Settings": "Simpan Pengaturan",
+  "Release": "Lepas Blokir",
+  "Ban": "Blokir IP",
+  "Source IP": "IP Sumber",
+  "Attack Logs": "Log Serangan",
+  "Disable Engine": "Nonaktifkan Engine",
+  "Enable Engine": "Aktifkan Engine",
+  "Add Site": "Tambah Situs",
+  "Refresh": "Muat Ulang",
+  "IP / UA / URL": "IP / UA / URL",
+  "Engine Settings": "Pengaturan Engine",
+  "WAF Overview": "Ringkasan WAF",
+  "WAF Settings": "Pengaturan WAF",
+  "Top Attack Types": "Jenis Serangan Teratas",
+  "Top Target URIs": "URI Target Teratas",
+  "Action": "Aksi",
+  "S3 Object Browser & Prune": "Browser Objek S3 & Prune",
+  "Remote Backup Browser": "Browser Backup Remote",
+  "Load Objects": "Muat Objek",
+  "Keep last": "Simpan terakhir",
+  "Prune S3": "Prune S3",
+  "Load S3 Objects": "Muat Objek S3",
+  "Loading...": "Memuat...",
+  "Object": "Objek",
+  "Modified": "Diubah",
+  "Pull": "Tarik",
+  "24h Attack Activity (UTC)": "Aktivitas Serangan 24j (UTC)",
+  "Built-in L7 Rule Engines": "Engine Aturan L7 Bawaan",
+  "Country": "Negara",
+  "Domain": "Domain",
+  "Field": "Kolom",
+  "Hits": "Hit",
+  "IP": "IP",
+  "Pattern": "Pola",
+  "RPM": "RPM",
+  "Recent Events": "Kejadian Terbaru",
+  "Request": "Permintaan",
+  "Requests / Blocked": "Permintaan / Diblokir",
+  "Risk": "Risiko",
+  "Trigger": "Pemicu",
+  "Upstream": "Upstream",
+  "STONITH Fencing (IPMI / Redfish)": "Fencing STONITH (IPMI / Redfish)",
+  "Save STONITH": "Simpan STONITH",
+  "Corosync QDevice (Net Quorum Tiebreaker)": "QDevice Corosync (Penyeimbang Quorum)",
+  "Save QDevice": "Simpan QDevice",
+  "Remove QDevice": "Hapus QDevice",
+  "Fence Reset": "Reset Fence",
+  "Orphan Guest Volumes": "Volume Guest Orphan",
+  "Scan Orphans": "Pindai Orphan",
+  "Purge": "Hapus",
+  "Multipath Devices (dm-multipath)": "Perangkat Multipath (dm-multipath)",
 };
 
 export function applyDomI18n(root = document) {
@@ -1393,14 +1465,18 @@ export function enhanceDataTables(root) {
     });
 
     if (ths.length >= 4 && panel) {
-      let head = panel.querySelector(".panel-head");
+      const tblWrap = table.closest(".table-wrap");
+      const prevHead = tblWrap?.previousElementSibling?.classList?.contains("panel-head")
+        ? tblWrap.previousElementSibling
+        : null;
+      const head = prevHead || panel.querySelector(".panel-head");
       let actions = head?.querySelector(".action-row");
       if (head && !actions) {
         actions = document.createElement("div");
         actions.className = "action-row";
         head.appendChild(actions);
       }
-      const existingFilter = panel.querySelector(`[data-table-filter="${tbody.id}"], #dc-search-input, #task-filter-status, #pbs-ns-filter`);
+      const existingFilter = head?.querySelector(`[data-table-filter="${tbody.id}"], #dc-search-input, #task-filter-status, #pbs-ns-filter`);
       if (actions && !existingFilter) {
         const inp = document.createElement("input");
         inp.type = "search";
@@ -1410,7 +1486,7 @@ export function enhanceDataTables(root) {
         inp.setAttribute("aria-label", "Filter rows...");
         actions.prepend(inp);
       }
-      if (actions && !panel.querySelector(`.col-picker-menu[data-col-for="${tblKey}"]`)) {
+      if (actions && !head.querySelector(`.col-picker-menu[data-col-for="${tblKey}"]`)) {
         const hidden = state.hiddenCols?.[tblKey] || [];
         const det = document.createElement("details");
         det.className = "btn-menu col-picker-menu";
@@ -1542,8 +1618,16 @@ export const FW_MACROS = [
   ["SMTP", "SMTP (25,465,587)"],
 ];
 
-export function hydrateGuestRrd(targetHist, rows, cores) {
-  if (!Array.isArray(rows) || rows.length < 2 || targetHist.cpu.length >= 4) return;
+export function hydrateGuestRrd(targetHist, rows, cores, force = false) {
+  if (!Array.isArray(rows) || (!force && (rows.length < 2 || targetHist.cpu.length >= 4))) return;
+  if (rows.length < 2) {
+    targetHist.cpu = [];
+    targetHist.mem = [];
+    targetHist.net = [];
+    targetHist.io = [];
+    targetHist.cpuPct = 0;
+    return;
+  }
   const cpu = [], mem = [], net = [], io = [];
   const c = Math.max(1, cores || 1);
   for (let i = 1; i < rows.length; i += 1) {
@@ -1557,18 +1641,18 @@ export function hydrateGuestRrd(targetHist, rows, cores) {
     net.push(Number(((dNet / dt) / 1024).toFixed(1)));
     io.push(Number(((dIo / dt) / 1024).toFixed(1)));
   }
-  targetHist.cpu = cpu.slice(-40);
-  targetHist.mem = mem.slice(-40);
-  targetHist.net = net.slice(-40);
-  targetHist.io = io.slice(-40);
+  const cap = force ? 120 : 40;
+  targetHist.cpu = cpu.slice(-cap);
+  targetHist.mem = mem.slice(-cap);
+  targetHist.net = net.slice(-cap);
+  targetHist.io = io.slice(-cap);
   targetHist.cpuPct = targetHist.cpu[targetHist.cpu.length - 1] || 0;
 }
 
 export function computePruneSim(sim) {
   const real = (state.backups || []).filter((b) => !b.protected).map((b) => ({ name: b.name, ts: b.modified_at || Math.floor(Date.now() / 1000) }));
-  const now = Math.floor(Date.now() / 1000);
-  const items = real.length ? real : Array.from({ length: 14 }, (_, i) => ({ name: `sim-backup-day-${i}.tar.zst`, ts: now - i * 86400 }));
-  const sorted = [...items].sort((a, b) => b.ts - a.ts);
+  if (!real.length) return [];
+  const sorted = [...real].sort((a, b) => b.ts - a.ts);
   const keep = new Set();
   for (const b of sorted.slice(0, Math.max(0, sim.keep_last || 0))) keep.add(b.name);
   const days = new Set(), weeks = new Set(), months = new Set();
@@ -1697,17 +1781,17 @@ export function openCeroDialog({ title = "Confirm", message = "", mode = "confir
   });
 }
 
-export function uiAlert(message, title = "Notice") {
-  return openCeroDialog({ title, message: String(message ?? ""), mode: "alert" });
+export function uiAlert(title, message = "") {
+  return openCeroDialog({ title: String(title ?? "Notice"), message: String(message ?? ""), mode: "alert" });
 }
-export function uiConfirm(message, title = "Confirm Action") {
-  return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm" });
+export function uiConfirm(title, message = "") {
+  return openCeroDialog({ title: String(title ?? "Confirm Action"), message: String(message ?? ""), mode: "confirm" });
 }
 export function uiConfirmId(message, expectedId, title = "Confirm Destruction", actionLabel = "Remove") {
   return openCeroDialog({ title, message: String(message ?? ""), mode: "confirm-id", expectedId: String(expectedId ?? ""), actionLabel });
 }
-export function uiPrompt(message, defaultValue = "", title = "Input Required") {
-  return openCeroDialog({ title, message: String(message ?? ""), mode: "prompt", defaultValue });
+export function uiPrompt(title, message = "", defaultValue = "") {
+  return openCeroDialog({ title: String(title ?? "Input Required"), message: String(message ?? ""), mode: "prompt", defaultValue });
 }
 
 export function flash(msg, isErr = false) {

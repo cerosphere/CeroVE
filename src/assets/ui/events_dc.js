@@ -36,14 +36,20 @@ export async function handleDcClick(e, ctx) {
       return true;
     }
     if (e.target.id === "copy-join-info-btn" && state.cluster) {
-      const payload = JSON.stringify({
-        cluster_name: state.cluster.cluster_name,
-        endpoint: `${window.location.protocol}//${window.location.hostname}:${window.location.port || "8006"}`,
-        sha256: state.tlsCert?.sha256 || state.tlsCert?.fingerprint || "",
-        join_token: state.cluster.join_token || "",
-      });
-      navigator.clipboard?.writeText(payload).catch(() => {});
-      flash("Cluster Join Information copied.");
+      try {
+        const res = await api("/cluster/join-info", "POST", {});
+        const d = res?.data || {};
+        const payload = JSON.stringify({
+          cluster_name: d.cluster_name || state.cluster.cluster_name,
+          endpoint: `${window.location.protocol}//${window.location.hostname}:${window.location.port || "8006"}`,
+          sha256: state.tlsCert?.sha256 || state.tlsCert?.fingerprint || "",
+          join_token: d.join_token || "",
+        });
+        await navigator.clipboard?.writeText(payload);
+        flash("Cluster Join Information copied. Treat join_token as an admin secret.");
+      } catch (err) {
+        await uiAlert("Copy Join Info Failed", err.message || "Admin access required.");
+      }
       return true;
     }
     const tfaBtn = e.target.closest("[data-user-tfa]");
@@ -419,10 +425,113 @@ export async function handleDcClick(e, ctx) {
       } catch (err) { await uiAlert("Apply FRR Failed", err.message); await refreshAll(); }
       return true;
     }
+    if (e.target.id === "qdevice-del-btn") {
+      if (!(await uiConfirm("Remove QDevice", "Remove Corosync QDevice configuration?"))) return true;
+      try {
+        await api("/cluster/qdevice", "DELETE");
+        const qr = await api("/cluster/qdevice");
+        state.qdeviceStatus = qr.data || null;
+        flash("QDevice configuration removed.");
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const stFence = e.target.closest("[data-stonith-fence]");
+    if (stFence) {
+      const node = stFence.dataset.stonithFence;
+      const action = stFence.dataset.stonithAct || "status";
+      if (action !== "status" && !(await uiConfirm("Fence Node", `Send STONITH '${action}' to node '${node}'?`))) return true;
+      try {
+        const r = await api(`/cluster/stonith/${encodeURIComponent(node)}/fence`, "POST", { action });
+        flash(r.message || `STONITH ${action} sent to ${node}.`);
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const stDel = e.target.closest("[data-stonith-del]");
+    if (stDel) {
+      const node = stDel.dataset.stonithDel;
+      if (!(await uiConfirm("Delete STONITH Device", `Delete STONITH config for '${node}'?`))) return true;
+      try {
+        const r = await api(`/cluster/stonith/${encodeURIComponent(node)}`, "DELETE");
+        state.stonithDevices = r.data || [];
+        flash(`STONITH device '${node}' deleted.`);
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (e.target.id === "pbs-list-btn") {
       try {
         const r = await api("/backups/pbs-snapshots");
         state.pbsSnapshots = r.data || { installed: false, configured: false, snapshots: [] };
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (e.target.id === "orphan-scan-btn") {
+      state.orphanLoading = true; renderMain();
+      try {
+        const r = await api("/storage/orphans");
+        state.orphanVolumes = r.data || [];
+      } catch (err) { state.error = err.message; }
+      state.orphanLoading = false; renderMain();
+      return true;
+    }
+    const orphanPurge = e.target.closest("[data-orphan-purge]");
+    if (orphanPurge) {
+      const uri = orphanPurge.dataset.orphanPurge;
+      if (!(await uiConfirm("Purge Orphan Volume", `Permanently delete unreferenced volume '${uri}'?`))) return true;
+      try {
+        await api("/storage/orphans/purge", "POST", { uris: [uri] });
+        flash(`Purged orphan volume ${uri}.`);
+        const lr = await api("/storage/orphans");
+        state.orphanVolumes = lr.data || [];
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (e.target.id === "s3-list-btn") {
+      state.s3Loading = true; renderMain();
+      try {
+        const r = await api("/backups/remote-objects");
+        state.s3Objects = r.data || { installed: false, configured: false, objects: [] };
+      } catch (err) { state.error = err.message; }
+      state.s3Loading = false; renderMain();
+      return true;
+    }
+    if (e.target.id === "s3-prune-btn") {
+      const keepEl = document.getElementById("s3-keep-last");
+      const keepLast = Math.max(1, Number(keepEl?.value || state.s3KeepLast || 5) || 1);
+      state.s3KeepLast = keepLast;
+      if (!(await uiConfirm("Prune S3 Backups", `Delete older S3 objects and keep the newest ${keepLast}?`))) return true;
+      state.s3Loading = true; renderMain();
+      try {
+        const r = await api("/backups/s3-prune", "POST", { keep_last: keepLast });
+        flash(`S3 prune done: deleted ${(r.deleted || []).length}, kept ${(r.kept || []).length}.`);
+        const lr = await api("/backups/remote-objects");
+        state.s3Objects = lr.data || state.s3Objects;
+      } catch (err) { state.error = err.message; }
+      state.s3Loading = false; renderMain();
+      return true;
+    }
+    const s3Pull = e.target.closest("[data-s3-pull]");
+    if (s3Pull) {
+      const name = s3Pull.dataset.s3Pull;
+      try {
+        const r = await api("/backups/remote-pull", "POST", { name });
+        flash(r.message || `Pulled ${name} to local backup storage.`);
+        await refreshAll();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    const s3Del = e.target.closest("[data-s3-del]");
+    if (s3Del) {
+      const name = s3Del.dataset.s3Del;
+      if (!(await uiConfirm("Delete Remote Object", `Delete '${name}' from remote backup target?`))) return true;
+      try {
+        const r = await api(`/backups/remote-objects/${encodeURIComponent(name)}`, "DELETE");
+        flash(r.message || `Deleted ${name}.`);
+        const lr = await api("/backups/remote-objects");
+        state.s3Objects = lr.data || state.s3Objects;
         renderMain();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
@@ -520,7 +629,7 @@ export async function handleDcClick(e, ctx) {
       const vnet = sdnAlloc.dataset.sdnAlloc;
       try {
         const r = await api("/sdn/ipam/allocate", "POST", { vnet });
-        await uiAlert(`Next Free IP on '${vnet}': ${r.ip}`, "SDN IPAM Allocate");
+        await uiAlert("SDN IPAM Allocate", `Next Free IP on '${vnet}': ${r.ip}`);
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
@@ -571,7 +680,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash("Cluster created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "join-node-form") {
       e.preventDefault();
@@ -585,7 +693,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("Peer node added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "ha-watchdog-form") {
       e.preventDefault();
@@ -597,6 +704,40 @@ export async function handleDcSubmit(e, formId, ctx) {
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
+    }
+    if (formId === "stonith-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const res = await api("/cluster/stonith", "POST", {
+          node: String(fd.get("node") || "").trim(),
+          kind: String(fd.get("kind") || "ipmi"),
+          host: String(fd.get("host") || "").trim(),
+          username: String(fd.get("username") || "").trim(),
+          password: String(fd.get("password") || ""),
+          tls_verify: fd.get("tls_verify") === "1",
+          enabled: fd.get("enabled") === "1",
+        });
+        state.stonithDevices = res.data || [];
+        flash("STONITH device saved.");
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
+    if (formId === "qdevice-form") {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await api("/cluster/qdevice", "POST", {
+          host: String(fd.get("host") || "").trim(),
+          port: Number(fd.get("port") || 5403),
+          algorithm: String(fd.get("algorithm") || "ffsplit"),
+        });
+        const qr = await api("/cluster/qdevice");
+        state.qdeviceStatus = qr.data || null;
+        flash("Corosync QDevice configuration saved.");
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
     if (formId === "ha-form") {
@@ -615,7 +756,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         });
         flash("HA resource policy saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "ha-group-form") {
@@ -643,7 +783,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("HA group saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "ha-affinity-form") {
       e.preventDefault();
@@ -659,7 +798,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("HA affinity rule saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "fw-ipset-form") {
       e.preventDefault();
@@ -673,7 +811,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         });
         e.target.reset(); flash("Firewall IPSet saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "fw-options-form") {
@@ -689,7 +826,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash("Firewall options saved. Click 'Apply to nftables' to enforce."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "group-form") {
       e.preventDefault();
@@ -703,7 +839,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         });
         e.target.reset(); flash("User group saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "mapping-form") {
@@ -744,7 +879,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("Firewall alias saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "fw-group-form") {
       e.preventDefault();
@@ -766,7 +900,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("Security group saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "rpool-form") {
       e.preventDefault();
@@ -777,7 +910,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         await api("/resource-pools", "POST", { id: String(fd.get("id")), comment: String(fd.get("comment") || ""), vms, cts });
         e.target.reset(); flash("Resource pool saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "zfs-create-form") {
@@ -797,7 +929,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash(r.message || "ZFS pool created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "lvmthin-form") {
       e.preventDefault();
@@ -808,7 +939,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         const r = await api("/storage/lvmthin", "POST", { name: String(fd.get("name")), device: dev });
         e.target.reset(); flash(r.message || "LVM-Thin pool created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "fw-form") {
@@ -833,7 +963,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("Firewall rule added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "acl-form") {
       e.preventDefault();
@@ -848,7 +977,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("Object ACL added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "zfs-snap-form") {
       e.preventDefault();
@@ -857,7 +985,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         const r = await api("/storage/zfs/snapshots", "POST", { dataset: String(fd.get("dataset")), name: String(fd.get("name")) });
         e.target.reset(); flash(r.message || "ZFS snapshot created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "sched-form") {
@@ -889,14 +1016,13 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash("Backup schedule created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "prune-run-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       const dry_run = fd.get("dry_run") === "1";
       const storage = String(fd.get("storage") || "local");
-      if (!dry_run && !(await uiConfirm(`Permanently delete unretained backups on '${storage}'?`, "Run Backup Prune"))) return true;
+      if (!dry_run && !(await uiConfirm("Run Backup Prune", `Permanently delete unretained backups on '${storage}'?`))) return true;
       try {
         const r = await api("/backups/prune", "POST", {
           storage,
@@ -929,7 +1055,6 @@ export async function handleDcSubmit(e, formId, ctx) {
       };
       renderMain();
       return true;
-      return true;
     }
     if (formId === "dc-options-form") {
       e.preventDefault();
@@ -949,7 +1074,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         state.dcOptions = res.data || state.dcOptions;
         flash("Datacenter options saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "notif-form") {
@@ -1029,7 +1153,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("External auth realm added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "sec-policy-form") {
       e.preventDefault();
@@ -1070,16 +1193,18 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash("Remote backup & encryption settings saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "iscsi-form") {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
-        const r = await api("/storage/iscsi", "POST", { portal: String(fd.get("portal")), iqn: String(fd.get("iqn") || "") || null });
+        const payload = { portal: String(fd.get("portal")), iqn: String(fd.get("iqn") || "") || null };
+        const cu = String(fd.get("chap_user") || "").trim();
+        const cp = String(fd.get("chap_password") || "");
+        if (cu || cp) { payload.chap_user = cu; payload.chap_password = cp; }
+        const r = await api("/storage/iscsi", "POST", payload);
         e.target.reset(); flash(r.message || "iSCSI target connected."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "ceph-pool-form") {
@@ -1089,7 +1214,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         const r = await api("/ceph/pools", "POST", { name: String(fd.get("name")), pg_num: Number(fd.get("pg_num") || 32), register_storage: true });
         e.target.reset(); flash(r.message || "Ceph pool created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "acme-form") {
@@ -1106,7 +1230,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         });
         flash("ACME configuration saved."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "user-form") {
@@ -1125,7 +1248,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("User created (Argon2id hashed)."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "pool-form") {
       e.preventDefault();
@@ -1141,7 +1263,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         });
         e.target.reset(); flash("Storage pool added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "smb-user-form") {
@@ -1173,7 +1294,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("SDN VNet saved. Click 'Apply SDN' to activate."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "rep-form") {
       e.preventDefault();
@@ -1187,7 +1307,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         });
         e.target.reset(); flash("ZFS replication job added."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "token-form") {
@@ -1209,7 +1328,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         e.target.reset(); flash("API token created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "metric-cfg-form") {
       e.preventDefault();
@@ -1227,7 +1345,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash("Metric server configuration saved.");
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "fw-edit-form") {
@@ -1255,7 +1372,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "tag-color-form") {
       e.preventDefault();
@@ -1264,7 +1380,6 @@ export async function handleDcSubmit(e, formId, ctx) {
       localStorage.setItem("cero-tag-colors", val);
       try { await api("/notes", "PUT", { key: "cero-tag-colors", text: val }); state.notes["cero-tag-colors"] = val; flash("Tag colors updated."); renderAll(); }
       catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "bulk-modal-form") {
@@ -1376,7 +1491,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash("Storage pool updated."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "user-edit-form") {
       e.preventDefault();
@@ -1395,7 +1509,6 @@ export async function handleDcSubmit(e, formId, ctx) {
         flash(`Updated user '${uname}'.`);
         await refreshAll();
       } catch (err) { await uiAlert("Update User Failed", err.message); }
-      return true;
       return true;
     }
   if (await handleWafSubmit(e, formId, ctx)) return true;

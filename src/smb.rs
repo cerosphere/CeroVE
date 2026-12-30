@@ -213,6 +213,11 @@ pub fn render_smb_conf(shares: &[SmbShare]) -> String {
         "[global]\n   workgroup = WORKGROUP\n   server string = Cero VE NAS\n   security = user\n   map to guest = Bad User\n   guest account = nobody\n   dns proxy = no\n   follow symlinks = no\n   wide links = no\n",
     );
     for s in shares {
+        let vu = s.valid_users.trim();
+        // Fail closed: never expose a non-guest share running as force user = root without valid users.
+        if !s.guest_ok && vu.is_empty() {
+            continue;
+        }
         conf.push_str(&format!(
             "\n[{}]\n   path = {}\n   browseable = {}\n   read only = {}\n   guest ok = {}\n   create mask = 0664\n   directory mask = 0775\n",
             s.name,
@@ -226,10 +231,7 @@ pub fn render_smb_conf(shares: &[SmbShare]) -> String {
         } else {
             // Legacy/mixed-UID NAS volumes (e.g. root:1001) deny authenticated SMB users without force user.
             conf.push_str("   force user = root\n");
-            let vu = s.valid_users.trim();
-            if !vu.is_empty() {
-                conf.push_str(&format!("   valid users = {vu}\n"));
-            }
+            conf.push_str(&format!("   valid users = {vu}\n"));
         }
     }
     conf
@@ -912,6 +914,16 @@ pub fn delete_nas_entry(raw_path: &str, permanent: bool) -> Result<(), String> {
         } else {
             fs::remove_file(&target).map_err(|e| format!("Delete failed: {e}"))?;
         }
+        if in_trash {
+            if let Some(id) = target.file_name().and_then(|s| s.to_str()) {
+                let mut items = load_trash_manifest(&root);
+                let before = items.len();
+                items.retain(|e| e.id != id);
+                if items.len() != before {
+                    let _ = save_trash_manifest(&root, &items);
+                }
+            }
+        }
         return Ok(());
     }
     let td = trash_dir(&root);
@@ -1029,7 +1041,31 @@ fn upload_meta_path(id: &str) -> Result<PathBuf, String> {
     Ok(Path::new(UPLOADS_META_DIR).join(format!("{clean}.json")))
 }
 
+fn cleanup_stale_nas_uploads(max_age_secs: u64) {
+    let now = now_secs();
+    let Ok(rd) = fs::read_dir(UPLOADS_META_DIR) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(sess) = serde_json::from_str::<NasUploadSession>(&raw) else {
+            continue;
+        };
+        if now.saturating_sub(sess.created_at) > max_age_secs {
+            let _ = fs::remove_file(&sess.part_path);
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 pub fn init_nas_upload(raw_dir: &str, raw_name: &str, size: u64, hint_id: Option<&str>) -> Result<(NasUploadSession, u64), String> {
+    cleanup_stale_nas_uploads(24 * 3600);
     let (dir, _) = resolve_jailed_existing(raw_dir)?;
     if !dir.is_dir() {
         return Err("Destination is not a directory".into());
@@ -1105,6 +1141,20 @@ pub fn cancel_nas_upload(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_private_share_with_empty_valid_users() {
+        let conf = render_smb_conf(&[SmbShare {
+            name: "locked".into(),
+            path: "/mnt/cero-disks/locked".into(),
+            browseable: true,
+            read_only: false,
+            guest_ok: false,
+            valid_users: "   ".into(),
+        }]);
+        assert!(!conf.contains("[locked]"));
+        assert!(!conf.contains("force user = root"));
+    }
 
     #[test]
     fn renders_valid_smb_conf_guest_and_private() {

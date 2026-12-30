@@ -702,8 +702,16 @@ pub fn delete_interface(name: &str) -> Result<(), String> {
     fs::write(NET_STAGED, format!("{}\n", out.join("\n"))).map_err(|e| e.to_string())
 }
 
+fn has_non_loopback_ipv4() -> bool {
+    let Ok(out) = Command::new("ip").args(["-4", "-o", "addr", "show", "scope", "global"]).output() else {
+        return true; // Assume ok if `ip` unavailable so we don't falsely revert.
+    };
+    out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
 pub fn apply_network() -> Result<(), String> {
     let bak_path = "/etc/network/interfaces.cero.bak";
+    let had_ip_before = has_non_loopback_ipv4();
     let had_bak = if std::path::Path::new(NET_STAGED).exists() {
         let backed = std::path::Path::new(NET_ACTIVE).exists() && fs::copy(NET_ACTIVE, bak_path).is_ok();
         fs::copy(NET_STAGED, NET_ACTIVE).map_err(|e| format!("Failed promoting {NET_STAGED}: {e}"))?;
@@ -723,6 +731,12 @@ pub fn apply_network() -> Result<(), String> {
             let _ = Command::new("ifreload").arg("-a").output();
         }
         return Err(err);
+    }
+    if had_bak && had_ip_before && !has_non_loopback_ipv4() {
+        let _ = fs::copy(bak_path, NET_ACTIVE);
+        let _ = Command::new("ifreload").arg("-a").output();
+        let _ = fs::remove_file(bak_path);
+        return Err("Network apply dropped all global IPv4 addresses; rolled back previous /etc/network/interfaces".into());
     }
     let _ = fs::remove_file(bak_path);
     let _ = Command::new("/usr/sbin/cero-banner").status();

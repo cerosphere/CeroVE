@@ -428,7 +428,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "add-bond-form") {
       e.preventDefault();
@@ -446,7 +445,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "add-vlan-form") {
       e.preventDefault();
@@ -461,7 +459,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         flash("Linux VLAN written to /etc/network/interfaces. Click 'Apply Configuration' to activate.");
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "host-sys-form") {
@@ -478,7 +475,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "node-cert-upload-form") {
       e.preventDefault();
@@ -492,7 +488,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         e.target.reset(); flash("Node TLS certificate installed."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "ceph-fs-form") {
       e.preventDefault();
@@ -502,7 +497,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         e.target.reset(); flash(r.message || "CephFS created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "ceph-osd-form") {
       e.preventDefault();
@@ -511,7 +505,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         await api("/ceph/osd", "POST", { device: String(fd.get("device")) });
         e.target.reset(); flash("Ceph OSD created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "raid-create-form") {
@@ -523,7 +516,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         const r = await api("/raid/create", "POST", { name: String(fd.get("name")), engine: String(fd.get("engine")), level: String(fd.get("level")), devices: devs });
         state.openDrawer = ""; flash(r.message || "RAID array created."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "smb-share-form") {
@@ -554,7 +546,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         flash("Snippet saved.");
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (e.target.classList?.contains("sriov-form")) {
@@ -592,7 +583,7 @@ export async function handleNodeSubmit(e, formId, ctx) {
         $("#quick-form-modal")?.close();
         flash(`Saved change on peer '${node}'.`);
         await refreshAll();
-      } catch (err) { await uiAlert(err.message || "Peer update failed.", "Peer Update Failed"); }
+      } catch (err) { await uiAlert("Peer Update Failed", err.message || "Peer update failed."); }
       return true;
     }
     if (formId === "edit-net-form") {
@@ -617,7 +608,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "cert-upload-form") {
       e.preventDefault();
@@ -631,7 +621,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         e.target.reset(); flash("Custom TLS certificate installed & proxy restarted."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "apt-repo-form") {
       e.preventDefault();
@@ -644,7 +633,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         e.target.reset(); flash("APT repository added. Click Refresh (apt-get update)."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "download-iso-form") {
       e.preventDefault();
@@ -655,7 +643,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         e.target.reset(); flash("ISO downloaded."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "download-tpl-url-form") {
       e.preventDefault();
@@ -665,7 +652,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         await api(`/storage/lxc-templates/download-url${storageQS()}`, "POST", { url: String(fd.get("url")), filename: String(fd.get("filename")) });
         e.target.reset(); state.openDrawer = ""; flash("CT template downloaded."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
-      return true;
       return true;
     }
     if (formId === "pull-oci-form") {
@@ -680,7 +666,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         e.target.reset(); state.openDrawer = ""; flash(`Pulled OCI template: ${res.name || "ok"}`); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
-      return true;
     }
     if (formId === "upload-bak-form") {
       e.preventDefault();
@@ -689,7 +674,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
       runXhrUpload(`/api/v1/backups/upload${storageQS()}`, file, "Backup", e.target, {
         barWrap: $("#bak-upload-bar-wrap"), barFill: $("#bak-upload-bar-fill"), barPct: $("#bak-upload-bar-pct"), btn: $("#upload-bak-btn"), clearDrawer: true,
       });
-      return true;
       return true;
     }
     if (formId === "upload-tpl-form") {
@@ -700,7 +684,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
         barWrap: $("#tpl-upload-bar-wrap"), barFill: $("#tpl-upload-bar-fill"), barPct: $("#tpl-upload-bar-pct"), btn: $("#upload-tpl-btn"), clearDrawer: true,
       });
       return true;
-      return true;
     }
     if (formId === "upload-iso-form") {
       e.preventDefault();
@@ -709,7 +692,6 @@ export async function handleNodeSubmit(e, formId, ctx) {
       runXhrUpload(`/api/v1/storage/isos/upload${storageQS()}`, file, "ISO", e.target, {
         barWrap: $("#upload-bar-wrap"), barFill: $("#upload-bar-fill"), barPct: $("#upload-bar-pct"), btn: $("#upload-iso-btn"), clearDrawer: false,
       });
-      return true;
       return true;
     }
     if (formId === "peer-upload-form") {

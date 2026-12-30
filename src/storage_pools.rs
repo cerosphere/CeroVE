@@ -143,7 +143,7 @@ pub fn ensure_remote_pools_mounted() -> usize {
         let _ = fs::create_dir_all(&p.mountpoint);
         let ok = if p.kind == "nfs" {
             let st = Command::new("timeout")
-                .args(["8", "mount", "-t", "nfs", "-o", "soft,timeo=50,retrans=2", &p.target, &p.mountpoint])
+                .args(["8", "mount", "-t", "nfs", "-o", "hard,timeo=150,retrans=3", &p.target, &p.mountpoint])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -200,7 +200,10 @@ fn mount_usage(path: &str) -> (u64, u64) {
     if path.starts_with("/dev/") || path.starts_with("rbd:") || path.is_empty() {
         return (0, 0);
     }
-    let Ok(out) = Command::new("df").args(["-B1", "--output=used,size", path]).output() else {
+    let Ok(out) = Command::new("timeout")
+        .args(["5", "df", "-B1", "--output=used,size", path])
+        .output()
+    else {
         return (0, 0);
     };
     if !out.status.success() {
@@ -233,7 +236,7 @@ fn pool_usage(pool: &StoragePool) -> (u64, u64) {
         return (0, 0);
     }
     if pool.kind == "rbd" {
-        if let Ok(out) = Command::new("ceph").args(["df", "-f", "json"]).output() {
+        if let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "df", "-f", "json"]).output() {
             if out.status.success() {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                     if let Some(arr) = v.get("pools").and_then(|x| x.as_array()) {
@@ -308,6 +311,14 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
 
     let mountpoint = match kind.as_str() {
         "dir" => {
+            if !target.starts_with('/') || target.contains("..") {
+                return Err("Directory pool path must be an absolute path without '..'".into());
+            }
+            let norm = target.trim_end_matches('/');
+            let forbidden = ["", "/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var/lib/cero-ve"];
+            if forbidden.iter().any(|f| norm == *f) {
+                return Err(format!("Refusing to use protected system directory '{target}' as storage pool"));
+            }
             fs::create_dir_all(&target).map_err(|e| format!("Failed creating {target}: {e}"))?;
             target.clone()
         }
@@ -315,7 +326,7 @@ pub fn add_pool(req: AddPoolRequest) -> Result<StoragePool, String> {
             let mp = format!("/mnt/cero-storage/{id}");
             fs::create_dir_all(&mp).map_err(|e| e.to_string())?;
             let out = Command::new("timeout")
-                .args(["15", "mount", "-t", "nfs", "-o", "soft,timeo=50,retrans=2", &target, &mp])
+                .args(["15", "mount", "-t", "nfs", "-o", "hard,timeo=150,retrans=3", &target, &mp])
                 .output()
                 .map_err(|e| format!("mount nfs failed: {e}"))?;
             if !out.status.success() {
@@ -572,7 +583,8 @@ pub fn create_zfs_pool_opts(
     ];
     match raid_level {
         "mirror" | "raidz" | "raidz2" | "raidz3" => args.push(raid_level.to_string()),
-        _ => {}
+        "" | "stripe" | "single" => {}
+        other => return Err(format!("Unsupported ZFS raid_level '{other}' (use stripe, mirror, raidz, raidz2, or raidz3)")),
     }
     for d in devices {
         args.push(crate::raid::ensure_disk_safe_to_wipe(d)?);
@@ -684,7 +696,31 @@ fn validate_iscsi_iqn(raw: &str) -> Result<String, String> {
     Ok(t.to_string())
 }
 
+fn validate_iscsi_chap(user: Option<&str>, pass: Option<&str>) -> Result<Option<(String, String)>, String> {
+    let raw_u = user.unwrap_or("");
+    let raw_p = pass.unwrap_or("");
+    if raw_u.chars().any(char::is_control) || raw_p.chars().any(char::is_control) {
+        return Err("Invalid iSCSI CHAP credentials".into());
+    }
+    let u = raw_u.trim();
+    if u.is_empty() && raw_p.is_empty() {
+        return Ok(None);
+    }
+    if u.is_empty() || raw_p.is_empty() {
+        return Err("Provide both CHAP username and password".into());
+    }
+    if u.len() > 128 || raw_p.len() > 128 || u.starts_with('-') || raw_p.starts_with('-') {
+        return Err("Invalid iSCSI CHAP credentials".into());
+    }
+    Ok(Some((u.to_string(), raw_p.to_string())))
+}
+
 pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
+    login_iscsi_chap(portal, iqn, None, None)
+}
+
+pub fn login_iscsi_chap(portal: &str, iqn: Option<&str>, chap_user: Option<&str>, chap_pass: Option<&str>) -> Result<String, String> {
+    let chap = validate_iscsi_chap(chap_user, chap_pass)?;
     let p = portal.trim();
     if p.is_empty() || p.starts_with('-') || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
         return Err("Invalid iSCSI portal (e.g. 192.168.1.50:3260)".into());
@@ -707,6 +743,21 @@ pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
             .transpose()?
             .ok_or_else(|| "No iSCSI targets discovered on portal".to_string())?,
     };
+    if let Some((u, pw)) = chap {
+        for (k, v) in [
+            ("node.session.auth.authmethod", "CHAP"),
+            ("node.session.auth.username", u.as_str()),
+            ("node.session.auth.password", pw.as_str()),
+        ] {
+            let out = Command::new("iscsiadm")
+                .args(["-m", "node", "-T", &target, "-p", p, "-o", "update", "-n", k, "-v", v])
+                .output()
+                .map_err(|e| format!("iscsiadm CHAP config failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("iscsiadm failed setting {k}"));
+            }
+        }
+    }
     let login = Command::new("iscsiadm")
         .args(["-m", "node", "-T", &target, "-p", p, "--login"])
         .output()
@@ -836,13 +887,13 @@ pub fn provision_block_volume(storage_id: &str, vol_name: &str, size_gb: u64) ->
 pub fn destroy_block_volume(volume_uri: &str) {
     match parse_block_volume_uri(volume_uri) {
         Ok(BlockVolumeRef::Zfs(ds)) => {
-            let _ = Command::new("zfs").args(["destroy", "-r", &ds]).status();
+            let _ = Command::new("zfs").args(["destroy", "-r", &ds]).output();
         }
         Ok(BlockVolumeRef::Rbd(spec)) => {
-            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).status();
+            let _ = Command::new("rbd").args(["rm", "--no-progress", &spec]).output();
         }
         Ok(BlockVolumeRef::Lvm { vg, lv }) => {
-            let _ = Command::new("lvremove").args(["-f", &format!("/dev/{vg}/{lv}")]).status();
+            let _ = Command::new("lvremove").args(["-f", &format!("/dev/{vg}/{lv}")]).output();
         }
         Err(_) => {}
     }
@@ -974,4 +1025,237 @@ mod tests {
         assert!(!is_shared_volume_path_in_pools("/mnt/cero-storage/e2e-nfs-local/images/vm-121.qcow2", &pools));
         assert!(!is_shared_volume_path_in_pools("/var/lib/cero-ve/images/vm-100.qcow2", &pools));
     }
+
+    #[test]
+    fn detects_cero_guest_vol_names_and_token_boundaries() {
+        assert!(is_cero_guest_vol_name("vm-100-disk-0"));
+        assert!(is_cero_guest_vol_name("ct-101-disk-2"));
+        assert!(!is_cero_guest_vol_name("vm-100-disk-0@snap1"));
+        assert!(!is_cero_guest_vol_name("thinpool"));
+        assert!(!is_cero_guest_vol_name("vm-abc-disk-0"));
+        let corpus = r#"{"disk_path":"/dev/zvol/rpool/vm-100-disk-0"}"#;
+        assert!(corpus_contains_token(corpus, "vm-100-disk-0"));
+        assert!(!corpus_contains_token(corpus, "vm-10-disk-0"));
+        assert!(!corpus_contains_token(corpus, "vm-100-disk-01"));
+    }
+
+    #[test]
+    fn validates_iscsi_chap_fields() {
+        assert_eq!(validate_iscsi_chap(None, None).unwrap(), None);
+        assert_eq!(validate_iscsi_chap(Some("u"), Some("p")).unwrap(), Some(("u".into(), "p".into())));
+        assert!(validate_iscsi_chap(Some("u"), None).is_err());
+        assert!(validate_iscsi_chap(Some("-flag"), Some("p")).is_err());
+        assert!(validate_iscsi_chap(Some("u\n"), Some("p")).is_err());
+    }
+
+    #[test]
+    fn parses_multipath_ll_output() {
+        let raw = "mpatha (36001405abc) dm-2 LIO-ORG,LUN0\nsize=100G features='0' hwhandler='0' wp=rw\n`-+- policy='service-time 0' prio=1 status=active\n  |- 2:0:0:0 sdb 8:16 active ready running\n  `- 3:0:0:0 sdc 8:32 active ready running\n";
+        let devs = parse_multipath_ll(raw);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "mpatha");
+        assert_eq!(devs[0].wwid, "36001405abc");
+        assert_eq!(devs[0].dm_dev, "dm-2");
+        assert_eq!(devs[0].size, "100G");
+        assert_eq!(devs[0].paths.len(), 2);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MultipathDevice {
+    pub name: String,
+    pub wwid: String,
+    pub dm_dev: String,
+    pub size: String,
+    pub paths: Vec<String>,
+}
+
+pub fn parse_multipath_ll(raw: &str) -> Vec<MultipathDevice> {
+    let mut out: Vec<MultipathDevice> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('`') && !line.starts_with('|') && t.contains(" dm-") {
+            let parts: Vec<&str> = t.split_whitespace().collect();
+            if parts.len() >= 3 {
+                let name = parts[0].to_string();
+                let wwid = parts[1].trim_matches(|c| c == '(' || c == ')').to_string();
+                let dm_dev = parts.iter().copied().find(|p| p.starts_with("dm-")).unwrap_or("").to_string();
+                out.push(MultipathDevice { name, wwid, dm_dev, size: String::new(), paths: Vec::new() });
+            }
+        } else if let Some(cur) = out.last_mut() {
+            if let Some(rest) = t.strip_prefix("size=") {
+                cur.size = rest.split_whitespace().next().unwrap_or("").to_string();
+            } else if t.starts_with("|-") || t.starts_with("`-") {
+                if !t.contains("policy=") {
+                    cur.paths.push(t.trim_start_matches(|c| c == '|' || c == '`' || c == '-' || c == ' ').to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn list_multipath_devices() -> Vec<MultipathDevice> {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "multipath", "-ll"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_multipath_ll(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrphanVolume {
+    pub pool_id: String,
+    pub kind: String,
+    pub uri: String,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+pub fn is_cero_guest_vol_name(name: &str) -> bool {
+    let rest = if let Some(r) = name.strip_prefix("vm-") {
+        r
+    } else if let Some(r) = name.strip_prefix("ct-") {
+        r
+    } else {
+        return false;
+    };
+    let Some((id, idx)) = rest.split_once("-disk-") else {
+        return false;
+    };
+    !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_digit())
+        && !idx.is_empty()
+        && idx.chars().all(|c| c.is_ascii_digit())
+}
+
+pub fn corpus_contains_token(corpus: &str, token: &str) -> bool {
+    let bytes = corpus.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'@';
+    let mut start = 0;
+    while let Some(pos) = corpus[start..].find(token) {
+        let abs = start + pos;
+        let end = abs + token.len();
+        let left_ok = abs == 0 || !is_word(bytes[abs - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn read_guest_config_corpus() -> String {
+    let mut buf = String::new();
+    for dir in ["/var/lib/cero-ve/vms", "/var/lib/lxc"] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(s) = fs::read_to_string(&p) {
+                        buf.push_str(&s);
+                        buf.push('\n');
+                    }
+                } else if p.is_dir() {
+                    let cfg = p.join("config");
+                    if let Ok(s) = fs::read_to_string(&cfg) {
+                        buf.push_str(&s);
+                        buf.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    buf
+}
+
+pub fn find_orphan_volumes() -> Vec<OrphanVolume> {
+    let corpus = read_guest_config_corpus();
+    let mut out = Vec::new();
+    for pool in load_custom_pools() {
+        if !pool.enabled {
+            continue;
+        }
+        match pool.kind.as_str() {
+            "zfs" => {
+                let target = pool.target.trim_matches('/');
+                if target.is_empty() || target.starts_with('-') {
+                    continue;
+                }
+                if let Ok(o) = Command::new("timeout")
+                    .args(["-k", "2", "5", "zfs", "list", "-H", "-p", "-o", "name,volsize", "-t", "volume", "-r", target])
+                    .output()
+                {
+                    if o.status.success() {
+                        for line in String::from_utf8_lossy(&o.stdout).lines() {
+                            let mut cols = line.split_whitespace();
+                            let Some(ds) = cols.next() else { continue };
+                            let size_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            let leaf = ds.rsplit('/').next().unwrap_or(ds);
+                            if is_cero_guest_vol_name(leaf) && !corpus_contains_token(&corpus, leaf) {
+                                out.push(OrphanVolume {
+                                    pool_id: pool.id.clone(),
+                                    kind: "zfs".into(),
+                                    uri: format!("/dev/zvol/{ds}"),
+                                    name: leaf.to_string(),
+                                    size_bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "lvmthin" => {
+                let raw_vg = pool.target.split_once('/').map(|(v, _)| v).unwrap_or(&pool.target);
+                let Ok(vg) = sanitize_pool_seg(raw_vg) else { continue };
+                if let Ok(o) = Command::new("timeout")
+                    .args(["-k", "2", "5", "lvs", "--noheadings", "--nosuffix", "--units", "b", "-o", "vg_name,lv_name,lv_size", &vg])
+                    .output()
+                {
+                    if o.status.success() {
+                        for line in String::from_utf8_lossy(&o.stdout).lines() {
+                            let mut cols = line.split_whitespace();
+                            let Some(vgn) = cols.next() else { continue };
+                            let Some(lvn) = cols.next() else { continue };
+                            let size_bytes = cols.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            if is_cero_guest_vol_name(lvn) && !corpus_contains_token(&corpus, lvn) {
+                                out.push(OrphanVolume {
+                                    pool_id: pool.id.clone(),
+                                    kind: "lvmthin".into(),
+                                    uri: format!("/dev/{vgn}/{lvn}"),
+                                    name: lvn.to_string(),
+                                    size_bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn purge_orphan_volumes(uris: &[String]) -> Result<Vec<String>, String> {
+    if uris.is_empty() {
+        return Err("Provide at least one orphan volume URI".into());
+    }
+    let current: std::collections::HashSet<String> = find_orphan_volumes().into_iter().map(|v| v.uri).collect();
+    let mut deleted = Vec::new();
+    for u in uris {
+        let trimmed = u.trim();
+        if !current.contains(trimmed) {
+            return Err(format!("Refusing to delete '{trimmed}': not detected as an orphan guest volume"));
+        }
+        destroy_block_volume(trimmed);
+        deleted.push(trimmed.to_string());
+    }
+    Ok(deleted)
 }

@@ -71,7 +71,7 @@ export function renderNodeView(t, host, toolbar) {
             ${renderSvgChart("IO Delay (%)", state.history.map((p) => p.iowait_pct || 0), 100, "var(--danger)", "%")}
             ${renderSvgChart("Memory Usage (%)", state.history.map((p) => p.mem_pct), 100, "var(--indigo)", "%")}
             ${renderSvgChart("Network RX (KB/s)", state.history.map((p) => p.net_rx_kbs), null, "var(--accent)", " KB/s")}
-            ${renderSvgChart("Network TX (KB/s)", state.history.map((p) => p.net_tx_kbs || 0), null, "#8b5cf6", " KB/s")}
+            ${renderSvgChart("Network TX (KB/s)", state.history.map((p) => p.net_tx_kbs || 0), null, "#0193F8", " KB/s")}
             ${state.history.some((p) => p.power_watts != null) ? renderSvgChart("Power Usage (W)", state.history.map((p) => Number(p.power_watts || 0)), null, "var(--warn)", " W") : ""}
           </div>
         </section>

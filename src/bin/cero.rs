@@ -1,25 +1,46 @@
 use std::env;
 use std::process::{Command, ExitCode};
 
-use cero_core::auth::list_audit_log;
-use cero_core::backup::{create_ct_backup, create_vm_backup, list_backups, restore_backup};
+use cero_core::auth::{create_user, delete_user, list_audit_log, list_users, CreateUserRequest};
+use cero_core::backup::{create_ct_backup, create_vm_backup, delete_backup, list_backups, restore_backup};
 use cero_core::cluster::{list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer};
 use cero_core::kvm::{
-    clone_vm, create_snapshot, delete_vm, list_vms, move_vm_disk, qmp_hotplug_memory,
+    clone_vm, create_snapshot, create_vm, delete_vm, list_vms, move_vm_disk, qmp_hotplug_memory,
     qmp_hotplug_vcpu, qmp_nbd_export, qmp_nbd_stop, qmp_shutdown, qmp_simple_action, start_vm,
-    start_vm_with_incoming, stop_vm,
+    start_vm_with_incoming, stop_vm, CreateVmRequest,
 };
 use cero_core::lxc::{
-    clone_container, container_action, create_ct_snapshot_named, delete_ct_snapshot,
-    list_containers, list_ct_snapshots, resize_ct_disk,
+    clone_container, container_action, create_container, create_ct_snapshot_named,
+    delete_ct_snapshot, list_containers, list_ct_snapshots, resize_ct_disk, CreateContainerRequest,
 };
 use cero_core::raid::list_disks_detailed;
-use cero_core::storage_pools::{ensure_remote_pools_mounted, list_pools};
+use cero_core::storage_pools::{
+    add_pool, delete_pool, ensure_remote_pools_mounted, find_orphan_volumes, list_pools,
+    purge_orphan_volumes, AddPoolRequest,
+};
+use cero_core::system::{list_services, service_action};
 use cero_core::telemetry::collect_telemetry;
+use cero_core::waf::{get_overview, get_runtime_status, list_temp_bans};
+
+fn strip_json_flag(raw: Vec<String>) -> (Vec<String>, bool) {
+    let mut json = false;
+    let out: Vec<String> = raw
+        .into_iter()
+        .filter(|a| {
+            if a == "--json" {
+                json = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (out, json)
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let (args, as_json) = strip_json_flag(env::args().skip(1).collect());
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help();
         return ExitCode::SUCCESS;
@@ -28,23 +49,31 @@ async fn main() -> ExitCode {
     let res: Result<(), String> = match args[0].as_str() {
         "status" => {
             let t = collect_telemetry();
-            println!(
-                "Cero VE v{} | host={} | kernel={} | cpu={:.1}% ({} cores) | mem={}/{} MiB | kvm={}",
-                env!("CARGO_PKG_VERSION"),
-                t.hostname,
-                t.kernel,
-                t.cpu_usage_pct,
-                t.cpu_cores,
-                t.mem_used_bytes / 1_048_576,
-                t.mem_total_bytes / 1_048_576,
-                t.kvm_available
-            );
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!(
+                    "Cero VE v{} | host={} | kernel={} | cpu={:.1}% ({} cores) | mem={}/{} MiB | kvm={}",
+                    env!("CARGO_PKG_VERSION"),
+                    t.hostname,
+                    t.kernel,
+                    t.cpu_usage_pct,
+                    t.cpu_cores,
+                    t.mem_used_bytes / 1_048_576,
+                    t.mem_total_bytes / 1_048_576,
+                    t.kvm_available
+                );
+            }
             Ok(())
         }
-        "vm" => handle_vm(&args[1..]).await,
-        "ct" => handle_ct(&args[1..]).await,
-        "storage" => handle_storage(&args[1..]),
-        "backup" => handle_backup(&args[1..]).await,
+        "vm" => handle_vm(&args[1..], as_json).await,
+        "ct" => handle_ct(&args[1..], as_json).await,
+        "storage" => handle_storage(&args[1..], as_json),
+        "user" => handle_user(&args[1..], as_json),
+        "backup" => handle_backup(&args[1..], as_json).await,
+        "services" => handle_services(&args[1..], as_json),
+        "waf" => handle_waf(&args[1..], as_json),
+        "tasks" => handle_tasks(&args[1..], as_json),
         "cluster" => {
             if args.get(1).map(String::as_str) == Some("apply-synced") {
                 let mounts = ensure_remote_pools_mounted();
@@ -59,25 +88,32 @@ async fn main() -> ExitCode {
                 match load_cluster() {
                     Some(c) => {
                         let qs = cero_core::enterprise::quorum_status();
-                        println!(
-                            "Cluster: {} ({} nodes, quorate={}, corosync={})",
-                            c.cluster_name,
-                            c.nodes.len(),
-                            qs.quorate,
-                            qs.corosync_installed
-                        );
-                        for n in c.nodes {
-                            println!("  - {} ({}, {})", n.name, n.role, n.endpoint);
+                        if as_json {
+                            let safe_nodes: Vec<serde_json::Value> = c.nodes.iter().map(|n| serde_json::json!({"name": n.name, "endpoint": n.endpoint, "role": n.role, "status": n.status, "tls_pin": n.tls_pin})).collect();
+                            println!("{}", serde_json::to_string_pretty(&serde_json::json!({"cluster_name": c.cluster_name, "quorate": qs.quorate, "corosync_installed": qs.corosync_installed, "nodes": safe_nodes})).unwrap_or_else(|_| "{}".into()));
+                        } else {
+                            println!(
+                                "Cluster: {} ({} nodes, quorate={}, corosync={})",
+                                c.cluster_name,
+                                c.nodes.len(),
+                                qs.quorate,
+                                qs.corosync_installed
+                            );
+                            for n in c.nodes {
+                                println!("  - {} ({}, {})", n.name, n.role, n.endpoint);
+                            }
                         }
                     }
-                    None => println!("Standalone node (no cluster configured)"),
+                    None => if as_json { println!("{{\"standalone\":true}}"); } else { println!("Standalone node (no cluster configured)"); },
                 }
             }
             Ok(())
         }
         "ha" => {
             let list = list_ha_resources();
-            if list.is_empty() {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else if list.is_empty() {
                 println!("No HA resources configured");
             } else {
                 println!("{:<6} {:<6} {:<16} {:<10} {:<10} {}", "ID", "TYPE", "OWNER", "STATE", "GROUP", "ENABLED");
@@ -95,9 +131,53 @@ async fn main() -> ExitCode {
             }
             Ok(())
         }
+        "stonith" => {
+            match args.get(1).map(String::as_str).unwrap_or("list") {
+                "fence" => match args.get(2) {
+                    Some(node) => {
+                        let act = args.get(3).map(String::as_str).unwrap_or("status");
+                        cero_core::cluster::fence_node(node, act).await.map(|m| println!("{m}"))
+                    }
+                    None => Err("Usage: cero stonith fence <node> [status|reset|off]".into()),
+                },
+                _ => {
+                    let mut list = cero_core::cluster::list_stonith_devices();
+                    for d in &mut list {
+                        if !d.password.is_empty() { d.password = "********".into(); }
+                    }
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+                    } else if list.is_empty() {
+                        println!("No STONITH devices configured");
+                    } else {
+                        for d in list {
+                            println!("{} {} {} enabled={}", d.node, d.kind, d.host, d.enabled);
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        "qdevice" => {
+            let st = cero_core::enterprise::qdevice_status();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("{st}");
+            }
+            Ok(())
+        }
+        "firewall" => handle_firewall(&args[1..], as_json),
+        "sdn" => handle_sdn(&args[1..], as_json),
         "audit" => {
-            for ev in list_audit_log(30) {
-                println!("{} {:<12} {:<18} {:<16} ok={} {}", ev.ts, ev.user, ev.action, ev.target, ev.ok, ev.detail);
+            let limit: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30).min(500);
+            let logs = list_audit_log(limit);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&logs).unwrap_or_else(|_| "[]".into()));
+            } else {
+                for ev in logs {
+                    println!("{} {:<12} {:<18} {:<16} ok={} {}", ev.ts, ev.user, ev.action, ev.target, ev.ok, ev.detail);
+                }
             }
             Ok(())
         }
@@ -113,15 +193,71 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn handle_vm(args: &[String]) -> Result<(), String> {
+async fn handle_vm(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("list") | None => {
-            println!("{:<6} {:<20} {:<10} {:<8} {:<10} {}", "VMID", "NAME", "STATUS", "CORES", "MEM(MiB)", "STORAGE");
-            for v in list_vms()? {
-                println!(
-                    "{:<6} {:<20} {:<10} {:<8} {:<10} {}",
-                    v.config.id, v.config.name, v.status, v.config.cores, v.config.memory_mb, v.config.storage
-                );
+            let vms = list_vms()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&vms).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<6} {:<20} {:<10} {:<8} {:<10} {}", "VMID", "NAME", "STATUS", "CORES", "MEM(MiB)", "STORAGE");
+                for v in vms {
+                    println!(
+                        "{:<6} {:<20} {:<10} {:<8} {:<10} {}",
+                        v.config.id, v.config.name, v.status, v.config.cores, v.config.memory_mb, v.config.storage
+                    );
+                }
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let flags = parse_kv_flags(&args[1..])?;
+            let name = flags.get("name").cloned().ok_or("Usage: cero vm create --name <name> [--id N] [--cores N] [--sockets N] [--memory MB] [--disk GB] [--storage pool] [--bridge br] [--iso file] [--vlan tag] [--ostype os] [--onboot]")?;
+            let req = CreateVmRequest {
+                id: flags.get("id").and_then(|s| s.parse().ok()),
+                name,
+                sockets: flags.get("sockets").and_then(|s| s.parse().ok()),
+                cores: flags.get("cores").and_then(|s| s.parse().ok()).unwrap_or(2),
+                cpu_type: flags.get("cpu").cloned(),
+                memory_mb: flags.get("memory").and_then(|s| s.parse().ok()).unwrap_or(2048),
+                balloon_min_mb: None,
+                numa: None,
+                cpu_limit: None,
+                cpu_units: None,
+                disk_gb: flags.get("disk").and_then(|s| s.parse().ok()).unwrap_or(20),
+                storage: flags.get("storage").cloned(),
+                disk_bus: flags.get("bus").cloned(),
+                iso: flags.get("iso").cloned(),
+                bridge: flags.get("bridge").cloned(),
+                net_mode: flags.get("net-mode").cloned(),
+                vlan: flags.get("vlan").and_then(|s| s.parse().ok()),
+                net0_rate_mbps: None,
+                bios: flags.get("bios").cloned(),
+                display: None,
+                machine: flags.get("machine").cloned(),
+                onboot: flags.get("onboot").map(|v| v != "false" && v != "0"),
+                tpm2: None,
+                agent: None,
+                disk_cache: None,
+                iothread: None,
+                nic_model: None,
+                mac_addr: None,
+                startup_order: None,
+                startup_delay: None,
+                tags: None,
+                os_type: flags.get("ostype").cloned(),
+                secure_boot: None,
+                protection: None,
+                rng: None,
+                tablet: None,
+                localtime: None,
+                hookscript: None,
+            };
+            let v = create_vm(req)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+            } else {
+                println!("Created VM {} ({})", v.config.id, v.config.name);
             }
             Ok(())
         }
@@ -226,12 +362,71 @@ async fn handle_vm(args: &[String]) -> Result<(), String> {
     }
 }
 
-async fn handle_ct(args: &[String]) -> Result<(), String> {
+async fn handle_ct(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("list") | None => {
-            println!("{:<20} {:<10} {:<16} {:<8} {}", "NAME", "STATE", "IPV4", "CORES", "MEM(MiB)");
-            for c in list_containers()? {
-                println!("{:<20} {:<10} {:<16} {:<8} {}", c.name, c.state, c.ipv4, c.cores, c.memory_max_mb);
+            let cts = list_containers()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&cts).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<20} {:<10} {:<16} {:<8} {}", "NAME", "STATE", "IPV4", "CORES", "MEM(MiB)");
+                for c in cts {
+                    println!("{:<20} {:<10} {:<16} {:<8} {}", c.name, c.state, c.ipv4, c.cores, c.memory_max_mb);
+                }
+            }
+            Ok(())
+        }
+        Some("create") => {
+            let flags = parse_kv_flags(&args[1..])?;
+            let name = flags.get("name").cloned().ok_or("Usage: cero ct create --name <name> [--ctid N] [--dist debian] [--release trixie] [--template file] [--cores N] [--memory MB] [--swap MB] [--disk GB] [--storage pool] [--bridge br] [--ip cidr] [--gw ip] [--vlan tag] [--password pw|-] [--onboot] [--nesting] [--privileged]")?;
+            let password = match flags.get("password").map(String::as_str) {
+                Some("-") => {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+                    Some(line.trim_end_matches(&['\r', '\n'][..]).to_string())
+                }
+                Some(p) => Some(p.to_string()),
+                None => None,
+            };
+            let req = CreateContainerRequest {
+                ctid: flags.get("ctid").and_then(|s| s.parse().ok()),
+                name: name.clone(),
+                dist: flags.get("dist").cloned().unwrap_or_else(|| "debian".into()),
+                release: flags.get("release").cloned().unwrap_or_else(|| "trixie".into()),
+                arch: flags.get("arch").cloned(),
+                storage: flags.get("storage").cloned(),
+                local_template: flags.get("template").cloned(),
+                tpl_storage: None,
+                disk_gb: flags.get("disk").and_then(|s| s.parse().ok()),
+                cores: flags.get("cores").and_then(|s| s.parse().ok()),
+                memory_mb: flags.get("memory").and_then(|s| s.parse().ok()),
+                swap_mb: flags.get("swap").and_then(|s| s.parse().ok()),
+                bridge: flags.get("bridge").cloned(),
+                net_mode: flags.get("net-mode").cloned(),
+                ip_cidr: flags.get("ip").cloned(),
+                gateway: flags.get("gw").cloned(),
+                ipv6_cidr: None,
+                ipv6_gateway: None,
+                vlan: flags.get("vlan").and_then(|s| s.parse().ok()),
+                mac_addr: None,
+                rate_mbps: None,
+                dns: flags.get("dns").cloned(),
+                password,
+                onboot: flags.get("onboot").map(|v| v != "false" && v != "0"),
+                unprivileged: if flags.contains_key("privileged") { Some(false) } else { Some(true) },
+                nesting: flags.get("nesting").map(|v| v != "false" && v != "0"),
+                tags: None,
+                startup_order: None,
+                ssh_key: None,
+                searchdomain: None,
+                cpu_limit: None,
+                cpu_units: None,
+            };
+            create_container(req)?;
+            if as_json {
+                println!("{}", serde_json::json!({"ok": true, "name": name}));
+            } else {
+                println!("Created CT '{name}'");
             }
             Ok(())
         }
@@ -312,12 +507,17 @@ async fn handle_ct(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn handle_storage(args: &[String]) -> Result<(), String> {
+fn handle_storage(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("disks") => {
-            println!("{:<12} {:<8} {:<8} {:<20} {}", "DEVICE", "SIZE", "FSTYPE", "MODEL", "MOUNT");
-            for d in list_disks_detailed() {
-                println!("{:<12} {:<8} {:<8} {:<20} {}", d.path, d.size, d.fstype, d.model, d.mountpoint);
+            let disks = list_disks_detailed();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&disks).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<12} {:<8} {:<8} {:<20} {}", "DEVICE", "SIZE", "FSTYPE", "MODEL", "MOUNT");
+                for d in disks {
+                    println!("{:<12} {:<8} {:<8} {:<20} {}", d.path, d.size, d.fstype, d.model, d.mountpoint);
+                }
             }
             Ok(())
         }
@@ -326,37 +526,368 @@ fn handle_storage(args: &[String]) -> Result<(), String> {
             println!("Mounted {n} remote storage pool(s)");
             Ok(())
         }
+        Some("add") => {
+            let id = args.get(1).ok_or("Usage: cero storage add <id> <dir|nfs|cifs|zfs|lvmthin|rbd|cephfs> <target> [content]")?;
+            let kind = args.get(2).ok_or("Missing storage kind")?;
+            let target = args.get(3).ok_or("Missing storage target")?;
+            let content = args.get(4).cloned();
+            let p = add_pool(AddPoolRequest {
+                id: id.clone(),
+                kind: kind.clone(),
+                target: target.clone(),
+                content,
+                username: None,
+                password: None,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?);
+            } else {
+                println!("Added storage pool '{}' ({}) -> {}", p.id, p.kind, p.mountpoint);
+            }
+            Ok(())
+        }
+        Some("delete") => {
+            let id = args.get(1).ok_or("Usage: cero storage delete <id>")?;
+            delete_pool(id)?;
+            println!("Deleted storage pool '{id}'");
+            Ok(())
+        }
+        Some("orphans") => {
+            if args.get(1).map(String::as_str) == Some("--purge") {
+                let uris: Vec<String> = args.iter().skip(2).cloned().collect();
+                let deleted = purge_orphan_volumes(&uris)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&deleted).map_err(|e| e.to_string())?);
+                } else {
+                    println!("Purged {} orphan volume(s)", deleted.len());
+                    for u in deleted { println!("  - {u}"); }
+                }
+            } else {
+                let list = find_orphan_volumes();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+                } else if list.is_empty() {
+                    println!("No orphan guest volumes found");
+                } else {
+                    for v in list {
+                        println!("{:<12} {:<8} {:<10} {}", v.pool_id, v.kind, v.size_bytes, v.uri);
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => {
-            println!("{:<14} {:<8} {:<28} {}", "POOL", "TYPE", "MOUNTPOINT", "USED/TOTAL(GiB)");
-            for p in list_pools() {
-                println!(
-                    "{:<14} {:<8} {:<28} {:.1}/{:.1}",
-                    p.id,
-                    p.kind,
-                    p.mountpoint,
-                    p.used_bytes as f64 / 1073741824.0,
-                    p.total_bytes as f64 / 1073741824.0
-                );
+            let pools = list_pools();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&pools).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<14} {:<8} {:<28} {}", "POOL", "TYPE", "MOUNTPOINT", "USED/TOTAL(GiB)");
+                for p in pools {
+                    println!(
+                        "{:<14} {:<8} {:<28} {:.1}/{:.1}",
+                        p.id,
+                        p.kind,
+                        p.mountpoint,
+                        p.used_bytes as f64 / 1073741824.0,
+                        p.total_bytes as f64 / 1073741824.0
+                    );
+                }
             }
             Ok(())
         }
     }
 }
 
-async fn handle_backup(args: &[String]) -> Result<(), String> {
+fn handle_user(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            let users = list_users();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&users).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<18} {:<16} {:<8} {}", "USERNAME", "ROLE", "ENABLED", "COMMENT");
+                for u in users {
+                    println!("{:<18} {:<16} {:<8} {}", u.username, u.role, u.enabled, u.comment);
+                }
+            }
+            Ok(())
+        }
+        Some("add") => {
+            let username = args.get(1).ok_or("Usage: cero user add <username> <role> <password|-> [comment]")?;
+            let role = args.get(2).ok_or("Missing role (Administrator|PVEAdmin|PVEVMUser|PVEAuditor)")?;
+            let raw_pw = args.get(3).ok_or("Missing password (use '-' to read from stdin)")?;
+            let password = if raw_pw == "-" {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+                line.trim_end_matches(&['\r', '\n'][..]).to_string()
+            } else {
+                raw_pw.clone()
+            };
+            let comment = args.get(4).cloned();
+            let (u, _, _) = create_user(CreateUserRequest {
+                username: username.clone(),
+                password,
+                role: role.clone(),
+                comment,
+                enable_totp: Some(false),
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&u).map_err(|e| e.to_string())?);
+            } else {
+                println!("Created user '{}' ({})", u.username, u.role);
+            }
+            Ok(())
+        }
+        Some("delete") => {
+            let username = args.get(1).ok_or("Usage: cero user delete <username>")?;
+            delete_user(username)?;
+            println!("Deleted user '{username}'");
+            Ok(())
+        }
+        _ => Err("Usage: cero user [list|add <user> <role> <pass|-> [comment]|delete <user>] [--json]".into()),
+    }
+}
+
+async fn handle_backup(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("restore") => {
             let archive = args.get(1).ok_or("Usage: cero backup restore <filename>")?;
             println!("{}", restore_backup(archive).await?);
             Ok(())
         }
+        Some("delete") => {
+            let archive = args.get(1).ok_or("Usage: cero backup delete <filename>")?;
+            delete_backup(archive)?;
+            println!("Deleted backup '{archive}'");
+            Ok(())
+        }
         _ => {
-            for b in list_backups()? {
-                println!("{:<52} {:.1} MiB", b.name, b.size_bytes as f64 / 1_048_576.0);
+            let list = list_backups()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+            } else {
+                for b in list {
+                    println!("{:<52} {:.1} MiB", b.name, b.size_bytes as f64 / 1_048_576.0);
+                }
             }
             Ok(())
         }
     }
+}
+
+fn handle_services(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("list") => {
+            let list = list_services();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+            } else {
+                println!("{:<22} {:<10} {}", "SERVICE", "ACTIVE", "ENABLED");
+                for s in list {
+                    println!("{:<22} {:<10} {}", s.name, s.active, s.enabled);
+                }
+            }
+            Ok(())
+        }
+        Some(act @ ("start" | "stop" | "restart")) => {
+            let name = args.get(1).ok_or("Usage: cero services [start|stop|restart] <unit>")?;
+            service_action(name, act)?;
+            println!("Service '{name}' {act} ok");
+            Ok(())
+        }
+        _ => Err("Usage: cero services [list|start|stop|restart <unit>]".into()),
+    }
+}
+
+fn handle_waf(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("bans") => {
+            let bans = list_temp_bans();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&bans).map_err(|e| e.to_string())?);
+            } else if bans.is_empty() {
+                println!("No active temporary WAF bans");
+            } else {
+                for b in bans {
+                    println!("{:<18} hits={} expires={} reason={}", b.ip, b.hits, b.expires_at, b.reason);
+                }
+            }
+            Ok(())
+        }
+        None | Some("status") | Some("overview") => {
+            let st = get_runtime_status();
+            let ov = get_overview();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "status": st, "overview": ov }))
+                        .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "WAF running={} listen={} requests={} blocked={} logged={} sites={}",
+                    st.running, st.listen_addr, ov.total_requests, ov.blocked_requests, ov.logged_requests, ov.active_sites
+                );
+            }
+            Ok(())
+        }
+        _ => Err("Usage: cero waf [status|bans] [--json]".into()),
+    }
+}
+
+fn handle_firewall(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "add" => {
+            let direction = args.get(1).ok_or("Usage: cero firewall add <in|out> <ACCEPT|DROP|REJECT> <tcp|udp|icmp|all> [port] [comment]")?;
+            let action = args.get(2).ok_or("Missing action (ACCEPT|DROP|REJECT)")?;
+            let protocol = args.get(3).ok_or("Missing protocol (tcp|udp|icmp|all)")?;
+            let port = args.get(4).cloned().filter(|s| s != "-");
+            let comment = args.get(5).cloned();
+            let rules = cero_core::firewall::add_rule(cero_core::firewall::AddFirewallRuleRequest {
+                scope: None,
+                target_ip: None,
+                iface: None,
+                security_group: None,
+                macro_name: None,
+                direction: direction.clone(),
+                action: action.clone(),
+                protocol: protocol.clone(),
+                port,
+                src_ip: None,
+                src_port: None,
+                log_level: None,
+                comment,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?);
+            } else {
+                println!("Added firewall rule (total={})", rules.len());
+            }
+        }
+        "delete" => {
+            let id: u32 = args.get(1).and_then(|s| s.parse().ok()).ok_or("Usage: cero firewall delete <id>")?;
+            let rules = cero_core::firewall::delete_rule(id)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?);
+            } else {
+                println!("Deleted firewall rule {id} (total={})", rules.len());
+            }
+        }
+        "apply" => {
+            cero_core::firewall::apply_nftables()?;
+            println!("Applied nftables firewall rules");
+        }
+        _ => {
+            let rules = cero_core::firewall::list_rules();
+            let opts = cero_core::firewall::get_fw_options();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"options": opts, "rules": rules})).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("Firewall enabled={} rules={}", opts.enabled, rules.len());
+                for r in rules {
+                    println!("  #{} {} {} {} port={} {}", r.id, r.direction, r.action, r.protocol, r.port, r.comment);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_sdn(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("vnets") {
+        "add" => {
+            let name = args.get(1).ok_or("Usage: cero sdn add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]")?;
+            let zone_kind = args.get(2).cloned();
+            let vni = args.get(3).and_then(|s| s.parse::<u32>().ok());
+            let cidr = args.get(4).cloned();
+            let v = cero_core::sdn::add_vnet(cero_core::sdn::AddVnetRequest {
+                name: name.clone(),
+                zone: None,
+                zone_kind,
+                vni,
+                s_vlan: None,
+                peers: None,
+                cidr,
+                dhcp_range: None,
+                snat: None,
+                bgp_asn: None,
+                evpn_peers: None,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+            } else {
+                println!("Added SDN vnet '{}' ({}, vni={})", v.name, v.zone_kind, v.vni);
+            }
+        }
+        "delete" => {
+            let name = args.get(1).ok_or("Usage: cero sdn delete <name>")?;
+            cero_core::sdn::delete_vnet(name)?;
+            println!("Deleted SDN vnet '{name}'");
+        }
+        "apply" => {
+            cero_core::sdn::apply_sdn()?;
+            println!("Applied SDN configuration");
+        }
+        _ => {
+            let vnets = cero_core::sdn::list_vnets();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&vnets).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("SDN vnets={}", vnets.len());
+                for v in vnets { println!("  - {} ({}, vni={})", v.name, v.zone_kind, v.vni); }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_tasks(args: &[String], as_json: bool) -> Result<(), String> {
+    let limit: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(20).min(200);
+    let raw = std::fs::read_to_string("/var/log/cero-ve/tasks/index.json").unwrap_or_else(|_| "[]".into());
+    let items: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
+    let slice: Vec<&serde_json::Value> = items.iter().take(limit).collect();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&slice).map_err(|e| e.to_string())?);
+    } else {
+        println!("{:<10} {:<18} {:<18} {}", "STATUS", "ACTION", "TARGET", "USER");
+        for t in slice {
+            println!(
+                "{:<10} {:<18} {:<18} {}",
+                t.get("status").and_then(|v| v.as_str()).unwrap_or("-"),
+                t.get("action").and_then(|v| v.as_str()).unwrap_or("-"),
+                t.get("target").and_then(|v| v.as_str()).unwrap_or("-"),
+                t.get("user").and_then(|v| v.as_str()).unwrap_or("-")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_kv_flags(args: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let Some(rest) = a.strip_prefix("--") else {
+            return Err(format!("Unexpected positional argument '{a}' (expected --flag value)"));
+        };
+        if let Some((k, v)) = rest.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+            i += 1;
+        } else if let Some(next) = args.get(i + 1) {
+            if next.starts_with("--") {
+                map.insert(rest.to_string(), "true".to_string());
+                i += 1;
+            } else {
+                map.insert(rest.to_string(), next.clone());
+                i += 2;
+            }
+        } else {
+            map.insert(rest.to_string(), "true".to_string());
+            i += 1;
+        }
+    }
+    Ok(map)
 }
 
 fn parse_id(raw: Option<&String>) -> Result<u32, String> {
@@ -368,13 +899,52 @@ fn print_help() {
     println!(
         "cero v{} - Official Cero VE Administration CLI (replaces qm/pct/pvesm/pvecm)\n\n\
          Commands:\n\
-         \x20 cero status\n\
-         \x20 cero vm [list|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup] ...\n\
-         \x20 cero ct [list|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
-         \x20 cero storage [list|disks|sync-mounts]\n\
-         \x20 cero backup [list|restore <archive>]\n\
-         \x20 cero cluster [status|apply-synced]\n\
-         \x20 cero ha status",
+         \x20 cero status [--json]\n\
+         \x20 cero vm [list|create --name N ...|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup] ...\n\
+         \x20 cero ct [list|create --name N ...|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
+         \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
+         \x20 cero user [list|add <username> <role> <password|-> [comment]|delete <username>] [--json]\n\
+         \x20 cero backup [list|restore <archive>|delete <archive>] [--json]\n\
+         \x20 cero services [list|start|stop|restart <unit>] [--json]\n\
+         \x20 cero waf [status|bans] [--json]\n\
+         \x20 cero tasks [limit] [--json]\n\
+         \x20 cero audit [limit] [--json]\n\
+         \x20 cero cluster [status|apply-synced] [--json]\n\
+         \x20 cero ha status [--json]\n\
+         \x20 cero stonith [list|fence <node> <status|reset|off>] [--json]\n\
+         \x20 cero qdevice [status] [--json]\n\
+         \x20 cero firewall [status|list|add <in|out> <ACCEPT|DROP|REJECT> <proto> [port] [comment]|delete <id>|apply] [--json]\n\
+         \x20 cero sdn [vnets|list|add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]|delete <name>|apply] [--json]",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_kv_flags, strip_json_flag};
+
+    #[test]
+    fn strips_json_flag_anywhere() {
+        let (args, is_json) = strip_json_flag(vec!["vm".into(), "--json".into(), "list".into()]);
+        assert!(is_json);
+        assert_eq!(args, vec!["vm", "list"]);
+        let (args2, is_json2) = strip_json_flag(vec!["status".into()]);
+        assert!(!is_json2);
+        assert_eq!(args2, vec!["status"]);
+    }
+
+    #[test]
+    fn parses_kv_flags_forms() {
+        let f = parse_kv_flags(&[
+            "--name".into(), "web1".into(),
+            "--cores=4".into(),
+            "--onboot".into(),
+            "--password".into(), "-".into(),
+        ]).unwrap();
+        assert_eq!(f.get("name").map(String::as_str), Some("web1"));
+        assert_eq!(f.get("cores").map(String::as_str), Some("4"));
+        assert_eq!(f.get("onboot").map(String::as_str), Some("true"));
+        assert_eq!(f.get("password").map(String::as_str), Some("-"));
+        assert!(parse_kv_flags(&["bare".into()]).is_err());
+    }
 }

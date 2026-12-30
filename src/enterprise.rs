@@ -71,13 +71,20 @@ pub struct QuorumStatus {
 // --- Ceph Distributed Storage ---
 
 pub fn ceph_status() -> CephOverview {
-    let Ok(out) = Command::new("ceph").args(["-s"]).output() else {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "-s"]).output() else {
         return CephOverview {
             installed: false,
             health: "NOT_INSTALLED".into(),
             summary: "Ceph CLI not installed. Click 'Install Ceph' or run apt install ceph.".into(),
         };
     };
+    if out.status.code() == Some(127) {
+        return CephOverview {
+            installed: false,
+            health: "NOT_INSTALLED".into(),
+            summary: "Ceph CLI not installed. Click 'Install Ceph' or run apt install ceph.".into(),
+        };
+    }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let health = if text.contains("HEALTH_OK") {
         "HEALTH_OK"
@@ -173,7 +180,7 @@ pub struct CephPoolView {
 }
 
 pub fn list_ceph_pools() -> Vec<CephPoolView> {
-    let Ok(out) = Command::new("ceph").args(["osd", "lspools"]).output() else {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "osd", "lspools"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -479,7 +486,7 @@ pub fn delete_ceph_pool(name: &str) -> Result<String, String> {
 }
 
 pub fn list_ceph_osds() -> Vec<serde_json::Value> {
-    let Ok(out) = Command::new("ceph").args(["osd", "tree", "-f", "json"]).output() else {
+    let Ok(out) = Command::new("timeout").args(["-k", "2", "5", "ceph", "osd", "tree", "-f", "json"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -575,7 +582,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
             continue;
         }
         let _ = tokio::process::Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), "mkdir -p /etc/ceph /var/lib/ceph/bootstrap-osd"])
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("root@{host}"), "mkdir -p /etc/ceph /var/lib/ceph/bootstrap-osd"])
             .status()
             .await;
         for (src, dst) in [
@@ -586,20 +593,20 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
         ] {
             if std::path::Path::new(src).exists() {
                 let _ = tokio::process::Command::new("scp")
-                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", src, &format!("root@{host}:{dst}")])
+                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), src, &format!("root@{host}:{dst}")])
                     .status()
                     .await;
             }
         }
         let _ = tokio::process::Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), "chmod 600 /etc/ceph/admin.secret /var/lib/ceph/bootstrap-osd/ceph.keyring 2>/dev/null || true; chown -R ceph:ceph /var/lib/ceph /etc/ceph 2>/dev/null || true"])
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("root@{host}"), "chmod 600 /etc/ceph/admin.secret /var/lib/ceph/bootstrap-osd/ceph.keyring 2>/dev/null || true; chown -R ceph:ceph /var/lib/ceph /etc/ceph 2>/dev/null || true"])
             .status()
             .await;
 
         // Promote peer into a Ceph MON + MGR HA member when Ceph is installed and its MON keyring does not exist yet.
         let mon_state = tokio::process::Command::new("ssh")
             .args([
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("which ceph-mon >/dev/null 2>&1 || echo NO_CEPH; test -f '/var/lib/ceph/mon/ceph-{peer_name}/keyring' && echo HAS_MON || echo NEED_MON"),
             ])
@@ -626,7 +633,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
                 return Err(format!("Ceph mon getmap failed for '{peer_name}': {}", String::from_utf8_lossy(&add_out.stderr).trim()));
             }
             let monmap_scp = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/tmp/cero-monmap", "/tmp/cero-mon.keyring", &format!("root@{host}:/tmp/")])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), "/tmp/cero-monmap", "/tmp/cero-mon.keyring", &format!("root@{host}:/tmp/")])
                 .status()
                 .await;
             let _ = fs::remove_file("/tmp/cero-monmap");
@@ -645,7 +652,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
             let next_conf = update_ceph_conf_mons(&conf, &next_members, &next_hosts);
             let _ = fs::write("/etc/ceph/ceph.conf", &next_conf);
             let _ = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
                 .status()
                 .await;
             let init_cmd = format!(
@@ -660,7 +667,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
                  systemctl enable --now 'ceph-mgr@{peer_name}'"
             );
             let mon_out = tokio::process::Command::new("ssh")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &init_cmd])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("root@{host}"), &init_cmd])
                 .output()
                 .await
                 .map_err(|e| format!("Failed starting Ceph MON/MGR on '{peer_name}': {e}"))?;
@@ -679,7 +686,7 @@ pub async fn sync_ceph_to_cluster() -> Result<usize, String> {
         let _ = tokio::process::Command::new("ceph").args(["mon", "enable-msgr2"]).status().await;
         for (_, host) in &joined_peers {
             let _ = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(host), "-o", crate::cluster::cluster_ssh_kh(host), "/etc/ceph/ceph.conf", &format!("root@{host}:/etc/ceph/ceph.conf")])
                 .status()
                 .await;
         }
@@ -725,8 +732,35 @@ pub fn quorum_status() -> QuorumStatus {
     }
 }
 
-pub fn render_corosync_conf() -> Result<String, String> {
-    let cluster = load_cluster().ok_or_else(|| "Create a cluster first".to_string())?;
+const QDEVICE_FILE: &str = "/etc/cero-ve/qdevice.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QDeviceConfig {
+    pub host: String,
+    #[serde(default = "default_qdev_port")]
+    pub port: u16,
+    #[serde(default = "default_qdev_algo")]
+    pub algorithm: String,
+}
+
+fn default_qdev_port() -> u16 {
+    5403
+}
+
+fn default_qdev_algo() -> String {
+    "ffsplit".into()
+}
+
+pub fn load_qdevice_config() -> Option<QDeviceConfig> {
+    fs::read_to_string(QDEVICE_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+pub fn render_corosync_conf_with_qdevice(
+    cluster: &crate::cluster::ClusterState,
+    qdev: Option<&QDeviceConfig>,
+) -> String {
     let mut conf = format!(
         "totem {{\n  version: 2\n  cluster_name: {}\n  transport: knet\n  crypto_cipher: aes256\n  crypto_hash: sha256\n}}\n\nnodelist {{\n",
         cluster.cluster_name
@@ -750,12 +784,71 @@ pub fn render_corosync_conf() -> Result<String, String> {
             idx + 1
         ));
     }
-    if cluster.nodes.len() == 2 {
+    if let Some(q) = qdev {
+        conf.push_str(&format!(
+            "}}\n\nquorum {{\n  provider: corosync_votequorum\n  device {{\n    model: net\n    votes: 1\n    net {{\n      host: {}\n      port: {}\n      algorithm: {}\n    }}\n  }}\n}}\n",
+            q.host.trim(),
+            q.port,
+            q.algorithm.trim()
+        ));
+    } else if cluster.nodes.len() == 2 {
         conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n  two_node: 1\n  wait_for_all: 1\n}\n");
     } else {
         conf.push_str("}\n\nquorum {\n  provider: corosync_votequorum\n}\n");
     }
-    Ok(conf)
+    conf
+}
+
+pub fn render_corosync_conf() -> Result<String, String> {
+    let cluster = load_cluster().ok_or_else(|| "Create a cluster first".to_string())?;
+    let qdev = load_qdevice_config();
+    Ok(render_corosync_conf_with_qdevice(&cluster, qdev.as_ref()))
+}
+
+pub fn configure_qdevice(host: &str, port: u16, algorithm: &str) -> Result<QDeviceConfig, String> {
+    let h = host.trim();
+    if h.is_empty() || h.starts_with('-') || !h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
+        return Err("Invalid QDevice host".into());
+    }
+    if port == 0 {
+        return Err("Invalid QDevice port".into());
+    }
+    let algo = match algorithm.trim().to_ascii_lowercase().as_str() {
+        "lms" => "lms",
+        "ffsplit" | "" => "ffsplit",
+        _ => return Err("QDevice algorithm must be 'ffsplit' or 'lms'".into()),
+    };
+    let cfg = QDeviceConfig {
+        host: h.to_string(),
+        port,
+        algorithm: algo.into(),
+    };
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(std::path::Path::new(QDEVICE_FILE), &json)?;
+    Ok(cfg)
+}
+
+pub fn remove_qdevice() -> Result<(), String> {
+    let _ = fs::remove_file(QDEVICE_FILE);
+    Ok(())
+}
+
+pub fn qdevice_status() -> serde_json::Value {
+    let installed = Command::new("which")
+        .arg("corosync-qdevice")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let active = Command::new("systemctl")
+        .args(["is-active", "corosync-qdevice"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false);
+    serde_json::json!({
+        "installed": installed,
+        "active": active,
+        "config": load_qdevice_config(),
+    })
 }
 
 pub fn init_corosync() -> Result<String, String> {
@@ -892,8 +985,8 @@ pub fn ceph_rgw_status() -> serde_json::Value {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
         .unwrap_or(false);
-    let status_json = Command::new("ceph")
-        .args(["status", "-f", "json"])
+    let status_json = Command::new("timeout")
+        .args(["-k", "2", "5", "ceph", "status", "-f", "json"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -919,14 +1012,22 @@ pub fn ceph_rgw_status() -> serde_json::Value {
 // --- External Auth Realms (LDAP / AD / OIDC) ---
 
 pub fn list_realms() -> Vec<AuthRealm> {
-    fs::read_to_string(REALMS_FILE)
+    let mut list: Vec<AuthRealm> = fs::read_to_string(REALMS_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for r in &mut list {
+        r.client_secret = crate::auth::unseal_secret_or_empty(&r.client_secret, "realms.client_secret");
+    }
+    list
 }
 
 fn save_realms(list: &[AuthRealm]) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    let mut disk = list.to_vec();
+    for r in &mut disk {
+        r.client_secret = crate::auth::seal_secret(&r.client_secret)?;
+    }
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(std::path::Path::new(REALMS_FILE), &json)
 }
 
@@ -936,10 +1037,7 @@ pub fn add_realm(req: AddRealmRequest) -> Result<AuthRealm, String> {
         "ldap" | "ad" | "oidc" => req.kind.trim().to_string(),
         _ => return Err("Realm type must be ldap, ad, or oidc".into()),
     };
-    let endpoint = req.endpoint.trim().to_string();
-    if endpoint.is_empty() || endpoint.contains('\n') {
-        return Err("Endpoint / Issuer URL is required".into());
-    }
+    let endpoint = crate::auth::validate_realm_endpoint(&kind, &req.endpoint)?;
     let mut list = list_realms();
     if list.iter().any(|r| r.name == name) {
         return Err(format!("Realm '{name}' already exists"));
@@ -952,7 +1050,7 @@ pub fn add_realm(req: AddRealmRequest) -> Result<AuthRealm, String> {
         base_dn_or_client: req.base_dn_or_client.trim().to_string(),
         client_secret: req.client_secret.unwrap_or_default().trim().to_string(),
         default_role: req.default_role.unwrap_or_else(|| "PVEAuditor".into()),
-        tls_verify: req.tls_verify.unwrap_or(!ca_cert_path.is_empty()),
+        tls_verify: req.tls_verify.unwrap_or(true),
         ca_cert_path,
     };
     list.push(item.clone());
@@ -969,10 +1067,12 @@ pub fn delete_realm(name: &str) -> Result<(), String> {
 // --- ACME / Let's Encrypt TLS ---
 
 pub fn get_acme_config() -> AcmeConfig {
-    fs::read_to_string(ACME_FILE)
+    let mut cfg: AcmeConfig = fs::read_to_string(ACME_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.dns_api_token = crate::auth::unseal_secret_or_empty(&cfg.dns_api_token, "acme.dns_api_token");
+    cfg
 }
 
 pub fn save_acme_config(mut cfg: AcmeConfig) -> Result<AcmeConfig, String> {
@@ -989,7 +1089,9 @@ pub fn save_acme_config(mut cfg: AcmeConfig) -> Result<AcmeConfig, String> {
     } else {
         "http-01".into()
     };
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut disk = cfg.clone();
+    disk.dns_api_token = crate::auth::seal_secret(&disk.dns_api_token)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(std::path::Path::new(ACME_FILE), &json)?;
     Ok(cfg)
 }

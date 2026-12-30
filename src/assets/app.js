@@ -106,11 +106,13 @@ async function refreshAll(silent = false) {
       h.lastMs = nowMs;
       h.cpuPct = cpuPct;
       const mMax = (v.memory_mb || 512) * 1024 * 1024;
-      h.cpu.push(cpuPct);
-      h.mem.push(running ? Math.min(100, pct(v.mem_used_bytes || 0, mMax)) : 0);
-      h.net.push(netKbps);
-      h.io.push(ioKbps);
-      if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.net.shift(); h.io.shift(); }
+      if (state.guestHistRange === "hour" || state.scopeType !== "vm" || String(state.scopeId) !== String(v.id)) {
+        h.cpu.push(cpuPct);
+        h.mem.push(running ? Math.min(100, pct(v.mem_used_bytes || 0, mMax)) : 0);
+        h.net.push(netKbps);
+        h.io.push(ioKbps);
+        if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.net.shift(); h.io.shift(); }
+      }
     }
     state.containers = cts.data || [];
     for (const c of state.containers) {
@@ -136,11 +138,13 @@ async function refreshAll(silent = false) {
       h.lastMs = nowMs;
       h.cpuPct = cpuPct;
       const mMax = (c.memory_max_mb || 512) * 1024 * 1024;
-      h.cpu.push(cpuPct);
-      h.mem.push(running ? Math.min(100, pct(c.memory_used_bytes || 0, mMax)) : 0);
-      h.net.push(netKbps);
-      h.io.push(ioKbps);
-      if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.net.shift(); h.io.shift(); }
+      if (state.guestHistRange === "hour" || state.scopeType !== "ct" || state.scopeId !== c.name) {
+        h.cpu.push(cpuPct);
+        h.mem.push(running ? Math.min(100, pct(c.memory_used_bytes || 0, mMax)) : 0);
+        h.net.push(netKbps);
+        h.io.push(ioKbps);
+        if (h.cpu.length > 40) { h.cpu.shift(); h.mem.shift(); h.net.shift(); h.io.shift(); }
+      }
     }
     if ((state.clusterPeers || []).length && (Date.now() - (state.lastClusterTasksMs || 0) > SLOW_POLL_MS || !silent)) {
       state.lastClusterTasksMs = Date.now();
@@ -212,17 +216,18 @@ function collectLazyFetches(sc, tb) {
     if ((sc === "vm" || sc === "ct") && tb === "summary") {
       lazy.push(api("/ha").then((r) => { state.ha = r.data || []; }).catch(() => {}));
       if (!state.wafConfig) lazy.push(api("/waf/config").then((r) => { if (r.data) state.wafConfig = r.data; }).catch(() => {}));
+      const gr = state.guestHistRange || "hour";
       if (sc === "vm") {
         const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
-        lazy.push(api(`/vms/${state.scopeId}/rrd`).then((r) => {
+        lazy.push(api(`/vms/${state.scopeId}/rrd?range=${encodeURIComponent(gr)}`).then((r) => {
           const h = (state.vmHistory[state.scopeId] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
-          hydrateGuestRrd(h, r.data || [], (vm?.sockets || 1) * (vm?.cores || 1));
+          hydrateGuestRrd(h, r.data || [], (vm?.sockets || 1) * (vm?.cores || 1), gr !== "hour");
         }).catch(() => {}));
       } else {
         const ct = state.containers.find((c) => c.name === state.scopeId);
-        lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/rrd`).then((r) => {
+        lazy.push(api(`/containers/${encodeURIComponent(state.scopeId)}/rrd?range=${encodeURIComponent(gr)}`).then((r) => {
           const h = (state.ctHistory[state.scopeId] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
-          hydrateGuestRrd(h, r.data || [], ct?.cores || 1);
+          hydrateGuestRrd(h, r.data || [], ct?.cores || 1, gr !== "hour");
         }).catch(() => {}));
       }
     }
@@ -263,6 +268,8 @@ function collectLazyFetches(sc, tb) {
       lazy.push(api("/ha/affinity").then((r) => { state.haAffinity = r.data || []; }).catch(() => {}));
       lazy.push(api("/ha/maintenance").then((r) => { state.haMaintenance = r.data || { maintenance_nodes: [] }; }).catch(() => {}));
       lazy.push(api("/ha/watchdog").then((r) => { state.haWatchdog = { ...(r.data || {}), device_present: Boolean(r.device_present) }; }).catch(() => {}));
+      lazy.push(api("/cluster/stonith").then((r) => { state.stonithDevices = r.data || []; }).catch(() => {}));
+      lazy.push(api("/cluster/qdevice").then((r) => { state.qdeviceStatus = r.data || null; }).catch(() => {}));
     }
     if ((sc === "datacenter" || sc === "node") && tb === "firewall") {
       lazy.push(api("/firewall").then((r) => { state.firewall = r.data || []; }).catch(() => {}));
@@ -323,6 +330,7 @@ function collectLazyFetches(sc, tb) {
       lazy.push(api("/storage/zfs").then((r) => { state.zfsPools = r.data || []; state.zfsSnaps = r.snapshots || []; }).catch(() => {}));
       lazy.push(api("/storage/lvmthin").then((r) => { state.lvmThin = r.data || []; }).catch(() => {}));
       lazy.push(api("/storage/iscsi").then((r) => { state.iscsi = r.data || []; }).catch(() => {}));
+      lazy.push(api("/storage/multipath").then((r) => { state.multipath = r.data || []; }).catch(() => {}));
       lazy.push(api("/esxi/sources").then((r) => { state.esxiSources = r.data || []; }).catch(() => {}));
     }
     if (sc === "datacenter" && tb === "acme") {
@@ -2023,6 +2031,24 @@ function bindEvents() {
     if (histRange) {
       state.historyRange = histRange.dataset.histRange;
       await refreshAll(); return;
+    }
+    const gHistRange = e.target.closest("[data-guest-hist-range]");
+    if (gHistRange) {
+      state.guestHistRange = gHistRange.dataset.guestHistRange;
+      try {
+        if (state.scopeType === "vm") {
+          const vm = state.vms.find((v) => String(v.id) === String(state.scopeId));
+          const r = await api(`/vms/${state.scopeId}/rrd?range=${encodeURIComponent(state.guestHistRange)}`);
+          const h = (state.vmHistory[state.scopeId] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
+          hydrateGuestRrd(h, r.data || [], (vm?.sockets || 1) * (vm?.cores || 1), true);
+        } else if (state.scopeType === "ct") {
+          const ct = state.containers.find((c) => c.name === state.scopeId);
+          const r = await api(`/containers/${encodeURIComponent(state.scopeId)}/rrd?range=${encodeURIComponent(state.guestHistRange)}`);
+          const h = (state.ctHistory[state.scopeId] ||= { cpu: [], mem: [], net: [], io: [], lastCpu: null, lastIo: null, lastNet: null, lastMs: 0, cpuPct: 0 });
+          hydrateGuestRrd(h, r.data || [], ct?.cores || 1, true);
+        }
+      } catch (err) { state.error = err.message; }
+      renderMain(); return;
     }
     if (await handleDcClick(e, evCtx)) return;
     if (await handleNodeClick(e, evCtx)) return;

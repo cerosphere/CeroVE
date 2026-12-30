@@ -224,7 +224,7 @@ fn escape_ldap_dn_value(s: &str) -> String {
     out
 }
 
-fn write_secret_new_file(path: &str, content: &[u8]) -> Result<(), String> {
+pub fn write_secret_new_file(path: &str, content: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -348,6 +348,116 @@ fn base64url_decode(s: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+pub const MASTER_KEY_FILE: &str = "/etc/cero-ve/.master.key";
+const SECRET_ENC_PREFIX: &str = "cero-enc:v1:";
+const SECRET_ENC_AAD: &[u8] = b"cero-secret-v1";
+
+fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
+    let h = raw.trim();
+    if h.len() != 64 {
+        return Err("Master key must be 64 hex chars".into());
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "Master key contains invalid hex".to_string())?;
+    }
+    Ok(out)
+}
+
+fn load_or_create_master_key_at(path: &Path) -> Result<[u8; 32], String> {
+    if path.is_file() {
+        let raw = fs::read_to_string(path).map_err(|e| format!("Failed reading master key: {e}"))?;
+        return parse_hex_32(&raw);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let hex = random_hex(32);
+    let key = parse_hex_32(&hex)?;
+    match write_secret_new_file(&path.to_string_lossy(), hex.as_bytes()) {
+        Ok(()) => Ok(key),
+        Err(_) if path.is_file() => {
+            let raw = fs::read_to_string(path).map_err(|e| format!("Failed reading master key: {e}"))?;
+            parse_hex_32(&raw)
+        }
+        Err(e) => Err(format!("Failed creating master key: {e}")),
+    }
+}
+
+pub fn seal_secret_with_key(plain: &str, key_bytes: &[u8; 32]) -> Result<String, String> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    use ring::rand::{SecureRandom, SystemRandom};
+    if plain.is_empty() || plain.starts_with(SECRET_ENC_PREFIX) {
+        return Ok(plain.to_string());
+    }
+    let mut nonce_bytes = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| "Master secret nonce RNG failed".to_string())?;
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| "Master secret key init failed".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let mut buf = plain.as_bytes().to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_bytes),
+        Aad::from(SECRET_ENC_AAD),
+        &mut buf,
+    )
+    .map_err(|_| "Master secret encryption failed".to_string())?;
+    let mut packed = Vec::with_capacity(12 + buf.len());
+    packed.extend_from_slice(&nonce_bytes);
+    packed.extend_from_slice(&buf);
+    Ok(format!("{SECRET_ENC_PREFIX}{}", base64url_nopad(&packed)))
+}
+
+pub fn unseal_secret_with_key(val: &str, key_bytes: &[u8; 32]) -> Result<String, String> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    let Some(b64) = val.strip_prefix(SECRET_ENC_PREFIX) else {
+        return Ok(val.to_string());
+    };
+    let mut packed = base64url_decode(b64).map_err(|_| "Corrupt sealed secret encoding".to_string())?;
+    if packed.len() < 12 + 16 {
+        return Err("Corrupt sealed secret length".into());
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&packed[..12]);
+    let mut ct = packed.split_off(12);
+    let unbound = UnboundKey::new(&AES_256_GCM, key_bytes)
+        .map_err(|_| "Master secret key init failed".to_string())?;
+    let key = LessSafeKey::new(unbound);
+    let pt = key
+        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(SECRET_ENC_AAD), &mut ct)
+        .map_err(|_| "Failed decrypting sealed secret (wrong key or tampered data)".to_string())?;
+    String::from_utf8(pt.to_vec()).map_err(|_| "Sealed secret is not valid UTF-8".to_string())
+}
+
+pub fn seal_secret(plain: &str) -> Result<String, String> {
+    if plain.is_empty() || plain.starts_with(SECRET_ENC_PREFIX) {
+        return Ok(plain.to_string());
+    }
+    let key = load_or_create_master_key_at(Path::new(MASTER_KEY_FILE))?;
+    seal_secret_with_key(plain, &key)
+}
+
+pub fn unseal_secret(val: &str) -> Result<String, String> {
+    if !val.starts_with(SECRET_ENC_PREFIX) {
+        return Ok(val.to_string());
+    }
+    let key = load_or_create_master_key_at(Path::new(MASTER_KEY_FILE))?;
+    unseal_secret_with_key(val, &key)
+}
+
+pub fn unseal_secret_or_empty(val: &str, ctx: &str) -> String {
+    match unseal_secret(val) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cero-ve secret decrypt failed ({ctx}): {e}");
+            String::new()
+        }
+    }
+}
+
 /// Optional live LDAP/OIDC external realm check when configured under Realms; returns (role, realm_name).
 pub fn validate_ca_cert_path(raw: &str) -> Result<String, String> {
     let p = raw.trim();
@@ -369,6 +479,130 @@ fn apply_ldap_tls_env(cmd: &mut std::process::Command, realm: &crate::enterprise
     }
 }
 
+pub fn validate_realm_endpoint(kind: &str, raw: &str) -> Result<String, String> {
+    let ep = raw.trim();
+    if ep.is_empty()
+        || ep.starts_with('-')
+        || ep.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Invalid realm endpoint URL".into());
+    }
+    let ok = match kind {
+        "ldap" | "ad" => ep.starts_with("ldaps://") || ep.starts_with("ldap://"),
+        "oidc" => ep.starts_with("https://") || ep.starts_with("http://"),
+        _ => false,
+    };
+    if !ok {
+        return Err("Realm endpoint scheme does not match realm kind".into());
+    }
+    Ok(ep.to_string())
+}
+
+/// Verifies a JWT signature (`RS256` or `ES256`) against a JWKS JSON document. Rejects `alg: none` and HS* confusion.
+pub fn verify_jwt_with_jwks(id_token: &str, jwks: &serde_json::Value) -> Result<(), String> {
+    let mut parts = id_token.split('.');
+    let h_b64 = parts.next().ok_or("Malformed JWT")?;
+    let p_b64 = parts.next().ok_or("Malformed JWT")?;
+    let s_b64 = parts.next().ok_or("Malformed JWT signature")?;
+    if parts.next().is_some() {
+        return Err("Malformed JWT segment count".into());
+    }
+    let header_bytes = base64url_decode(h_b64).map_err(|_| "Invalid JWT header encoding")?;
+    let header: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|_| "Invalid JWT header JSON")?;
+    let alg = header.get("alg").and_then(|v| v.as_str()).unwrap_or("");
+    let kid = header.get("kid").and_then(|v| v.as_str());
+    if !matches!(alg, "RS256" | "ES256") {
+        return Err(format!("Unsupported OIDC JWT alg '{alg}' (expected RS256 or ES256)"));
+    }
+    let sig = base64url_decode(s_b64).map_err(|_| "Invalid JWT signature encoding")?;
+    let signed_msg = format!("{h_b64}.{p_b64}");
+    let keys = jwks.get("keys").and_then(|v| v.as_array()).ok_or("JWKS missing keys array")?;
+    let want_kty = if alg == "RS256" { "RSA" } else { "EC" };
+    let candidates: Vec<&serde_json::Value> = keys
+        .iter()
+        .filter(|k| {
+            k.get("kty").and_then(|v| v.as_str()) == Some(want_kty)
+                && match kid {
+                    Some(id) => k.get("kid").and_then(|v| v.as_str()) == Some(id),
+                    None => true,
+                }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err("No matching JWK found for OIDC id_token".into());
+    }
+    for jwk in candidates {
+        let ok = if alg == "RS256" {
+            let (Some(n_s), Some(e_s)) = (jwk.get("n").and_then(|v| v.as_str()), jwk.get("e").and_then(|v| v.as_str())) else { continue };
+            let (Ok(n), Ok(e)) = (base64url_decode(n_s), base64url_decode(e_s)) else { continue };
+            ring::signature::RsaPublicKeyComponents { n, e }
+                .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signed_msg.as_bytes(), &sig)
+                .is_ok()
+        } else {
+            if jwk.get("crv").and_then(|v| v.as_str()) != Some("P-256") {
+                continue;
+            }
+            let (Some(x_s), Some(y_s)) = (jwk.get("x").and_then(|v| v.as_str()), jwk.get("y").and_then(|v| v.as_str())) else { continue };
+            let (Ok(x), Ok(y)) = (base64url_decode(x_s), base64url_decode(y_s)) else { continue };
+            if x.len() != 32 || y.len() != 32 {
+                continue;
+            }
+            let mut sec1 = Vec::with_capacity(65);
+            sec1.push(0x04);
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, sec1)
+                .verify(signed_msg.as_bytes(), &sig)
+                .is_ok()
+        };
+        if ok {
+            return Ok(());
+        }
+    }
+    Err("OIDC id_token signature verification failed".into())
+}
+
+pub fn validate_oidc_id_claims(
+    id_tok: &str,
+    expected_issuer: &str,
+    expected_client_id: &str,
+    expected_nonce: &str,
+    now_secs: u64,
+) -> Result<(), String> {
+    let payload_b64 = id_tok.split('.').nth(1).ok_or("Malformed OIDC id_token")?;
+    let bytes = base64url_decode(payload_b64).map_err(|_| "Invalid OIDC id_token encoding")?;
+    let claims: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "Invalid OIDC id_token JSON")?;
+    if !expected_nonce.is_empty() {
+        let claim_nonce = claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+        if !constant_time_eq(claim_nonce, expected_nonce) {
+            return Err("OIDC id_token nonce mismatch".into());
+        }
+    }
+    let iss = claims.get("iss").and_then(|v| v.as_str()).unwrap_or("").trim_end_matches('/');
+    let exp_iss = expected_issuer.trim().trim_end_matches('/');
+    if iss.is_empty() || !iss.eq_ignore_ascii_case(exp_iss) {
+        return Err("OIDC id_token issuer mismatch".into());
+    }
+    if !expected_client_id.trim().is_empty() {
+        let aud_ok = match claims.get("aud") {
+            Some(serde_json::Value::String(s)) => s == expected_client_id.trim(),
+            Some(serde_json::Value::Array(arr)) => {
+                arr.iter().any(|x| x.as_str() == Some(expected_client_id.trim()))
+            }
+            _ => false,
+        };
+        if !aud_ok {
+            return Err("OIDC id_token audience mismatch".into());
+        }
+    }
+    let exp = claims.get("exp").and_then(|v| v.as_u64()).ok_or("OIDC id_token missing exp")?;
+    if now_secs > exp.saturating_add(60) {
+        return Err("OIDC id_token expired".into());
+    }
+    Ok(())
+}
+
 pub fn verify_external_realm(username: &str, password: &str, realm_filter: Option<&str>) -> Option<(String, String)> {
     if password.is_empty() || password.contains('\0') {
         return None;
@@ -384,6 +618,9 @@ pub fn verify_external_realm(username: &str, password: &str, realm_filter: Optio
             }
         }
         if realm.kind == "ldap" || realm.kind == "ad" {
+            let Ok(endpoint) = validate_realm_endpoint(&realm.kind, &realm.endpoint) else {
+                continue;
+            };
             let bind_dn = if realm.kind == "ad" {
                 format!("{clean_user}@{}", realm.base_dn_or_client)
             } else {
@@ -397,7 +634,7 @@ pub fn verify_external_realm(username: &str, password: &str, realm_filter: Optio
             let mut lcmd = std::process::Command::new("ldapwhoami");
             apply_ldap_tls_env(&mut lcmd, &realm);
             let out = lcmd
-                .args(["-x", "-H", &realm.endpoint, "-D", &bind_dn, "-y", &pw_path])
+                .args(["-x", "-H", &endpoint, "-D", &bind_dn, "-y", &pw_path])
                 .output();
             let _ = fs::remove_file(&pw_path);
             if let Ok(out) = out {
@@ -1423,18 +1660,27 @@ impl AuthStore {
             .into_iter()
             .find(|r| r.name == realm_name && r.kind == "oidc")
             .ok_or("OIDC realm missing")?;
-        let disc_url = format!("{}/.well-known/openid-configuration", realm.endpoint.trim_end_matches('/'));
+        let issuer = validate_realm_endpoint("oidc", &realm.endpoint)?;
+        if realm.tls_verify && issuer.starts_with("http://") {
+            return Err("OIDC issuer must use HTTPS when tls_verify is enabled".into());
+        }
+        let disc_url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         if !valid_oidc_http_url(&disc_url) {
             return Err("Invalid OIDC issuer URL".into());
         }
-        let disc_out = tokio::process::Command::new("curl")
-            .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "5", "--", &disc_url])
+        let mut disc_cmd = tokio::process::Command::new("curl");
+        disc_cmd.args(["-sf", "--proto", "=https,http", "--max-time", "5"]);
+        if !realm.ca_cert_path.trim().is_empty() {
+            disc_cmd.args(["--cacert", realm.ca_cert_path.trim()]);
+        }
+        let disc_out = disc_cmd
+            .args(["--", &disc_url])
             .output()
             .await
             .map_err(|e| format!("OIDC discovery failed: {e}"))?;
         let doc: serde_json::Value = serde_json::from_slice(&disc_out.stdout).map_err(|_| "Invalid OIDC discovery".to_string())?;
-        let token_ep = doc.get("token_endpoint").and_then(|v| v.as_str()).filter(|u| valid_oidc_http_url(u)).ok_or("Missing or invalid token_endpoint")?;
-        let userinfo_ep = doc.get("userinfo_endpoint").and_then(|v| v.as_str()).filter(|u| valid_oidc_http_url(u)).ok_or("Missing or invalid userinfo_endpoint")?;
+        let token_ep = doc.get("token_endpoint").and_then(|v| v.as_str()).filter(|u| valid_oidc_http_url(u) && (!realm.tls_verify || u.starts_with("https://"))).ok_or("Missing or invalid token_endpoint")?;
+        let userinfo_ep = doc.get("userinfo_endpoint").and_then(|v| v.as_str()).filter(|u| valid_oidc_http_url(u) && (!realm.tls_verify || u.starts_with("https://"))).ok_or("Missing or invalid userinfo_endpoint")?;
         let mut form = format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
             url_encode(code),
@@ -1445,8 +1691,13 @@ impl AuthStore {
         if !realm.client_secret.is_empty() {
             form.push_str(&format!("&client_secret={}", url_encode(&realm.client_secret)));
         }
-        let mut tok_child = tokio::process::Command::new("curl")
-            .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "8", "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "--data-binary", "@-", "--", token_ep])
+        let mut tok_cmd = tokio::process::Command::new("curl");
+        tok_cmd.args(["-sf", "--proto", "=https,http", "--max-time", "8", "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "--data-binary", "@-"]);
+        if !realm.ca_cert_path.trim().is_empty() {
+            tok_cmd.args(["--cacert", realm.ca_cert_path.trim()]);
+        }
+        let mut tok_child = tok_cmd
+            .args(["--", token_ep])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1457,25 +1708,50 @@ impl AuthStore {
         }
         let tok_out = tok_child.wait_with_output().await.map_err(|e| format!("OIDC token exchange failed: {e}"))?;
         let tok_json: serde_json::Value = serde_json::from_slice(&tok_out.stdout).map_err(|_| "Invalid OIDC token response".to_string())?;
-        if !pending.nonce.is_empty() {
-            if let Some(id_tok) = tok_json.get("id_token").and_then(|v| v.as_str()) {
-                if let Some(payload_b64) = id_tok.split('.').nth(1) {
-                    if let Ok(bytes) = base64url_decode(payload_b64) {
-                        if let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                            let claim_nonce = claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
-                            if !constant_time_eq(claim_nonce, &pending.nonce) {
-                                return Err("OIDC id_token nonce mismatch".into());
-                            }
-                        }
-                    }
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        match tok_json.get("id_token").and_then(|v| v.as_str()) {
+            Some(id_tok) => {
+                let jwks_uri = doc
+                    .get("jwks_uri")
+                    .and_then(|v| v.as_str())
+                    .filter(|u| valid_oidc_http_url(u) && (!realm.tls_verify || u.starts_with("https://")))
+                    .ok_or("Missing or invalid jwks_uri for OIDC signature verification")?;
+                let mut jwks_cmd = tokio::process::Command::new("curl");
+                jwks_cmd.args(["-sf", "--proto", "=https,http", "--max-time", "5"]);
+                if !realm.ca_cert_path.trim().is_empty() {
+                    jwks_cmd.args(["--cacert", realm.ca_cert_path.trim()]);
                 }
+                let jwks_out = jwks_cmd
+                    .args(["--", jwks_uri])
+                    .output()
+                    .await
+                    .map_err(|e| format!("OIDC JWKS fetch failed: {e}"))?;
+                if !jwks_out.status.success() {
+                    return Err("Failed fetching OIDC JWKS".into());
+                }
+                let jwks: serde_json::Value = serde_json::from_slice(&jwks_out.stdout)
+                    .map_err(|_| "Invalid OIDC JWKS JSON".to_string())?;
+                verify_jwt_with_jwks(id_tok, &jwks)?;
+                validate_oidc_id_claims(id_tok, &issuer, &realm.base_dn_or_client, &pending.nonce, now_s)?;
             }
+            None if !pending.nonce.is_empty() => {
+                return Err("OIDC token response missing id_token".into());
+            }
+            None => {}
         }
         let access = tok_json.get("access_token").and_then(|v| v.as_str()).ok_or("Missing access_token")?;
         let hdr = crate::cluster::curl_cfg_header("Authorization", &format!("Bearer {access}"))
             .ok_or_else(|| "Invalid OIDC access token header".to_string())?;
-        let mut ui_child = tokio::process::Command::new("curl")
-            .args(["-sfL", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-time", "5", "-K", "-", "--", userinfo_ep])
+        let mut ui_cmd = tokio::process::Command::new("curl");
+        ui_cmd.args(["-sf", "--proto", "=https,http", "--max-time", "5", "-K", "-"]);
+        if !realm.ca_cert_path.trim().is_empty() {
+            ui_cmd.args(["--cacert", realm.ca_cert_path.trim()]);
+        }
+        let mut ui_child = ui_cmd
+            .args(["--", userinfo_ep])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -2347,6 +2623,54 @@ mod tests {
     }
 
     #[test]
+    fn validates_realm_endpoints_and_oidc_claims() {
+        assert!(validate_realm_endpoint("ldap", "ldaps://dc.example.com").is_ok());
+        assert!(validate_realm_endpoint("ldap", "-Hldaps://evil").is_err());
+        assert!(validate_realm_endpoint("oidc", "ftp://idp.example.com").is_err());
+        let ok_payload = base64url_nopad(br#"{"iss":"https://idp.example.com/","aud":"cero-ui","nonce":"n1","exp":2000000000}"#);
+        let tok = format!("eyJhbGciOiJSUzI1NiJ9.{ok_payload}.sig");
+        assert!(validate_oidc_id_claims(&tok, "https://idp.example.com", "cero-ui", "n1", 1900000000).is_ok());
+        assert!(validate_oidc_id_claims(&tok, "https://evil.example.com", "cero-ui", "n1", 1900000000).is_err());
+        assert!(validate_oidc_id_claims(&tok, "https://idp.example.com", "other", "n1", 1900000000).is_err());
+        assert!(validate_oidc_id_claims(&tok, "https://idp.example.com", "cero-ui", "bad", 1900000000).is_err());
+        assert!(validate_oidc_id_claims(&tok, "https://idp.example.com", "cero-ui", "n1", 2000000100).is_err());
+    }
+
+    #[test]
+    fn verifies_oidc_jwt_es256_jwks() {
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let pub_b = kp.public_key().as_ref();
+        assert_eq!(pub_b.len(), 65);
+        let jwks = serde_json::json!({
+            "keys": [{
+                "kty": "EC",
+                "crv": "P-256",
+                "kid": "k1",
+                "x": base64url_nopad(&pub_b[1..33]),
+                "y": base64url_nopad(&pub_b[33..65]),
+            }]
+        });
+        let h = base64url_nopad(br#"{"alg":"ES256","kid":"k1"}"#);
+        let p = base64url_nopad(br#"{"iss":"https://idp.example.com","aud":"cero-ui","exp":1999999999}"#);
+        let msg = format!("{h}.{p}");
+        let sig = kp.sign(&rng, msg.as_bytes()).unwrap();
+        let jwt = format!("{msg}.{}", base64url_nopad(sig.as_ref()));
+        assert!(verify_jwt_with_jwks(&jwt, &jwks).is_ok());
+
+        let tampered = format!("{h}.{}.{}", base64url_nopad(br#"{"iss":"https://evil.example.com"}"#), base64url_nopad(sig.as_ref()));
+        assert!(verify_jwt_with_jwks(&tampered, &jwks).is_err());
+
+        let none_jwt = format!("{}.{}.", base64url_nopad(br#"{"alg":"none"}"#), p);
+        assert!(verify_jwt_with_jwks(&none_jwt, &jwks).is_err());
+
+        let wrong_kid = serde_json::json!({"keys": [{"kty": "EC", "crv": "P-256", "kid": "other", "x": base64url_nopad(&pub_b[1..33]), "y": base64url_nopad(&pub_b[33..65])}]});
+        assert!(verify_jwt_with_jwks(&jwt, &wrong_kid).is_err());
+    }
+
+    #[test]
     fn validates_ca_cert_paths() {
         assert_eq!(validate_ca_cert_path("").unwrap(), "");
         assert_eq!(validate_ca_cert_path(" /etc/ssl/certs/corp-ca.pem ").unwrap(), "/etc/ssl/certs/corp-ca.pem");
@@ -2373,6 +2697,25 @@ mod tests {
         let parsed = extract_api_token(Some("CeroAPIToken=root!ci-bot=deadbeef1234"));
         assert_eq!(parsed, Some(("root!ci-bot".into(), "deadbeef1234".into())));
         assert_eq!(extract_api_token(Some("Bearer xyz")), None);
+    }
+
+    #[test]
+    fn envelope_secret_roundtrip_legacy_and_tamper() {
+        let key1 = [0x11u8; 32];
+        let key2 = [0x22u8; 32];
+        let s1 = seal_secret_with_key("s3cr3t-pass!", &key1).unwrap();
+        let s2 = seal_secret_with_key("s3cr3t-pass!", &key1).unwrap();
+        assert!(s1.starts_with(SECRET_ENC_PREFIX));
+        assert_ne!(s1, s2, "random nonce must make ciphertexts unique");
+        assert_eq!(seal_secret_with_key(&s1, &key1).unwrap(), s1, "no double-seal");
+        assert_eq!(unseal_secret_with_key(&s1, &key1).unwrap(), "s3cr3t-pass!");
+        assert_eq!(unseal_secret_with_key("legacy-plain", &key1).unwrap(), "legacy-plain");
+        assert!(unseal_secret_with_key(&s1, &key2).is_err(), "wrong key must fail");
+        let mut raw_b = s1.as_bytes().to_vec();
+        let mid = raw_b.len() - 4;
+        raw_b[mid] = if raw_b[mid] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(raw_b).unwrap();
+        assert!(unseal_secret_with_key(&tampered, &key1).is_err(), "tamper must fail");
     }
 
     #[test]
@@ -2581,7 +2924,8 @@ uid: root\n";
         cose.extend_from_slice(y);
 
         // authData = rpIdHash(32) || flags(0x41=UP+AT) || signCount(4) || aaguid(16) || credIdLen(2) || credId || cose
-        let mut auth_data = vec![0u8; 32];
+        let rp_hash = ring::digest::digest(&ring::digest::SHA256, b"cerove");
+        let mut auth_data = rp_hash.as_ref().to_vec();
         auth_data.push(0x41);
         auth_data.extend_from_slice(&1u32.to_be_bytes());
         auth_data.extend_from_slice(&[0u8; 16]);
@@ -2603,7 +2947,7 @@ uid: root\n";
 
         let ch = base64url_nopad(b"unit-test-challenge-32bytes-0001");
         let reg_cd = format!(r#"{{"type":"webauthn.create","challenge":"{ch}","origin":"https://cerove:8006"}}"#);
-        let parsed = verify_webauthn_registration(&ch, &base64url_nopad(reg_cd.as_bytes()), &base64url_nopad(&att))
+        let parsed = verify_webauthn_registration(&ch, &base64url_nopad(reg_cd.as_bytes()), &base64url_nopad(&att), Some("cerove:8006"))
             .expect("valid registration");
         assert_eq!(parsed.0, base64url_nopad(cred_id));
         assert_eq!(parsed.1, x);
@@ -2619,7 +2963,7 @@ uid: root\n";
             created_at: 0,
         };
         let get_cd = format!(r#"{{"type":"webauthn.get","challenge":"{ch}","origin":"https://cerove:8006"}}"#);
-        let mut get_ad = vec![0u8; 32];
+        let mut get_ad = rp_hash.as_ref().to_vec();
         get_ad.push(0x01); // UP
         get_ad.extend_from_slice(&2u32.to_be_bytes());
         let cd_hash = ring::digest::digest(&ring::digest::SHA256, get_cd.as_bytes());
@@ -2633,9 +2977,21 @@ uid: root\n";
             &base64url_nopad(get_cd.as_bytes()),
             &base64url_nopad(&get_ad),
             &base64url_nopad(sig.as_ref()),
+            Some("cerove:8006"),
         )
         .expect("valid assertion");
         assert_eq!(new_cnt, 2);
+
+        // Wrong host rejected (cross-origin phishing protection)
+        assert!(verify_webauthn_assertion(
+            &cred,
+            &ch,
+            &base64url_nopad(get_cd.as_bytes()),
+            &base64url_nopad(&get_ad),
+            &base64url_nopad(sig.as_ref()),
+            Some("evil.example:8006"),
+        )
+        .is_err());
 
         // Wrong challenge rejected
         assert!(verify_webauthn_assertion(
@@ -2644,6 +3000,7 @@ uid: root\n";
             &base64url_nopad(get_cd.as_bytes()),
             &base64url_nopad(&get_ad),
             &base64url_nopad(sig.as_ref()),
+            Some("cerove:8006"),
         )
         .is_err());
     }
@@ -2764,11 +3121,59 @@ fn cbor_map_int<'a>(entries: &'a [(CborVal, CborVal)], target: i64) -> Option<&'
     })
 }
 
+fn verify_webauthn_origin_and_rp(
+    cd: &serde_json::Value,
+    auth_data: &[u8],
+    expected_host: Option<&str>,
+) -> Result<(), String> {
+    let origin = cd.get("origin").and_then(|v| v.as_str()).unwrap_or("");
+    let origin_no_scheme = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .ok_or("Invalid WebAuthn origin scheme")?;
+    let origin_host_port = origin_no_scheme.split('/').next().unwrap_or("");
+    let origin_host = if let Some(rest) = origin_host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        origin_host_port.split(':').next().unwrap_or("")
+    };
+    if origin_host.is_empty() {
+        return Err("Missing WebAuthn origin host".into());
+    }
+    if let Some(exp) = expected_host.map(str::trim).filter(|s| !s.is_empty()) {
+        let exp_host = if let Some(rest) = exp.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            exp.split(':').next().unwrap_or("")
+        };
+        if !origin_host.eq_ignore_ascii_case(exp_host) {
+            return Err("WebAuthn origin does not match host".into());
+        }
+    }
+    let expected_rp = ring::digest::digest(&ring::digest::SHA256, origin_host.to_ascii_lowercase().as_bytes());
+    if auth_data.len() < 32 || !constant_time_eq_bytes(&auth_data[..32], expected_rp.as_ref()) {
+        return Err("WebAuthn rpIdHash mismatch".into());
+    }
+    Ok(())
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Returns `(credential_id_b64u, x_32bytes, y_32bytes, sign_count)`.
 pub fn verify_webauthn_registration(
     expected_challenge: &str,
     client_data_b64u: &str,
     attestation_b64u: &str,
+    expected_host: Option<&str>,
 ) -> Result<(String, Vec<u8>, Vec<u8>, u32), String> {
     let cd_bytes = base64url_decode(client_data_b64u).map_err(|_| "Invalid clientDataJSON base64url")?;
     let cd: serde_json::Value = serde_json::from_slice(&cd_bytes).map_err(|_| "Invalid clientDataJSON")?;
@@ -2792,6 +3197,7 @@ pub fn verify_webauthn_registration(
     if auth_data.len() < 55 || (auth_data[32] & 0x40) == 0 {
         return Err("Missing attested credential data (AT flag)".into());
     }
+    verify_webauthn_origin_and_rp(&cd, auth_data, expected_host)?;
     let sign_count = u32::from_be_bytes(auth_data[33..37].try_into().map_err(|_| "authData")?);
     let cid_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
     let cid_end = 55 + cid_len;
@@ -2819,6 +3225,7 @@ pub fn verify_webauthn_assertion(
     client_data_b64u: &str,
     auth_data_b64u: &str,
     sig_b64u: &str,
+    expected_host: Option<&str>,
 ) -> Result<u32, String> {
     let cd_bytes = base64url_decode(client_data_b64u).map_err(|_| "Invalid clientDataJSON base64url")?;
     let cd: serde_json::Value = serde_json::from_slice(&cd_bytes).map_err(|_| "Invalid clientDataJSON")?;
@@ -2833,6 +3240,7 @@ pub fn verify_webauthn_assertion(
     if auth_data.len() < 37 || (auth_data[32] & 0x01) == 0 {
         return Err("User presence flag missing in authenticatorData".into());
     }
+    verify_webauthn_origin_and_rp(&cd, &auth_data, expected_host)?;
     let new_count = u32::from_be_bytes(auth_data[33..37].try_into().map_err(|_| "authData")?);
     if cred.sign_count > 0 && new_count > 0 && new_count <= cred.sign_count {
         return Err("Security key sign count did not advance (possible cloned key)".into());

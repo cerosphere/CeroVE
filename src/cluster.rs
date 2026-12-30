@@ -15,6 +15,8 @@ pub struct ClusterNode {
     pub role: String,
     pub status: String,
     pub added_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_pin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +105,185 @@ pub struct HaWatchdogConfig {
     pub softdog_enabled: bool,
 }
 
+const STONITH_FILE: &str = "/etc/cero-ve/stonith.json";
+
+fn default_true_stonith() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StonithDevice {
+    pub node: String,
+    pub kind: String, // "ipmi" | "redfish"
+    pub host: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_true_stonith")]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert_path: String,
+    #[serde(default = "default_true_stonith")]
+    pub enabled: bool,
+}
+
+pub fn list_stonith_devices() -> Vec<StonithDevice> {
+    let mut list: Vec<StonithDevice> = fs::read_to_string(STONITH_FILE)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for d in &mut list {
+        d.password = crate::auth::unseal_secret_or_empty(&d.password, "stonith.password");
+    }
+    list
+}
+
+pub fn validate_stonith_device(d: &StonithDevice) -> Result<(), String> {
+    let _ = sanitize_tag(&d.node)?;
+    if !matches!(d.kind.as_str(), "ipmi" | "redfish") {
+        return Err("STONITH kind must be 'ipmi' or 'redfish'".into());
+    }
+    let h = d.host.trim();
+    if h.is_empty() || h.starts_with('-') || h.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid STONITH host".into());
+    }
+    if d.kind == "redfish" {
+        if d.tls_verify && !h.starts_with("https://") {
+            return Err("Redfish host must start with https:// when tls_verify is enabled".into());
+        }
+        if !h.starts_with("https://") && !h.starts_with("http://") {
+            return Err("Redfish host must start with https:// or http://".into());
+        }
+    }
+    let _ = crate::auth::validate_ca_cert_path(&d.ca_cert_path)?;
+    Ok(())
+}
+
+pub fn upsert_stonith_device(mut dev: StonithDevice) -> Result<Vec<StonithDevice>, String> {
+    dev.node = sanitize_tag(&dev.node)?;
+    dev.kind = dev.kind.trim().to_ascii_lowercase();
+    dev.host = dev.host.trim().trim_end_matches('/').to_string();
+    dev.username = dev.username.trim().to_string();
+    dev.ca_cert_path = crate::auth::validate_ca_cert_path(&dev.ca_cert_path)?;
+    validate_stonith_device(&dev)?;
+    let mut list = list_stonith_devices();
+    if dev.password.is_empty() || dev.password == "********" {
+        if let Some(prev) = list.iter().find(|x| x.node == dev.node) {
+            dev.password = prev.password.clone();
+        } else if dev.password == "********" {
+            dev.password.clear();
+        }
+    }
+    list.retain(|x| x.node != dev.node);
+    list.push(dev);
+    let mut disk = list.clone();
+    for d in &mut disk {
+        d.password = crate::auth::seal_secret(&d.password)?;
+    }
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(Path::new(STONITH_FILE), &json)?;
+    Ok(list)
+}
+
+pub fn delete_stonith_device(node: &str) -> Result<Vec<StonithDevice>, String> {
+    let clean = sanitize_tag(node)?;
+    let mut list = list_stonith_devices();
+    list.retain(|x| x.node != clean);
+    let mut disk = list.clone();
+    for d in &mut disk {
+        d.password = crate::auth::seal_secret(&d.password)?;
+    }
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
+    crate::auth::write_secret_file(Path::new(STONITH_FILE), &json)?;
+    Ok(list)
+}
+
+fn has_enabled_stonith(node: &str) -> bool {
+    list_stonith_devices().iter().any(|d| d.node == node && d.enabled)
+}
+
+pub async fn fence_node(node: &str, action: &str) -> Result<String, String> {
+    let clean = sanitize_tag(node)?;
+    let dev = list_stonith_devices()
+        .into_iter()
+        .find(|d| d.node == clean && d.enabled)
+        .ok_or_else(|| format!("No enabled STONITH device configured for '{clean}'"))?;
+    let act = match action.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        "status" => "status",
+        "reset" | "" => "reset",
+        _ => return Err("STONITH action must be 'reset', 'off', or 'status'".into()),
+    };
+    match dev.kind.as_str() {
+        "ipmi" => {
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "20", "ipmitool", "-I", "lanplus", "-H", &dev.host]);
+            if !dev.username.is_empty() {
+                cmd.args(["-U", &dev.username]);
+            }
+            if !dev.password.is_empty() {
+                cmd.arg("-E").env("IPMI_PASSWORD", &dev.password);
+            }
+            let out = cmd.args(["chassis", "power", act]).output().await.map_err(|e| format!("ipmitool failed: {e}"))?;
+            if !out.status.success() {
+                return Err(if out.status.code() == Some(127) {
+                    "ipmitool not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        "redfish" => {
+            let base = dev.host.trim_end_matches('/');
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "20", "curl", "-sfS", "--max-time", "15"]);
+            if !dev.tls_verify {
+                cmd.arg("-k");
+            } else if !dev.ca_cert_path.trim().is_empty() {
+                cmd.args(["--cacert", dev.ca_cert_path.trim()]);
+            }
+            let mut cfg = String::new();
+            if !dev.username.is_empty() {
+                let u = dev.username.replace('\\', "\\\\").replace('"', "\\\"");
+                let p = dev.password.replace('\\', "\\\\").replace('"', "\\\"");
+                if u.chars().chain(p.chars()).any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                    return Err("Invalid control characters in STONITH credentials".into());
+                }
+                cfg.push_str(&format!("user = \"{u}:{p}\"\n"));
+            }
+            if !cfg.is_empty() {
+                cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
+            }
+            if act == "status" {
+                cmd.arg(format!("{base}/redfish/v1/Systems/1"));
+            } else {
+                let rtype = if act == "off" { "ForceOff" } else { "ForceRestart" };
+                cmd.args([
+                    "-X", "POST",
+                    "-H", "Content-Type: application/json",
+                    "-d", &format!("{{\"ResetType\":\"{rtype}\"}}"),
+                    &format!("{base}/redfish/v1/Systems/1/Actions/ComputerSystem.Reset"),
+                ]);
+            }
+            cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| format!("redfish curl failed: {e}"))?;
+            if !cfg.is_empty() {
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(cfg.as_bytes()).await;
+                }
+            }
+            let out = child.wait_with_output().await.map_err(|e| format!("redfish curl failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Redfish {act} sent to {clean}"))
+        }
+        _ => Err("Unsupported STONITH kind".into()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateClusterRequest {
     pub cluster_name: String,
@@ -115,6 +296,8 @@ pub struct JoinNodeRequest {
     pub name: String,
     pub endpoint: String,
     pub token: Option<String>,
+    #[serde(default)]
+    pub tls_pin: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +328,18 @@ pub fn get_ha_maintenance() -> HaMaintenanceState {
         .unwrap_or_default()
 }
 
+fn write_ha_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 pub fn set_ha_maintenance(node: &str, enabled: bool) -> Result<HaMaintenanceState, String> {
     let clean = sanitize_tag(node)?;
     let mut st = get_ha_maintenance();
@@ -153,8 +348,7 @@ pub fn set_ha_maintenance(node: &str, enabled: bool) -> Result<HaMaintenanceStat
         st.maintenance_nodes.push(clean);
     }
     let _ = fs::create_dir_all("/etc/cero-ve");
-    fs::write(HA_MAINTENANCE_FILE, serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    write_ha_atomic(Path::new(HA_MAINTENANCE_FILE), &serde_json::to_string_pretty(&st).map_err(|e| e.to_string())?)?;
     Ok(st)
 }
 
@@ -173,7 +367,7 @@ pub async fn evacuate_node_ha_guests(node: &str) -> Vec<String> {
         if peer.name == local_host || maint.maintenance_nodes.contains(&peer.name) {
             continue;
         }
-        if peer_http_get(&peer.endpoint, "/api/v1/health", None, None, None).await.is_some() {
+        if peer_http_get(&peer.endpoint, pin_opt(&peer.tls_pin), "/api/v1/health", None, None, None).await.is_some() {
             target_peer = Some(peer.name.clone());
             break;
         }
@@ -221,11 +415,15 @@ fn now_secs() -> u64 {
 
 pub fn load_cluster() -> Option<ClusterState> {
     let raw = fs::read_to_string(cluster_path()).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut state: ClusterState = serde_json::from_str(&raw).ok()?;
+    state.join_token = crate::auth::unseal_secret_or_empty(&state.join_token, "cluster.join_token");
+    Some(state)
 }
 
 fn save_cluster(state: &ClusterState) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let mut disk = state.clone();
+    disk.join_token = crate::auth::seal_secret(&disk.join_token)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(&cluster_path(), &json)
 }
 
@@ -272,6 +470,142 @@ pub fn validate_peer_proxy_path(path: &str) -> Result<(), String> {
 pub fn is_loopback_host(host: &str) -> bool {
     let h = host.trim();
     h.is_empty() || h.eq_ignore_ascii_case("localhost") || h == "::1" || h.starts_with("127.")
+}
+
+pub const CLUSTER_KNOWN_HOSTS: &str = "/etc/cero-ve/cluster-known-hosts";
+
+/// Validates a curl --pinnedpubkey SPKI SHA-256 pin ("sha256//<44-char base64>").
+pub fn validate_tls_pin(pin: &str) -> bool {
+    let Some(b64) = pin.strip_prefix("sha256//") else {
+        return false;
+    };
+    b64.len() == 44
+        && b64.ends_with('=')
+        && b64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Computes the SPKI SHA-256 curl pin for a PEM certificate file.
+pub fn tls_spki_pin_from_file(cert_path: &str) -> Option<String> {
+    if !Path::new(cert_path).is_file() {
+        return None;
+    }
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "openssl x509 -in \"$1\" -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform der 2>/dev/null | openssl dgst -sha256 -binary | openssl base64 -A",
+            "_",
+            cert_path,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let b64 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let pin = format!("sha256//{b64}");
+    validate_tls_pin(&pin).then_some(pin)
+}
+
+pub fn local_tls_spki_pin() -> Option<String> {
+    tls_spki_pin_from_file("/etc/cero-ve/tls/cert.pem")
+}
+
+/// Builds curl TLS flags: self-signed LAN peers enforce SPKI pinning via --pinnedpubkey when pinned.
+pub fn peer_curl_tls_args(endpoint: &str, tls_pin: Option<&str>, base_flags: &str) -> Vec<String> {
+    let mut args = vec![base_flags.to_string()];
+    if endpoint.trim_start().starts_with("https://") {
+        // -k skips CA/SAN checks for self-signed LAN certs; --pinnedpubkey still strictly enforces exact pubkey match.
+        args.push("-k".to_string());
+        if let Some(pin) = tls_pin.map(str::trim).filter(|p| validate_tls_pin(p)) {
+            args.push("--pinnedpubkey".to_string());
+            args.push(pin.to_string());
+        }
+    }
+    args
+}
+
+fn host_in_cluster_known_hosts(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() || !Path::new(CLUSTER_KNOWN_HOSTS).is_file() {
+        return false;
+    }
+    std::process::Command::new("ssh-keygen")
+        .args(["-f", CLUSTER_KNOWN_HOSTS, "-F", h])
+        .output()
+        .map(|o| o.status.success() && !o.stdout.is_empty())
+        .unwrap_or(false)
+}
+
+pub fn cluster_ssh_strict(host: &str) -> &'static str {
+    if host_in_cluster_known_hosts(host) {
+        "StrictHostKeyChecking=yes"
+    } else {
+        "StrictHostKeyChecking=accept-new"
+    }
+}
+
+pub fn cluster_ssh_kh(host: &str) -> &'static str {
+    if host_in_cluster_known_hosts(host) {
+        "UserKnownHostsFile=/etc/cero-ve/cluster-known-hosts"
+    } else {
+        "UserKnownHostsFile=/root/.ssh/known_hosts"
+    }
+}
+
+pub fn cluster_ssh_opts_str(host: &str) -> String {
+    format!("-o BatchMode=yes -o {} -o {}", cluster_ssh_strict(host), cluster_ssh_kh(host))
+}
+
+/// Seeds /etc/cero-ve/cluster-known-hosts from local host key and /root/.ssh/known_hosts without overwriting existing pins.
+fn seed_cluster_known_hosts(state: &ClusterState, local_host: &str) -> bool {
+    let existing = fs::read_to_string(CLUSTER_KNOWN_HOSTS).unwrap_or_default();
+    let mut additions = String::new();
+    for node in &state.nodes {
+        let host = extract_host(&node.endpoint);
+        if host.is_empty() || is_loopback_host(&host) || host_in_cluster_known_hosts(&host) {
+            continue;
+        }
+        if node.name == local_host {
+            for pub_path in ["/etc/ssh/ssh_host_ed25519_key.pub", "/etc/ssh/ssh_host_ecdsa_key.pub"] {
+                if let Ok(raw) = fs::read_to_string(pub_path) {
+                    let mut parts = raw.split_whitespace();
+                    if let (Some(ktype), Some(kval)) = (parts.next(), parts.next()) {
+                        additions.push_str(&format!("{host} {ktype} {kval}\n"));
+                        break;
+                    }
+                }
+            }
+        } else if Path::new("/root/.ssh/known_hosts").is_file() {
+            if let Ok(out) = std::process::Command::new("ssh-keygen")
+                .args(["-f", "/root/.ssh/known_hosts", "-F", &host])
+                .output()
+            {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let t = line.trim();
+                        if !t.is_empty() && !t.starts_with('#') {
+                            additions.push_str(t);
+                            additions.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if additions.is_empty() {
+        return false;
+    }
+    let mut merged = existing;
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    merged.push_str(&additions);
+    atomic_write_file(Path::new(CLUSTER_KNOWN_HOSTS), merged.as_bytes()).is_ok()
+}
+
+fn pin_opt(pin: &str) -> Option<&str> {
+    let p = pin.trim();
+    (!p.is_empty()).then_some(p)
 }
 
 fn pick_preferred_cluster_ip(local_ips: &[String], peer_hosts: &[String]) -> Option<String> {
@@ -485,7 +819,7 @@ pub fn cluster_config_state() -> ClusterConfigState {
                     .unwrap_or(true);
                 (evaluate_cached_quorum(raw, now_secs, QUORUM_CACHE_MAX_AGE_SECS).unwrap_or(false), stale)
             }
-            None => (true, false),
+            None => (false, true),
         };
         (
             cached,
@@ -587,6 +921,7 @@ pub fn create_cluster(req: CreateClusterRequest) -> Result<ClusterState, String>
             role: "primary".into(),
             status: "online".into(),
             added_at: now,
+            tls_pin: local_tls_spki_pin().unwrap_or_default(),
         }],
     };
     save_cluster(&state)?;
@@ -608,12 +943,18 @@ pub fn add_cluster_node(req: JoinNodeRequest) -> Result<ClusterState, String> {
     if state.nodes.iter().any(|n| n.name == node_name) {
         return Err(format!("Node '{node_name}' is already in the cluster"));
     }
+    let tls_pin = match req.tls_pin.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) if validate_tls_pin(p) => p.to_string(),
+        Some(_) => return Err("Invalid tls_pin format (expected sha256//<base64>)".into()),
+        None => String::new(),
+    };
     state.nodes.push(ClusterNode {
         name: node_name,
         endpoint,
         role: "member".into(),
         status: "joined".into(),
         added_at: now_secs(),
+        tls_pin,
     });
     save_cluster(&state)?;
     Ok(state)
@@ -657,16 +998,14 @@ pub fn upsert_ha_group(req: UpsertHaGroupRequest) -> Result<Vec<HaGroup>, String
         priorities: req.priorities.unwrap_or_default(),
         comment: req.comment.unwrap_or_default(),
     });
-    fs::write(ha_groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_groups_path(), &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
     Ok(list)
 }
 
 pub fn delete_ha_group(name: &str) -> Result<Vec<HaGroup>, String> {
     let mut list = list_ha_groups();
     list.retain(|g| g.name != name);
-    fs::write(ha_groups_path(), serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_groups_path(), &serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?)?;
     Ok(list)
 }
 
@@ -773,7 +1112,7 @@ async fn push_ha_state_to_alive_peers(peers: &[ClusterNode], local_host: &str, f
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &hp.to_string_lossy(),
                 &format!("root@{host}:/var/lib/cero-ve/ha.json"),
             ])
@@ -822,7 +1161,7 @@ pub fn upsert_ha_resource(req: UpsertHaRequest) -> Result<Vec<HaResource>, Strin
         list.push(entry);
     }
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    fs::write(ha_path(), json).map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_path(), &json)?;
     Ok(list)
 }
 
@@ -830,7 +1169,7 @@ pub fn delete_ha_resource(vmid: u32) -> Result<Vec<HaResource>, String> {
     let mut list = list_ha_resources();
     list.retain(|r| r.vmid != vmid);
     let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-    fs::write(ha_path(), json).map_err(|e| e.to_string())?;
+    write_ha_atomic(&ha_path(), &json)?;
     Ok(list)
 }
 
@@ -841,6 +1180,7 @@ pub async fn run_ha_watchdog() {
     use std::io::Write;
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
     let mut dead_streaks: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
+    let mut stonith_fenced: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut restart_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut relocate_counts: std::collections::HashMap<(String, u32), u32> = std::collections::HashMap::new();
     let mut wdt_fd: Option<fs::File> = None;
@@ -877,12 +1217,13 @@ pub async fn run_ha_watchdog() {
                     if peer.name == local_host || is_loopback_host(&extract_host(&peer.endpoint)) {
                         continue;
                     }
-                    let alive_tel = peer_http_get(&peer.endpoint, "/api/v1/node/telemetry", None, None, Some(&ctok)).await;
+                    let alive_tel = peer_http_get(&peer.endpoint, pin_opt(&peer.tls_pin), "/api/v1/node/telemetry", None, None, Some(&ctok)).await;
                     let alive = alive_tel.is_some()
-                        || peer_http_get(&peer.endpoint, "/api/v1/health", None, None, None).await.is_some();
+                        || peer_http_get(&peer.endpoint, pin_opt(&peer.tls_pin), "/api/v1/health", None, None, None).await.is_some();
                     if alive {
                         reachable_peers += 1;
                         dead_streaks.insert(peer.name.clone(), 0);
+                        stonith_fenced.remove(&peer.name);
                         let p_cpu = alive_tel
                             .as_ref()
                             .and_then(|v| v.get("telemetry"))
@@ -910,6 +1251,15 @@ pub async fn run_ha_watchdog() {
                             println!("HA watchdog: fenced dead peer {}", peer.name);
                         }
                         if *cnt >= 3 {
+                            if has_enabled_stonith(&peer.name) && !stonith_fenced.contains(&peer.name) && *cnt % 3 == 0 {
+                                match fence_node(&peer.name, "reset").await {
+                                    Ok(msg) => {
+                                        println!("HA STONITH: fenced {} ({msg})", peer.name);
+                                        stonith_fenced.insert(peer.name.clone());
+                                    }
+                                    Err(e) => eprintln!("HA STONITH failed for {}: {e}", peer.name),
+                                }
+                            }
                             fenced_peers.push(peer.name.clone());
                         }
                     }
@@ -1012,9 +1362,9 @@ pub async fn run_ha_watchdog() {
             let is_failover = !ha.owner_node.is_empty()
                 && ha.owner_node != local_host
                 && (fenced_peers.contains(&ha.owner_node) || owner_in_maint);
-            if is_failover && !owner_in_maint && !load_watchdog_cfg().softdog_enabled {
+            if is_failover && !owner_in_maint && !load_watchdog_cfg().softdog_enabled && !stonith_fenced.contains(&ha.owner_node) {
                 eprintln!(
-                    "HA failover skipped for {}:{} (enable softdog watchdog or maintenance mode to avoid split-brain)",
+                    "HA failover skipped for {}:{} (enable softdog watchdog, STONITH fencing, or maintenance mode to avoid split-brain)",
                     ha.resource_type, ha.vmid
                 );
                 continue;
@@ -1083,7 +1433,7 @@ pub async fn run_ha_watchdog() {
                                     let mut updated = list_ha_resources();
                                     if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
                                         ent.owner_node = local_host.clone();
-                                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                     }
                                 }
                                 if crate::system::get_notification_config().notify_on_ha {
@@ -1113,7 +1463,7 @@ pub async fn run_ha_watchdog() {
                                 let mut updated = list_ha_resources();
                                 if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "vm") {
                                     ent.owner_node = local_host.clone();
-                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                    let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                 }
                                 push_ha_state_to_alive_peers(&cluster_nodes, &local_host, &fenced_peers).await;
                             }
@@ -1134,7 +1484,7 @@ pub async fn run_ha_watchdog() {
                     if peer.name == local_host || fenced_peers.contains(&peer.name) || is_loopback_host(&extract_host(&peer.endpoint)) {
                         continue;
                     }
-                    if let Some(v) = peer_http_get(&peer.endpoint, "/api/v1/vms", None, None, Some(&cluster_token)).await {
+                    if let Some(v) = peer_http_get(&peer.endpoint, pin_opt(&peer.tls_pin), "/api/v1/vms", None, None, Some(&cluster_token)).await {
                         let running_here = v
                             .get("data")
                             .and_then(|d| d.as_array())
@@ -1155,7 +1505,7 @@ pub async fn run_ha_watchdog() {
                     let mut updated = list_ha_resources();
                     if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "vm") {
                         ent.owner_node = live_owner;
-                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                     }
                     continue;
                 }
@@ -1189,7 +1539,7 @@ pub async fn run_ha_watchdog() {
                                 let mut updated = list_ha_resources();
                                 if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "vm") {
                                     ent.owner_node = local_host.clone();
-                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                    let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                 }
                                 push_ha_state_to_alive_peers(&cluster_nodes, &local_host, &fenced_peers).await;
                                 if crate::system::get_notification_config().notify_on_ha {
@@ -1214,7 +1564,7 @@ pub async fn run_ha_watchdog() {
                     if peer.name == local_host || fenced_peers.contains(&peer.name) || is_loopback_host(&extract_host(&peer.endpoint)) {
                         continue;
                     }
-                    if let Some(v) = peer_http_get(&peer.endpoint, "/api/v1/containers", None, None, Some(&cluster_token)).await {
+                    if let Some(v) = peer_http_get(&peer.endpoint, pin_opt(&peer.tls_pin), "/api/v1/containers", None, None, Some(&cluster_token)).await {
                         let running_here = v
                             .get("data")
                             .and_then(|d| d.as_array())
@@ -1236,7 +1586,7 @@ pub async fn run_ha_watchdog() {
                     let mut updated = list_ha_resources();
                     if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
                         ent.owner_node = live_owner;
-                        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                     }
                     continue;
                 }
@@ -1263,7 +1613,7 @@ pub async fn run_ha_watchdog() {
                                 let mut updated = list_ha_resources();
                                 if let Some(ent) = updated.iter_mut().find(|r| r.vmid == ha.vmid && r.resource_type == "ct") {
                                     ent.owner_node = local_host.clone();
-                                    let _ = fs::write(ha_path(), serde_json::to_string_pretty(&updated).unwrap_or_default());
+                                    let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&updated).unwrap_or_default());
                                 }
                                 push_ha_state_to_alive_peers(&cluster_nodes, &local_host, &fenced_peers).await;
                             }
@@ -1293,6 +1643,7 @@ pub struct ClusterPeerOverview {
 
 async fn peer_http_get(
     endpoint: &str,
+    tls_pin: Option<&str>,
     path: &str,
     cookie: Option<&str>,
     auth: Option<&str>,
@@ -1310,7 +1661,8 @@ async fn peer_http_get(
         hdrs.push_str(&h);
     }
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["-skf", "--max-time", "3"]);
+    cmd.args(peer_curl_tls_args(endpoint, tls_pin, "-sf"));
+    cmd.args(["--max-time", "3"]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
     }
@@ -1374,13 +1726,13 @@ pub async fn fetch_cluster_peers(cookie: Option<&str>, auth: Option<&str>) -> Ve
         set.spawn(async move {
             let ck_ref = ck_i.as_deref();
             let au_ref = au_i.as_deref();
-            let tel = peer_http_get(&node.endpoint, "/api/v1/node/telemetry", ck_ref, au_ref, Some(&tok_i)).await;
+            let tel = peer_http_get(&node.endpoint, pin_opt(&node.tls_pin), "/api/v1/node/telemetry", ck_ref, au_ref, Some(&tok_i)).await;
             let online = tel.is_some();
             let (vms, containers, pools) = if online {
                 let (vms_res, cts_res, pools_res) = tokio::join!(
-                    peer_http_get(&node.endpoint, "/api/v1/vms", ck_ref, au_ref, Some(&tok_i)),
-                    peer_http_get(&node.endpoint, "/api/v1/containers", ck_ref, au_ref, Some(&tok_i)),
-                    peer_http_get(&node.endpoint, "/api/v1/storage/pools", ck_ref, au_ref, Some(&tok_i)),
+                    peer_http_get(&node.endpoint, pin_opt(&node.tls_pin), "/api/v1/vms", ck_ref, au_ref, Some(&tok_i)),
+                    peer_http_get(&node.endpoint, pin_opt(&node.tls_pin), "/api/v1/containers", ck_ref, au_ref, Some(&tok_i)),
+                    peer_http_get(&node.endpoint, pin_opt(&node.tls_pin), "/api/v1/storage/pools", ck_ref, au_ref, Some(&tok_i)),
                 );
                 (
                     vms_res.and_then(|v| v.get("data").and_then(|d| d.as_array()).cloned()).unwrap_or_default(),
@@ -1465,7 +1817,8 @@ pub async fn proxy_peer_api(
         "30"
     };
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["-sk", "--max-time", max_time, "-X", m, "-H", "Content-Type: application/json"]);
+    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-sS"));
+    cmd.args(["--max-time", max_time, "-X", m, "-H", "Content-Type: application/json"]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
     }
@@ -1488,6 +1841,14 @@ pub async fn proxy_peer_api(
 }
 
 /// Forward a multipart upload from coordinator to a peer node.
+static PROXY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn proxy_tmp_id() -> String {
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = PROXY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{ns}-{seq}", std::process::id())
+}
+
 pub async fn proxy_peer_upload(
     node_name: &str,
     api_path: &str,
@@ -1508,7 +1869,7 @@ pub async fn proxy_peer_upload(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
     let fname = if safe_name.is_empty() { "upload.bin".to_string() } else { safe_name };
-    let tmp_path = format!("/run/cero-ve/proxy-up-{}-{}.tmp", std::process::id(), now_secs());
+    let tmp_path = format!("/run/cero-ve/proxy-up-{}.tmp", proxy_tmp_id());
     crate::auth::write_secret_file(Path::new(&tmp_path), "")?;
     fs::write(&tmp_path, bytes).map_err(|e| format!("Failed writing proxy temp file: {e}"))?;
 
@@ -1526,7 +1887,8 @@ pub async fn proxy_peer_upload(
     }
     let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["-sk", "--max-time", "300", "-F", &format!("file=@{tmp_path};filename={fname}")]);
+    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-sS"));
+    cmd.args(["--max-time", "300", "-F", &format!("file=@{tmp_path};filename={fname}")]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
     }
@@ -1575,11 +1937,12 @@ pub async fn proxy_peer_download_bytes(
             hdrs.push_str(&h);
         }
     }
-    let hdr_file = format!("/run/cero-ve/proxy-dl-{}-{}.hdr", std::process::id(), now_secs());
+    let hdr_file = format!("/run/cero-ve/proxy-dl-{}.hdr", proxy_tmp_id());
     let _ = fs::create_dir_all("/run/cero-ve");
     let url = format!("{}{}", peer.endpoint.trim_end_matches('/'), api_path);
     let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["-sk", "--max-time", "300", "-D", &hdr_file]);
+    cmd.args(peer_curl_tls_args(&peer.endpoint, pin_opt(&peer.tls_pin), "-sS"));
+    cmd.args(["--max-time", "300", "-D", &hdr_file]);
     if !hdrs.is_empty() {
         cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
     }
@@ -1650,7 +2013,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 "cero storage sync-mounts >/dev/null 2>&1 || true",
             ])
@@ -1665,7 +2028,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("test -f '{esc}'"),
                 ])
@@ -1685,7 +2048,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("rbd info '{spec}' >/dev/null"),
             ])
@@ -1700,7 +2063,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let sync = tokio::process::Command::new("rsync")
             .args([
                 "-aHAX", "--numeric-ids",
-                "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                "-e", &format!("ssh {}", cluster_ssh_opts_str(&host)),
                 &ct_dir, &format!("root@{host}:/var/lib/lxc/{clean}/"),
             ])
             .output()
@@ -1716,7 +2079,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             let st_out = tokio::process::Command::new("ssh")
                 .args([
                     "-o", "BatchMode=yes",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("(test -e '/dev/rbd/{spec}' || rbd map '{spec}') && lxc-start -n '{clean}' -d"),
                 ])
@@ -1735,7 +2098,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             let mut ha_list = list_ha_resources();
             if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == c.ctid && r.resource_type == "ct") {
                 ent.owner_node = target_node.to_string();
-                let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+                let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
                 push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
             }
         }
@@ -1763,7 +2126,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("zpool list -H -o name '{pool}'"),
             ])
@@ -1787,7 +2150,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("lvs --noheadings --nosuffix -o data_percent '{pool_spec}'"),
             ])
@@ -1823,7 +2186,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             return Err(format!("zfs snapshot failed: {}", String::from_utf8_lossy(&mk_snap.stderr).trim()));
         }
         let send_cmd = format!(
-            "set -o pipefail; zfs send '{snap_spec}' | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | zfs receive -F '{zfs_ds}'\""
+            "set -o pipefail; zfs send '{snap_spec}' | zstd -1 -T0 -c | ssh {} root@{host} \"zstd -dc | zfs receive -F '{zfs_ds}'\"", cluster_ssh_opts_str(&host)
         );
         let st = tokio::process::Command::new("bash")
             .args(["-c", &send_cmd])
@@ -1835,7 +2198,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             let _ = tokio::process::Command::new("ssh")
                 .args([
                     "-o", "BatchMode=yes",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("zfs destroy -r '{zfs_ds}' >/dev/null 2>&1 || true"),
                 ])
@@ -1849,7 +2212,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let _ = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("zfs destroy '{snap_spec}' >/dev/null 2>&1 || true"),
             ])
@@ -1863,7 +2226,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("lvremove -f '{dev}' >/dev/null 2>&1 || true; lvcreate -V {sz_mb}M -T '{pool_spec}' -n '{}'", lvm.lv),
             ])
@@ -1877,7 +2240,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             return Err(format!("Remote lvcreate failed: {}", String::from_utf8_lossy(&cr.stderr).trim()));
         }
         let stream_cmd = format!(
-            "set -o pipefail; dd if='{dev}' bs=4M status=none | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | dd of='{dev}' bs=4M conv=sparse status=none && sync\""
+            "set -o pipefail; dd if='{dev}' bs=4M status=none | zstd -1 -T0 -c | ssh {} root@{host} \"zstd -dc | dd of='{dev}' bs=4M conv=sparse status=none && sync\"", cluster_ssh_opts_str(&host)
         );
         let st = tokio::process::Command::new("bash")
             .args(["-c", &stream_cmd])
@@ -1888,7 +2251,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             let _ = tokio::process::Command::new("ssh")
                 .args([
                     "-o", "BatchMode=yes",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("lvremove -f '{dev}' >/dev/null 2>&1 || true"),
                 ])
@@ -1905,7 +2268,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
             "-aHAX",
             "--numeric-ids",
             "-e",
-            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+            &format!("ssh {}", cluster_ssh_opts_str(&host)),
             &ct_dir,
             &format!("root@{host}:/var/lib/lxc/{clean}/"),
         ])
@@ -1926,7 +2289,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let _ = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("mkdir -p '{}'", parent.replace('\'', "'\\''")),
             ])
@@ -1937,7 +2300,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
                 "-a",
                 "--sparse",
                 "-e",
-                "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                &format!("ssh {}", cluster_ssh_opts_str(&host)),
                 rv,
                 &format!("root@{host}:{rv}"),
             ])
@@ -1956,7 +2319,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let _ = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("mkdir -p /var/lib/cero-ve/snapshots/ct-{clean}"),
             ])
@@ -1965,7 +2328,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let _ = tokio::process::Command::new("rsync")
             .args([
                 "-a",
-                "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                "-e", &format!("ssh {}", cluster_ssh_opts_str(&host)),
                 &ct_snap_dir,
                 &format!("root@{host}:/var/lib/cero-ve/snapshots/ct-{clean}/"),
             ])
@@ -1975,7 +2338,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
     let _ = tokio::process::Command::new("ssh")
         .args([
             "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
             &format!("root@{host}"),
             "grep -q '^root:' /etc/subuid 2>/dev/null || echo 'root:100000:65536' >> /etc/subuid; grep -q '^root:' /etc/subgid 2>/dev/null || echo 'root:100000:65536' >> /etc/subgid",
         ])
@@ -1985,7 +2348,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let st_out = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("lxc-start -n {clean} -d"),
             ])
@@ -2017,7 +2380,7 @@ pub async fn migrate_ct_to_peer(name: &str, target_node: &str, restart_on_target
         let mut ha_list = list_ha_resources();
         if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == c.ctid && r.resource_type == "ct") {
             ent.owner_node = target_node.to_string();
-            let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+            let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
             push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
         }
     }
@@ -2080,7 +2443,7 @@ pub async fn stream_clone_ct_to_peer(
         cfg_text.push_str(&format!("\n# cero-rbd: {dst_spec}\n"));
         let mut child = tokio::process::Command::new("ssh")
             .args([
-                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config' && (test -e '{dev}' || rbd map '{dst_spec}')"),
             ])
@@ -2107,7 +2470,7 @@ pub async fn stream_clone_ct_to_peer(
         let dst_dev = format!("/dev/{}/{}", lvm.vg, new_lv);
         let chk = tokio::process::Command::new("ssh")
             .args([
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("lvs --noheadings --nosuffix -o data_percent '{pool_spec}'"),
             ])
@@ -2133,7 +2496,7 @@ pub async fn stream_clone_ct_to_peer(
         let _ = std::process::Command::new("lvchange").args(["-ay", "-K", &snap_dev]).status();
         let cr = tokio::process::Command::new("ssh")
             .args([
-                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("lvremove -f '{dst_dev}' >/dev/null 2>&1 || true; lvcreate -V {sz_mb}M -T '{pool_spec}' -n '{new_lv}'"),
             ])
@@ -2144,20 +2507,20 @@ pub async fn stream_clone_ct_to_peer(
             return Err(format!("Remote lvcreate failed on '{target_node}'"));
         }
         let stream_cmd = format!(
-            "set -o pipefail; dd if='{snap_dev}' bs=4M status=none | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | dd of='{dst_dev}' bs=4M conv=sparse status=none && sync\""
+            "set -o pipefail; dd if='{snap_dev}' bs=4M status=none | zstd -1 -T0 -c | ssh {} root@{host} \"zstd -dc | dd of='{dst_dev}' bs=4M conv=sparse status=none && sync\"", cluster_ssh_opts_str(&host)
         );
         let st = tokio::process::Command::new("bash").args(["-c", &stream_cmd]).output().await;
         let _ = std::process::Command::new("lvremove").args(["-f", &snap_dev]).status();
         let st_out = st.map_err(|e| format!("lvmthin stream clone failed: {e}"))?;
         if !st_out.status.success() {
-            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
             return Err(format!("Direct lvmthin clone stream failed: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
         }
         let mut cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = {dst_dev}")), &[]);
         cfg_text.push_str(&format!("\n# cero-lvmthin: {pool_spec}:{new_lv}\n"));
         let mut child = tokio::process::Command::new("ssh")
             .args([
-                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config'"),
             ])
@@ -2168,7 +2531,7 @@ pub async fn stream_clone_ct_to_peer(
             sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
         }
         if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
-            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; lvremove -f '{dst_dev}' >/dev/null 2>&1 || true")]).status().await;
             return Err(format!("Failed writing lvmthin CT config on '{target_node}'"));
         }
         return Ok(Some(format!("Direct-streamed lvmthin CT '{s}' -> '{d}' (ID {new_id}, {dst_dev}) to {target_node}")));
@@ -2180,7 +2543,7 @@ pub async fn stream_clone_ct_to_peer(
             if let Some(src_ds) = crate::lxc::zfs_dataset_for_mountpoint(&c.rootfs_path) {
                 if let Some(pool) = src_ds.split('/').next() {
                     let chk = tokio::process::Command::new("ssh")
-                        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("zpool list -H -o name '{pool}'")])
+                        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("zpool list -H -o name '{pool}'")])
                         .output()
                         .await
                         .map_err(|e| format!("Remote ZFS pool check failed: {e}"))?;
@@ -2197,18 +2560,18 @@ pub async fn stream_clone_ct_to_peer(
                         return Err(String::from_utf8_lossy(&mk.stderr).trim().to_string());
                     }
                     let send_cmd = format!(
-                        "set -o pipefail; zfs send '{snap}' | zstd -1 -T0 -c | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"zstd -dc | zfs receive -F '{dst_ds}' && zfs destroy '{dst_ds}@cero-xcln-{new_id}'\""
+                        "set -o pipefail; zfs send '{snap}' | zstd -1 -T0 -c | ssh {} root@{host} \"zstd -dc | zfs receive -F '{dst_ds}' && zfs destroy '{dst_ds}@cero-xcln-{new_id}'\"", cluster_ssh_opts_str(&host)
                     );
                     let st = tokio::process::Command::new("bash").args(["-c", &send_cmd]).output().await;
                     let _ = std::process::Command::new("zfs").args(["destroy", &snap]).status();
                     let st_out = st.map_err(|e| e.to_string())?;
                     if !st_out.status.success() {
-                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
+                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
                         return Err(format!("Direct ZFS clone stream failed: {}", String::from_utf8_lossy(&st_out.stderr).trim()));
                     }
                     let cfg_text = crate::lxc::rewrite_cloned_ct_config(&raw_cfg, &d, new_id, Some(&format!("lxc.rootfs.path = dir:/{dst_ds}")), &[]);
                     let mut child = tokio::process::Command::new("ssh")
-                        .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config'")])
+                        .args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("mkdir -p '/var/lib/lxc/{d}' && cat > '/var/lib/lxc/{d}/config'")])
                         .stdin(std::process::Stdio::piped())
                         .spawn()
                         .map_err(|e| e.to_string())?;
@@ -2216,7 +2579,7 @@ pub async fn stream_clone_ct_to_peer(
                         sin.write_all(cfg_text.as_bytes()).await.map_err(|e| e.to_string())?;
                     }
                     if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
-                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
+                        let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("rm -rf '/var/lib/lxc/{d}'; zfs destroy -r '{dst_ds}' >/dev/null 2>&1 || true")]).status().await;
                         return Err(format!("Failed writing ZFS CT config on '{target_node}'"));
                     }
                     return Ok(Some(format!("Direct-streamed ZFS CT '{s}' -> '{d}' (ID {new_id}, {dst_ds}) to {target_node}")));
@@ -2292,15 +2655,16 @@ pub async fn stream_clone_vm_to_peer(
         let dst_s = dp.to_string_lossy().to_string();
         let parent = dp.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/var/lib/cero-ve/images".into());
         let cmd = format!(
-            "set -o pipefail; zstd -1 -T0 -c '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"mkdir -p '{}' && zstd -dc > '{}'\"",
+            "set -o pipefail; zstd -1 -T0 -c '{}' | ssh {} root@{host} \"mkdir -p '{}' && zstd -dc > '{}'\"",
             sp.to_string_lossy().replace('\'', "'\\''"),
+            cluster_ssh_opts_str(&host),
             parent.replace('\'', "'\\''"),
             dst_s.replace('\'', "'\\''")
         );
         let out = tokio::process::Command::new("bash").args(["-c", &cmd]).output().await.map_err(|e| e.to_string())?;
         if !out.status.success() {
             for rf in &remote_files {
-                let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
+                let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
             }
             return Err(format!("Direct VM disk stream failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
@@ -2319,7 +2683,7 @@ pub async fn stream_clone_vm_to_peer(
     cloned.mac_addr = crate::kvm::default_mac_for_id(new_id, 0);
     let json_txt = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
     let mut child = tokio::process::Command::new("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("mkdir -p /var/lib/cero-ve/vms && cat > /var/lib/cero-ve/vms/{new_id}.json")])
+        .args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("mkdir -p /var/lib/cero-ve/vms && cat > /var/lib/cero-ve/vms/{new_id}.json")])
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -2328,7 +2692,7 @@ pub async fn stream_clone_vm_to_peer(
     }
     if !child.wait().await.map(|x| x.success()).unwrap_or(false) {
         for rf in &remote_files {
-            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
+            let _ = tokio::process::Command::new("ssh").args(["-o", "BatchMode=yes", "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host), &format!("root@{host}"), &format!("rm -f '{}'", rf.replace('\'', "'\\''"))]).status().await;
         }
         return Err(format!("Failed writing VM config on '{target_node}'"));
     }
@@ -2451,7 +2815,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 "cero storage sync-mounts >/dev/null 2>&1 || true",
             ])
@@ -2466,7 +2830,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("test -f '{esc}'"),
                 ])
@@ -2484,7 +2848,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         .args([
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
             &cfg.to_string_lossy(),
             &format!("root@{host}:/var/lib/cero-ve/vms/{vmid}.json"),
         ])
@@ -2508,7 +2872,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &efi_src.to_string_lossy(),
                 &format!("root@{host}:/var/lib/cero-ve/vms/{fname}"),
             ])
@@ -2521,7 +2885,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &snaps_meta.to_string_lossy(),
                 &format!("root@{host}:/var/lib/cero-ve/vms/{vmid}.snaps.json"),
             ])
@@ -2533,7 +2897,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         let _ = tokio::process::Command::new("rsync")
             .args([
                 "-a",
-                "-e", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
+                "-e", &format!("ssh {}", cluster_ssh_opts_str(&host)),
                 &format!("{}/", tpm_dir.to_string_lossy()),
                 &format!("root@{host}:/var/lib/cero-ve/tpm/vm-{vmid}/"),
             ])
@@ -2567,7 +2931,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("mkdir -p '{esc_parent}' && qemu-img create -f qcow2 '{esc_dst}' {virt_size}"),
                 ])
@@ -2589,7 +2953,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     "ip -4 -o addr show scope global | awk '{print $4}'",
                 ])
@@ -2622,7 +2986,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 "-o".to_string(), "BatchMode=yes".into(),
                 "-o".into(), "ExitOnForwardFailure=yes".into(),
                 "-o".into(), "ConnectTimeout=5".into(),
-                "-o".into(), "StrictHostKeyChecking=accept-new".into(),
+                "-o".into(), cluster_ssh_strict(&host).into(), "-o".into(), cluster_ssh_kh(&host).into(),
                 "-N".into(),
             ];
             if secure_mig {
@@ -2652,7 +3016,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("cero vm start-incoming {vmid} {mig_port}"),
             ])
@@ -2681,7 +3045,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("cero vm nbd-export {vmid} {nbd_port} {}", local_drive_ids.join(" ")),
                 ])
@@ -2775,6 +3139,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 }
             }
         }
+        let mut blk_complete_err: Option<String> = None;
         if has_local_blk {
             for drv in &local_drive_ids {
                 let job_cmd = if done {
@@ -2783,13 +3148,19 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                     format!("{{\"execute\":\"block-job-cancel\",\"arguments\":{{\"device\":\"{drv}\"}}}}\n")
                 };
                 let _ = reader.get_mut().write_all(job_cmd.as_bytes()).await;
-                let _ = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(3)).await;
+                if let Ok(rep) = crate::kvm::qmp_read_reply(&mut reader, std::time::Duration::from_secs(5)).await {
+                    if done && rep.get("error").is_some() {
+                        blk_complete_err = Some(format!("block-job-complete failed for '{drv}': {rep}"));
+                    }
+                } else if done {
+                    blk_complete_err = Some(format!("block-job-complete timed out for '{drv}'"));
+                }
             }
             let _ = tokio::process::Command::new("ssh")
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("cero vm nbd-stop {vmid} >/dev/null 2>&1 || true"),
                 ])
@@ -2799,9 +3170,11 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         if let Some(mut tc) = tunnel_child {
             let _ = tc.kill().await;
         }
-        if !done {
-            cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
-            return Err(qmp_err.unwrap_or_else(|| "Live migration timed out before QMP completion (source VM preserved)".into()));
+        if !done || blk_complete_err.is_some() {
+            if !done {
+                cleanup_remote_vm_migration(&host, vmid, &created_remote_disks).await;
+            }
+            return Err(blk_complete_err.or(qmp_err).unwrap_or_else(|| "Live migration timed out before QMP completion (source VM preserved)".into()));
         }
         let _ = crate::kvm::stop_vm(vmid, true);
         let _ = fs::remove_file(&cfg);
@@ -2811,13 +3184,18 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         let _ = fs::remove_dir_all(&tpm_dir);
         for (src_p, _, is_shared, _) in &disk_transfers {
             if !*is_shared {
-                let _ = fs::remove_file(src_p);
+                let s_str = src_p.to_string_lossy();
+                if s_str.starts_with("rbd:") || s_str.starts_with("/dev/") {
+                    eprintln!("cero-ve migrate: skipping file unlink for block volume '{s_str}' (remove manually if needed)");
+                } else {
+                    let _ = fs::remove_file(src_p);
+                }
             }
         }
         let mut ha_list = list_ha_resources();
         if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == vmid && r.resource_type == "vm") {
             ent.owner_node = target_node.to_string();
-            let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+            let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
             push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
         }
         return Ok(format!("Live migration completed to {target_node} ({host}:{mig_port})"));
@@ -2845,8 +3223,9 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 return Err(format!("zfs snapshot failed ({snap}): {}", String::from_utf8_lossy(&snap_out.stderr).trim()));
             }
             let send_cmd = format!(
-                "zfs send '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} zfs recv -F '{}'",
+                "zfs send '{}' | ssh {} root@{host} zfs recv -F '{}'",
                 snap.replace('\'', "'\\''"),
+                cluster_ssh_opts_str(&host),
                 ds.replace('\'', "'\\''")
             );
             let out = tokio::process::Command::new("bash")
@@ -2887,7 +3266,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
                     &format!("test -b '{esc_dst}'"),
                 ])
@@ -2900,8 +3279,8 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
                 return Err(format!("Target block device {dst_p} does not exist on {target_node}; create target LV/volume first"));
             }
             let sh_cmd = format!(
-                "dd if='{}' bs=4M status=none | gzip -1 | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new root@{host} \"gzip -dc | dd of='{}' bs=4M conv=sparse status=none\"",
-                src_p.display(), esc_dst
+                "dd if='{}' bs=4M status=none | gzip -1 | ssh {} root@{host} \"gzip -dc | dd of='{}' bs=4M conv=sparse status=none\"",
+                src_p.display(), cluster_ssh_opts_str(&host), esc_dst
             );
             let out = match tokio::process::Command::new("bash")
                 .args(["-o", "pipefail", "-c", &sh_cmd])
@@ -2924,7 +3303,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
         let _ = tokio::process::Command::new("ssh")
             .args([
                 "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 &format!("mkdir -p '{}'", parent.replace('\'', "'\\''")),
             ])
@@ -2934,7 +3313,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &src_p.to_string_lossy(),
                 &format!("root@{host}:{dst_p}"),
             ])
@@ -2971,7 +3350,7 @@ pub async fn migrate_vm_to_peer(vmid: u32, target_node: &str, online: bool) -> R
     let mut ha_list = list_ha_resources();
     if let Some(ent) = ha_list.iter_mut().find(|r| r.vmid == vmid && r.resource_type == "vm") {
         ent.owner_node = target_node.to_string();
-        let _ = fs::write(ha_path(), serde_json::to_string_pretty(&ha_list).unwrap_or_default());
+        let _ = write_ha_atomic(&ha_path(), &serde_json::to_string_pretty(&ha_list).unwrap_or_default());
         push_ha_state_to_alive_peers(&state.nodes, &local_host, &[]).await;
     }
     let disk_cnt = if primary_is_rbd { disk_transfers.len() + 1 } else { disk_transfers.len() };
@@ -2991,7 +3370,7 @@ async fn cleanup_remote_vm_migration(host: &str, vmid: u32, remote_disks: &[Stri
         .args([
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
             &format!("root@{host}"),
             &format!(
                 "cero vm stop {vmid} >/dev/null 2>&1 || true; rm -f {} && rm -rf '/var/lib/cero-ve/tpm/vm-{vmid}'",
@@ -3010,21 +3389,29 @@ impl SyncLockGuard {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(meta) = fs::metadata(path) {
-            let stale = meta.modified()
+            let owner_dead = fs::read_to_string(path)
                 .ok()
-                .and_then(|m| m.elapsed().ok())
-                .map(|d| d.as_secs() > 120)
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .map(|pid| !Path::new(&format!("/proc/{pid}")).exists())
                 .unwrap_or(false);
+            let stale = owner_dead
+                || meta.modified()
+                    .ok()
+                    .and_then(|m| m.elapsed().ok())
+                    .map(|d| d.as_secs() > 120)
+                    .unwrap_or(false);
             if stale {
                 let _ = fs::remove_file(path);
             }
         }
-        fs::OpenOptions::new()
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(path)
-            .map(|_| Self(path.to_path_buf()))
-            .map_err(|_| "Cluster sync already in progress".to_string())
+            .map_err(|_| "Cluster sync already in progress".to_string())?;
+        let _ = write!(f, "{}", std::process::id());
+        Ok(Self(path.to_path_buf()))
     }
 }
 
@@ -3101,11 +3488,53 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
     local_ids.dedup();
     by_node.insert(local_host.clone(), local_ids);
 
+    // Seed pinned SSH host keys and refresh TLS SPKI pins over SSH before syncing cluster.json.
+    let _ = seed_cluster_known_hosts(&state, &local_host);
+    let mut pins_changed = false;
+    if let Some(local_pin) = local_tls_spki_pin() {
+        if let Some(me) = state.nodes.iter_mut().find(|n| n.name == local_host) {
+            if me.tls_pin != local_pin {
+                me.tls_pin = local_pin;
+                pins_changed = true;
+            }
+        }
+    }
+    for node in state.nodes.iter_mut().filter(|n| n.role != "primary") {
+        let host = extract_host(&node.endpoint);
+        if is_loopback_host(&host) {
+            continue;
+        }
+        if let Ok(out) = tokio::process::Command::new("ssh")
+            .args([
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", cluster_ssh_strict(&host),
+                "-o", cluster_ssh_kh(&host),
+                &format!("root@{host}"),
+                "openssl x509 -in /etc/cero-ve/tls/cert.pem -pubkey -noout 2>/dev/null | openssl pkey -pubin -outform der 2>/dev/null | openssl dgst -sha256 -binary | openssl base64 -A",
+            ])
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let candidate = format!("sha256//{}", String::from_utf8_lossy(&out.stdout).trim());
+                if validate_tls_pin(&candidate) && node.tls_pin != candidate {
+                    node.tls_pin = candidate;
+                    pins_changed = true;
+                }
+            }
+        }
+    }
+    if pins_changed {
+        let _ = save_cluster(&state);
+    }
+    let _ = seed_cluster_known_hosts(&state, &local_host);
+
     let ctok = state.join_token.clone();
     for node in state.nodes.iter().filter(|n| n.role != "primary") {
         if let (Some(vm_val), Some(ct_val)) = (
-            peer_http_get(&node.endpoint, "/api/v1/vms", None, None, Some(&ctok)).await,
-            peer_http_get(&node.endpoint, "/api/v1/containers", None, None, Some(&ctok)).await,
+            peer_http_get(&node.endpoint, pin_opt(&node.tls_pin), "/api/v1/vms", None, None, Some(&ctok)).await,
+            peer_http_get(&node.endpoint, pin_opt(&node.tls_pin), "/api/v1/containers", None, None, Some(&ctok)).await,
         ) {
             let mut ids: Vec<u32> = vm_val
                 .get("data")
@@ -3139,6 +3568,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
     let _ = atomic_write_file(Path::new("/etc/cero-ve/cluster.version"), local_ver.to_string().as_bytes());
 
     let sync_files = [
+        (crate::auth::MASTER_KEY_FILE, crate::auth::MASTER_KEY_FILE),
         ("/var/lib/cero-ve/cluster.json", "/var/lib/cero-ve/cluster.json"),
         ("/var/lib/cero-ve/cluster-guests.json", "/var/lib/cero-ve/cluster-guests.json"),
         ("/var/lib/cero-ve/cluster-guests-by-node.json", "/var/lib/cero-ve/cluster-guests-by-node.json"),
@@ -3165,6 +3595,8 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/etc/cero-ve/resource-pools.json", "/etc/cero-ve/resource-pools.json"),
         ("/etc/cero-ve/ha-watchdog.json", "/etc/cero-ve/ha-watchdog.json"),
         ("/etc/cero-ve/ha-maintenance.json", "/etc/cero-ve/ha-maintenance.json"),
+        (STONITH_FILE, STONITH_FILE),
+        ("/etc/cero-ve/qdevice.json", "/etc/cero-ve/qdevice.json"),
         ("/etc/cero-ve/security.json", "/etc/cero-ve/security.json"),
         ("/etc/cero-ve/tokens.json", "/etc/cero-ve/tokens.json"),
         ("/etc/cero-ve/notifications.json", "/etc/cero-ve/notifications.json"),
@@ -3175,6 +3607,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
         ("/var/lib/cero-ve/datacenter.json", "/var/lib/cero-ve/datacenter.json"),
         ("/etc/corosync/corosync.conf", "/etc/corosync/corosync.conf"),
         ("/etc/corosync/authkey", "/etc/corosync/authkey"),
+        (CLUSTER_KNOWN_HOSTS, CLUSTER_KNOWN_HOSTS),
     ];
     let version_files = [
         ("/etc/cero-ve/cluster.version", "/etc/cero-ve/cluster.version"),
@@ -3196,7 +3629,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     .args([
                         "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=5",
-                        "-o", "StrictHostKeyChecking=accept-new",
+                        "-o", cluster_ssh_strict(&ohost), "-o", cluster_ssh_kh(&ohost),
                         &format!("root@{ohost}:/var/lib/lxc/{}/config", ha.ct_name),
                         &dst_ct.to_string_lossy(),
                     ])
@@ -3224,7 +3657,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     .args([
                         "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=5",
-                        "-o", "StrictHostKeyChecking=accept-new",
+                        "-o", cluster_ssh_strict(&ohost), "-o", cluster_ssh_kh(&ohost),
                         &format!("root@{ohost}:/var/lib/cero-ve/vms/{}.json", ha.vmid),
                         &dst_cfg.to_string_lossy(),
                     ])
@@ -3234,7 +3667,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     .args([
                         "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=5",
-                        "-o", "StrictHostKeyChecking=accept-new",
+                        "-o", cluster_ssh_strict(&ohost), "-o", cluster_ssh_kh(&ohost),
                         &format!("root@{ohost}:/var/lib/cero-ve/vms/vm-{}-efivars.qcow2", ha.vmid),
                         &dst_efi.to_string_lossy(),
                     ])
@@ -3283,7 +3716,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
             .args([
                 "-o", "BatchMode=yes",
                 "-o", "ConnectTimeout=5",
-                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                 &format!("root@{host}"),
                 "mkdir -p /etc/corosync /etc/cero-ve /var/lib/cero-ve/ha-configs && (cat /etc/cero-ve/cluster.version 2>/dev/null || echo 0)",
             ])
@@ -3309,7 +3742,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                     "-p",
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     src,
                     &format!("root@{host}:{tmp_dst}"),
                 ])
@@ -3342,7 +3775,7 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                         "-p",
                         "-o", "BatchMode=yes",
                         "-o", "ConnectTimeout=5",
-                        "-o", "StrictHostKeyChecking=accept-new",
+                        "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                         src,
                         &format!("root@{host}:{tmp_dst}"),
                     ])
@@ -3376,9 +3809,9 @@ pub async fn sync_cluster_configs() -> Result<usize, String> {
                 .args([
                     "-o", "BatchMode=yes",
                     "-o", "ConnectTimeout=5",
-                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", cluster_ssh_strict(&host), "-o", cluster_ssh_kh(&host),
                     &format!("root@{host}"),
-                    &format!("{mv_line}; {stamp_block} chmod 600 /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred 2>/dev/null || true; chmod 400 /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
+                    &format!("{mv_line}; {stamp_block} chmod 600 /etc/cero-ve/.master.key /etc/cero-ve/*.json /etc/cero-ve/admin.conf /etc/cero-ve/cifs-*.cred 2>/dev/null || true; chmod 400 /etc/corosync/authkey 2>/dev/null || true; {reload_coro} cero cluster apply-synced >/dev/null 2>&1 || cero storage sync-mounts >/dev/null 2>&1 || true"),
                 ])
                 .status()
                 .await
@@ -3504,6 +3937,7 @@ mod tests {
                 endpoint: "https://192.168.56.11:8006".into(),
                 role: "primary".into(),
                 status: "online".into(),
+                tls_pin: String::new(),
                 added_at: 1,
             },
             ClusterNode {
@@ -3511,6 +3945,7 @@ mod tests {
                 endpoint: "https://127.0.0.1:8006".into(),
                 role: "node".into(),
                 status: "online".into(),
+                tls_pin: String::new(),
                 added_at: 2,
             },
             ClusterNode {
@@ -3518,6 +3953,7 @@ mod tests {
                 endpoint: "https://192.168.56.12:8006".into(),
                 role: "node".into(),
                 status: "online".into(),
+                tls_pin: String::new(),
                 added_at: 3,
             },
             ClusterNode {
@@ -3525,6 +3961,7 @@ mod tests {
                 endpoint: "https://192.168.56.13:8006".into(),
                 role: "node".into(),
                 status: "online".into(),
+                tls_pin: String::new(),
                 added_at: 4,
             },
         ];
@@ -3534,5 +3971,84 @@ mod tests {
         assert_eq!(seeded[1].name, "cero3");
         assert!(!seeded[0].online);
         assert!(seeded[0].vms.is_empty());
+    }
+
+    #[test]
+    fn validates_tls_spki_pin_and_curl_args() {
+        let good = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert!(validate_tls_pin(good));
+        assert!(!validate_tls_pin("sha256//short"));
+        assert!(!validate_tls_pin("md5//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+        assert!(!validate_tls_pin("sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+
+        let pinned = peer_curl_tls_args("https://192.168.56.22:8006", Some(good), "-sf");
+        assert_eq!(pinned, vec!["-sf", "-k", "--pinnedpubkey", good]);
+
+        let unpinned = peer_curl_tls_args("https://192.168.56.22:8006", None, "-s");
+        assert_eq!(unpinned, vec!["-s", "-k"]);
+
+        let bad_pin = peer_curl_tls_args("https://192.168.56.22:8006", Some("--insecure"), "-s");
+        assert_eq!(bad_pin, vec!["-s", "-k"]);
+
+        let http = peer_curl_tls_args("http://192.168.56.22:8006", Some(good), "-sf");
+        assert_eq!(http, vec!["-sf"]);
+
+        let legacy: ClusterNode = serde_json::from_str(
+            r#"{"name":"n1","endpoint":"https://192.168.56.21:8006","role":"member","status":"online","added_at":1}"#
+        ).unwrap();
+        assert!(legacy.tls_pin.is_empty());
+    }
+
+    #[test]
+    fn validates_stonith_and_qdevice_corosync_conf() {
+        let ok_ipmi = StonithDevice {
+            node: "node2".into(),
+            kind: "ipmi".into(),
+            host: "192.168.10.22".into(),
+            username: "admin".into(),
+            password: "pw".into(),
+            tls_verify: true,
+            ca_cert_path: String::new(),
+            enabled: true,
+        };
+        assert!(validate_stonith_device(&ok_ipmi).is_ok());
+        let bad_rf = StonithDevice {
+            kind: "redfish".into(),
+            host: "http://192.168.10.22".into(),
+            tls_verify: true,
+            ..ok_ipmi.clone()
+        };
+        assert!(validate_stonith_device(&bad_rf).is_err());
+        let bad_flag = StonithDevice { host: "-H".into(), ..ok_ipmi };
+        assert!(validate_stonith_device(&bad_flag).is_err());
+
+        let cl = ClusterState {
+            cluster_name: "c2".into(),
+            join_token: "t".into(),
+            nodes: vec![
+                ClusterNode { name: "n1".into(), endpoint: "https://192.168.56.21:8006".into(), role: "primary".into(), status: "online".into(), added_at: 1, tls_pin: String::new() },
+                ClusterNode { name: "n2".into(), endpoint: "https://192.168.56.22:8006".into(), role: "member".into(), status: "online".into(), added_at: 2, tls_pin: String::new() },
+            ],
+        };
+        let qd = crate::enterprise::QDeviceConfig { host: "192.168.56.99".into(), port: 5403, algorithm: "ffsplit".into() };
+        let with_qd = crate::enterprise::render_corosync_conf_with_qdevice(&cl, Some(&qd));
+        assert!(with_qd.contains("model: net") && with_qd.contains("host: 192.168.56.99") && !with_qd.contains("two_node: 1"));
+        let without_qd = crate::enterprise::render_corosync_conf_with_qdevice(&cl, None);
+        assert!(without_qd.contains("two_node: 1"));
+    }
+
+    #[test]
+    fn sync_lock_reclaims_dead_pid_immediately() {
+        let p = std::env::temp_dir().join(format!("cero-sync-lock-test-{}", std::process::id()));
+        let _ = fs::remove_file(&p);
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(&p, "999999999").unwrap();
+            let g = SyncLockGuard::acquire(&p).expect("dead pid lock should be reclaimed");
+            assert!(SyncLockGuard::acquire(&p).is_err(), "live lock must block");
+            drop(g);
+            assert!(!p.exists(), "drop must remove lock");
+        }
+        let _ = fs::remove_file(&p);
     }
 }

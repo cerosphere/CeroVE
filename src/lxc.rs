@@ -1197,8 +1197,8 @@ pub(crate) fn rbd_unmap_if_mapped(pool: &str, image: &str) {
 }
 
 fn query_rbd_size_bytes(pool: &str, image: &str) -> Option<u64> {
-    let out = Command::new("rbd")
-        .args(["info", "--format", "json", &format!("{pool}/{image}")])
+    let out = Command::new("timeout")
+        .args(["-k", "2", "5", "rbd", "info", "--format", "json", &format!("{pool}/{image}")])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -2796,7 +2796,7 @@ pub fn copy_rootfs_tree(src: &str, dst: &str) -> Result<(), String> {
         return Err("Invalid rootfs path".into());
     }
     let pipe = format!(
-        "tar --numeric-owner --xattrs -C '{src}' -cf - . | tar --numeric-owner --xattrs -C '{dst}' -xf -"
+        "tar --numeric-owner --acls --xattrs --xattrs-include='*' -C '{src}' -cf - . | tar --numeric-owner --acls --xattrs --xattrs-include='*' -C '{dst}' -xf -"
     );
     let tar_out = Command::new("sh").args(["-c", &pipe]).output();
     if let Ok(o) = tar_out {
@@ -3672,6 +3672,30 @@ pub fn move_ct_volume(name: &str, target_storage: &str) -> Result<String, String
     move_ct_volume_opts(name, None, target_storage, true)
 }
 
+fn rewrite_ct_rootfs_cfg(cfg: &str, rootfs_line: &str, lvm_marker: Option<&str>) -> String {
+    let mut lines: Vec<String> = cfg
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.starts_with("# cero-lvmthin:") && !t.starts_with("# cero-rbd:")
+        })
+        .map(|l| {
+            if l.trim().starts_with("lxc.rootfs.path") {
+                rootfs_line.to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
+        lines.push(rootfs_line.to_string());
+    }
+    if let Some(m) = lvm_marker {
+        lines.push(m.to_string());
+    }
+    normalize_lxc_net_order(&lines.join("\n"))
+}
+
 pub fn move_ct_volume_opts(
     name: &str,
     volume: Option<&str>,
@@ -3712,7 +3736,125 @@ pub fn move_ct_volume_opts(
         }
         return Ok(format!("Moved CT '{clean}' {mp_tag} to '{target_storage}' ({dst_str})"));
     }
+
+    let cfg_path = format!("/var/lib/lxc/{clean}/config");
+    let cfg = fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
+    let old_lvm = parse_ct_lvm_marker(&cfg);
     let (_, _, _, _, _, _, _, _, _, _, _, _, _, src_rootfs) = read_ct_config_meta(&clean);
+    let target_pool = crate::storage_pools::get_pool(target_storage);
+
+    if let Some(pool) = target_pool.as_ref().filter(|p| p.kind == "lvmthin") {
+        let (vg, thin) = parse_lvm_pool_target(&pool.target)?;
+        check_lvm_thin_pool_headroom(&vg, &thin)?;
+        let ctid = cfg
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("# cero-ctid:").and_then(|v| v.trim().parse::<u32>().ok()))
+            .ok_or_else(|| format!("CT '{clean}' is missing '# cero-ctid' metadata"))?;
+        let lv_name = format!("ct-{ctid}-disk-0");
+        let lv_dev = format!("/dev/{vg}/{lv_name}");
+        if src_rootfs == lv_dev {
+            return Ok(format!("CT '{clean}' volume is already on '{target_storage}' ({lv_dev})"));
+        }
+        if Path::new(&lv_dev).exists() {
+            return Err(format!("Target LV '{lv_dev}' already exists"));
+        }
+        let alloc_gb = if src_rootfs.ends_with(".raw") {
+            let sz = fs::metadata(&src_rootfs).map_err(|e| format!("stat source .raw failed: {e}"))?.len();
+            sz.div_ceil(1024 * 1024 * 1024).clamp(1, 65536)
+        } else if src_rootfs.starts_with("/dev/") {
+            let out = Command::new("blockdev").args(["--getsize64", &src_rootfs]).output().ok();
+            let sz = out
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+                .unwrap_or(8 * 1024 * 1024 * 1024);
+            sz.div_ceil(1024 * 1024 * 1024).clamp(1, 65536)
+        } else if Path::new(&src_rootfs).is_dir() {
+            let used_bytes = cached_dir_usage_bytes(&src_rootfs).unwrap_or(1_073_741_824);
+            (used_bytes.div_ceil(1024 * 1024 * 1024).saturating_add(4)).clamp(8, 4096)
+        } else {
+            return Err(format!("CT rootfs {src_rootfs} not found"));
+        };
+
+        let lv_cr = Command::new("lvcreate")
+            .args(["-V", &format!("{alloc_gb}G"), "-T", &format!("{vg}/{thin}"), "-n", &lv_name])
+            .output()
+            .map_err(|e| format!("lvcreate failed: {e}"))?;
+        if !lv_cr.status.success() {
+            return Err(format!("lvcreate failed: {}", String::from_utf8_lossy(&lv_cr.stderr).trim()));
+        }
+        let mkfs = Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-m", "1", &lv_dev])
+            .output()
+            .map_err(|e| format!("mkfs.ext4 failed: {e}"))?;
+        if !mkfs.status.success() {
+            let _ = Command::new("lvremove").args(["-f", &lv_dev]).output();
+            return Err(format!("mkfs.ext4 failed: {}", String::from_utf8_lossy(&mkfs.stderr).trim()));
+        }
+
+        let dst_mnt = format!("/tmp/cero-ct-move-dst-{clean}");
+        let _ = fs::create_dir_all(&dst_mnt);
+        let dst_ok = Command::new("mount").args([&lv_dev, &dst_mnt]).status().map(|s| s.success()).unwrap_or(false);
+        if !dst_ok {
+            let _ = fs::remove_dir(&dst_mnt);
+            let _ = Command::new("lvremove").args(["-f", &lv_dev]).output();
+            return Err(format!("Failed mounting target LV '{lv_dev}'"));
+        }
+        let dst_guard = UmountGuard(PathBuf::from(&dst_mnt));
+
+        let cp_res = if src_rootfs.ends_with(".raw") || src_rootfs.starts_with("/dev/") {
+            if !Path::new(&src_rootfs).exists() {
+                Err(format!("Source CT volume {src_rootfs} not found"))
+            } else {
+                let src_mnt = format!("/tmp/cero-ct-move-src-{clean}");
+                let _ = fs::create_dir_all(&src_mnt);
+                let _ = Command::new("modprobe").arg("loop").status();
+                let mopts = if src_rootfs.ends_with(".raw") { "ro,loop" } else { "ro" };
+                let src_ok = Command::new("mount").args(["-o", mopts, &src_rootfs, &src_mnt]).status().map(|s| s.success()).unwrap_or(false);
+                if !src_ok {
+                    let _ = fs::remove_dir(&src_mnt);
+                    Err(format!("Failed mounting source volume '{src_rootfs}'"))
+                } else {
+                    let _src_guard = UmountGuard(PathBuf::from(&src_mnt));
+                    copy_rootfs_tree(&src_mnt, &dst_mnt)
+                }
+            }
+        } else {
+            copy_rootfs_tree(&src_rootfs, &dst_mnt)
+        };
+        let _ = Command::new("sync").status();
+        drop(dst_guard);
+        if let Err(e) = cp_res {
+            let _ = Command::new("lvremove").args(["-f", &lv_dev]).output();
+            return Err(e);
+        }
+
+        let _ = fs::write(format!("{cfg_path}.pre-move"), &cfg);
+        let updated = rewrite_ct_rootfs_cfg(
+            &cfg,
+            &format!("lxc.rootfs.path = {lv_dev}"),
+            Some(&format!("# cero-lvmthin: {vg}/{thin}:{lv_name}")),
+        );
+        if let Err(e) = fs::write(&cfg_path, updated).map_err(|e| e.to_string()) {
+            let _ = Command::new("lvremove").args(["-f", &lv_dev]).output();
+            return Err(e);
+        }
+        if delete_source {
+            if src_rootfs.ends_with(".raw") {
+                let _ = fs::remove_file(&src_rootfs);
+            } else if src_rootfs.starts_with("/dev/") {
+                if let Some(old) = old_lvm {
+                    let old_dev = format!("/dev/{}/{}", old.vg, old.lv);
+                    if old_dev != lv_dev {
+                        let _ = Command::new("lvremove").args(["-f", &old_dev]).output();
+                    }
+                }
+            } else {
+                let _ = fs::remove_dir_all(&src_rootfs);
+            }
+        }
+        return Ok(format!("Moved CT '{clean}' volume to '{target_storage}' ({lv_dev})"));
+    }
+
     let target_images = crate::storage_pools::pool_root(Some(target_storage)).join("images");
     fs::create_dir_all(&target_images).map_err(|e| format!("mkdir target images failed: {e}"))?;
     let dst_raw = target_images.join(format!("ct-{clean}.raw"));
@@ -3731,9 +3873,18 @@ pub fn move_ct_volume_opts(
         if !matches!(cp, Ok(ref o) if o.status.success()) {
             fs::copy(&src_rootfs, &dst_raw).map_err(|e| format!("copy volume failed: {e}"))?;
         }
-    } else if Path::new(&src_rootfs).is_dir() {
-        let used_bytes = cached_dir_usage_bytes(&src_rootfs).unwrap_or(1_073_741_824);
-        let alloc_gb = (used_bytes.div_ceil(1024 * 1024 * 1024).saturating_add(4)).clamp(8, 4096);
+    } else if Path::new(&src_rootfs).is_dir() || src_rootfs.starts_with("/dev/") {
+        let alloc_gb = if src_rootfs.starts_with("/dev/") {
+            let out = Command::new("blockdev").args(["--getsize64", &src_rootfs]).output().ok();
+            let sz = out
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+                .unwrap_or(8 * 1024 * 1024 * 1024);
+            sz.div_ceil(1024 * 1024 * 1024).clamp(1, 65536)
+        } else {
+            let used_bytes = cached_dir_usage_bytes(&src_rootfs).unwrap_or(1_073_741_824);
+            (used_bytes.div_ceil(1024 * 1024 * 1024).saturating_add(4)).clamp(8, 4096)
+        };
         let tmp_mnt = format!("/tmp/cero-ct-move-{clean}");
         let _ = fs::create_dir_all(&tmp_mnt);
         let _ = Command::new("modprobe").arg("loop").status();
@@ -3757,9 +3908,23 @@ pub fn move_ct_volume_opts(
             let _ = fs::remove_dir(&tmp_mnt);
             return Err("Failed creating/mounting target .raw volume".into());
         }
-        let cp_res = copy_rootfs_tree(&src_rootfs, &tmp_mnt);
-        let _ = Command::new("umount").arg(&tmp_mnt).status();
-        let _ = fs::remove_dir(&tmp_mnt);
+        let dst_guard = UmountGuard(PathBuf::from(&tmp_mnt));
+        let cp_res = if src_rootfs.starts_with("/dev/") {
+            let src_mnt = format!("/tmp/cero-ct-move-src-{clean}");
+            let _ = fs::create_dir_all(&src_mnt);
+            let src_ok = Command::new("mount").args(["-o", "ro", &src_rootfs, &src_mnt]).status().map(|s| s.success()).unwrap_or(false);
+            if !src_ok {
+                let _ = fs::remove_dir(&src_mnt);
+                Err(format!("Failed mounting source volume '{src_rootfs}'"))
+            } else {
+                let _src_guard = UmountGuard(PathBuf::from(&src_mnt));
+                copy_rootfs_tree(&src_mnt, &tmp_mnt)
+            }
+        } else {
+            copy_rootfs_tree(&src_rootfs, &tmp_mnt)
+        };
+        let _ = Command::new("sync").status();
+        drop(dst_guard);
         if let Err(e) = cp_res {
             let _ = fs::remove_file(&dst_raw);
             return Err(e);
@@ -3768,26 +3933,17 @@ pub fn move_ct_volume_opts(
         return Err(format!("CT rootfs {src_rootfs} not found"));
     }
 
-    let cfg_path = format!("/var/lib/lxc/{clean}/config");
-    let cfg = fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
-    let mut lines: Vec<String> = cfg
-        .lines()
-        .map(|l| {
-            if l.trim().starts_with("lxc.rootfs.path") {
-                format!("lxc.rootfs.path = loop:{dst_str}")
-            } else {
-                l.to_string()
-            }
-        })
-        .collect();
-    if !lines.iter().any(|l| l.trim().starts_with("lxc.rootfs.path")) {
-        lines.push(format!("lxc.rootfs.path = loop:{dst_str}"));
-    }
-    fs::write(&cfg_path, normalize_lxc_net_order(&lines.join("\n"))).map_err(|e| e.to_string())?;
+    let _ = fs::write(format!("{cfg_path}.pre-move"), &cfg);
+    let updated = rewrite_ct_rootfs_cfg(&cfg, &format!("lxc.rootfs.path = loop:{dst_str}"), None);
+    fs::write(&cfg_path, updated).map_err(|e| e.to_string())?;
 
     if delete_source {
         if src_rootfs.ends_with(".raw") {
             let _ = fs::remove_file(&src_rootfs);
+        } else if src_rootfs.starts_with("/dev/") {
+            if let Some(old) = old_lvm {
+                let _ = Command::new("lvremove").args(["-f", &format!("/dev/{}/{}", old.vg, old.lv)]).output();
+            }
         } else {
             let _ = fs::remove_dir_all(&src_rootfs);
         }
@@ -5241,6 +5397,18 @@ mod tests {
         assert!(parse_ct_rbd_marker("# cero-rbd: labpool/vm-100-disk-0\n").is_none());
         let cleaned = rewrite_cloned_ct_config("# cero-rbd: labpool/ct-501-disk-0\nlxc.uts.name = web\n", "web2", 502, Some("lxc.rootfs.path = /dev/rbd/labpool/ct-502-disk-0"), &[]);
         assert!(!cleaned.contains("# cero-rbd:"));
+    }
+
+    #[test]
+    fn rewrites_ct_rootfs_cfg_for_lvmthin_and_raw() {
+        let base = "lxc.rootfs.path = loop:/var/lib/cero-ve/images/ct-web.raw\nlxc.uts.name = web\n# cero-ctid: 103\n";
+        let lvm = rewrite_ct_rootfs_cfg(base, "lxc.rootfs.path = /dev/cerove/ct-103-disk-0", Some("# cero-lvmthin: cerove/data:ct-103-disk-0"));
+        assert!(lvm.contains("lxc.rootfs.path = /dev/cerove/ct-103-disk-0"));
+        assert!(lvm.contains("# cero-lvmthin: cerove/data:ct-103-disk-0"));
+        assert!(!lvm.contains("loop:/var/lib/cero-ve"));
+        let back = rewrite_ct_rootfs_cfg(&lvm, "lxc.rootfs.path = loop:/var/lib/cero-ve/images/ct-web.raw", None);
+        assert!(back.contains("lxc.rootfs.path = loop:/var/lib/cero-ve/images/ct-web.raw"));
+        assert!(!back.contains("# cero-lvmthin:"));
     }
 
     #[test]

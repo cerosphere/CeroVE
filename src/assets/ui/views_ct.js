@@ -301,11 +301,13 @@ export function renderCtView(t, host, toolbar) {
           </tbody></table></section>
         ${renderNotesPanel()}
       </div>
-      <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time per-CT cgroup2 &amp; netns telemetry</span></div>
+      <section class="panel"><div class="panel-head"><h2>Performance Graphs (${esc((state.guestHistRange || "hour").toUpperCase())})</h2>
+          <div class="action-row">${[["hour","Hour"],["day","Day"],["week","Week"],["month","Month"],["year","Year"]].map(([k,lbl]) => `<button type="button" class="${(state.guestHistRange || "hour") === k ? "btn-primary" : "btn-secondary"} btn-xs" data-guest-hist-range="${k}">${lbl}</button>`).join("")}</div>
+        </div>
         <div class="spec-grid">
-          ${renderSvgChart("CPU usage (%)", ch.cpu.length > 1 ? ch.cpu : [cpuPct, cpuPct], 100, "#007368", "%")}
-          ${renderSvgChart("Memory usage (%)", ch.mem.length > 1 ? ch.mem : [memPct, memPct], 100, "#2563eb", "%")}
-          ${renderSvgChart("Network traffic (KB/s)", ch.net.length > 1 ? ch.net : [0, 0], 0, "#7c3aed", " KB/s")}
+          ${renderSvgChart("CPU usage (%)", ch.cpu.length > 1 ? ch.cpu : [cpuPct, cpuPct], 100, "#0193F8", "%")}
+          ${renderSvgChart("Memory usage (%)", ch.mem.length > 1 ? ch.mem : [memPct, memPct], 100, "#304FF9", "%")}
+          ${renderSvgChart("Network traffic (KB/s)", ch.net.length > 1 ? ch.net : [0, 0], 0, "#01E4FA", " KB/s")}
           ${renderSvgChart("Disk IO (KB/s)", ch.io.length > 1 ? ch.io : [0, 0], 0, "#d97706", " KB/s")}
         </div>
       </section>`;

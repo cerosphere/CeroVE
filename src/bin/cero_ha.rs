@@ -8,17 +8,36 @@ use cero_core::sdn::run_due_replications;
 #[tokio::main]
 async fn main() {
     println!(
-        "cero-ha v{} started (HA Watchdog 15s + Backup, Replication, ACME & Cluster Auto-Sync 60s)",
+        "cero-ha v{} started (isolated workers: HA 15s, Backup/PBS/Replication/Sync/ACME 60s)",
         env!("CARGO_PKG_VERSION")
     );
+    // Isolate slow backup/PBS/replication jobs so they never stall cluster sync or HA.
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            run_due_schedules().await;
+        }
+    });
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            run_due_pbs_jobs().await;
+        }
+    });
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            run_due_replications().await;
+        }
+    });
     tokio::spawn(async {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         let mut ticks = 0u64;
         loop {
             interval.tick().await;
-            run_due_schedules().await;
-            run_due_pbs_jobs().await;
-            run_due_replications().await;
             if ticks % 1440 == 0 {
                 match maybe_auto_renew_acme().await {
                     Ok(Some(msg)) => println!("cero-ha ACME: {msg}"),
@@ -30,6 +49,75 @@ async fn main() {
             if let Some(cl) = load_cluster() {
                 if cl.nodes.len() > 1 {
                     let _ = sync_cluster_configs().await;
+                }
+            }
+        }
+    });
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        let mut last_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        loop {
+            interval.tick().await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut alerts: Vec<(String, String)> = Vec::new();
+            let tel = cero_core::telemetry::collect_telemetry();
+            if tel.mem_total_bytes > 0 {
+                let mp = (tel.mem_used_bytes as f64 / tel.mem_total_bytes as f64) * 100.0;
+                if mp >= 95.0 {
+                    alerts.push(("host-mem-high".into(), format!("Host RAM usage critical: {mp:.1}% on {}", tel.hostname)));
+                }
+            }
+            for p in cero_core::storage_pools::list_pools() {
+                if p.total_bytes > 0 {
+                    let sp = (p.used_bytes as f64 / p.total_bytes as f64) * 100.0;
+                    if sp >= 90.0 {
+                        alerts.push((format!("pool-full-{}", p.id), format!("Storage pool '{}' is {sp:.1}% full", p.id)));
+                    }
+                }
+            }
+            // TLS certificate expiry (<14 days)
+            if let Ok(st) = std::process::Command::new("openssl")
+                .args(["x509", "-checkend", "1209600", "-noout", "-in", "/etc/cero-ve/tls/cert.pem"])
+                .status()
+            {
+                if st.code() == Some(1) {
+                    alerts.push(("tls-expiring".into(), format!("TLS certificate on {} expires within 14 days", tel.hostname)));
+                }
+            }
+            // ZFS pool health
+            if let Ok(out) = std::process::Command::new("timeout").args(["-k", "2", "5", "zpool", "status", "-x"]).output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !txt.is_empty() && !txt.contains("all pools are healthy") && !txt.contains("no pools available") {
+                        alerts.push(("zfs-unhealthy".into(), format!("ZFS alert on {}: {txt}", tel.hostname)));
+                    }
+                }
+            }
+            // Disk SMART health
+            if let Ok(out) = std::process::Command::new("timeout").args(["-k", "2", "5", "lsblk", "-ndo", "NAME,TYPE"]).output() {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let cols: Vec<&str> = line.split_whitespace().collect();
+                        if cols.len() == 2 && cols[1] == "disk" {
+                            let dev = format!("/dev/{}", cols[0]);
+                            if let Ok(so) = std::process::Command::new("timeout").args(["-k", "2", "5", "smartctl", "-H", &dev]).output() {
+                                let txt = String::from_utf8_lossy(&so.stdout);
+                                if txt.contains("FAILED") {
+                                    alerts.push((format!("smart-fail-{}", cols[0]), format!("SMART health FAILED for {dev} on {}", tel.hostname)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (key, msg) in alerts {
+                let prev = last_sent.get(&key).copied().unwrap_or(0);
+                if now.saturating_sub(prev) >= 3600 {
+                    last_sent.insert(key, now);
+                    let _ = cero_core::system::dispatch_notification_filtered("Cero VE Health Alert", &msg, None, None).await;
                 }
             }
         }

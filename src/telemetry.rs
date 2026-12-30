@@ -7,7 +7,12 @@ use std::sync::{Mutex, OnceLock};
 pub const TELEMETRY_CACHE_PATH: &str = "/run/cero-ve/telemetry.json";
 pub const HISTORY_CACHE_PATH: &str = "/run/cero-ve/history.json";
 pub const PERSISTENT_HISTORY_PATH: &str = "/var/lib/cero-ve/metrics-history.json";
+pub const PERSISTENT_HOURLY_HISTORY_PATH: &str = "/var/lib/cero-ve/metrics-history-hourly.json";
 pub const GUEST_RRD_PATH: &str = "/var/lib/cero-ve/rrd-guests.json";
+pub const GUEST_HOURLY_RRD_PATH: &str = "/var/lib/cero-ve/rrd-guests-hourly.json";
+
+const GUEST_SHORT_CAP: usize = 120;
+const GUEST_HOURLY_CAP: usize = 8760;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuestRrdSample {
@@ -28,13 +33,43 @@ fn load_guest_rrd_map(path: &Path) -> GuestRrdMap {
         .unwrap_or_default()
 }
 
-pub fn push_guest_rrd_sample(map: &mut GuestRrdMap, key: &str, sample: GuestRrdSample) {
+pub fn push_guest_rrd_sample_cap(
+    map: &mut GuestRrdMap,
+    key: &str,
+    sample: GuestRrdSample,
+    max_len: usize,
+) {
+    let cap = max_len.max(1);
     let series = map.entry(key.to_string()).or_default();
-    if series.len() >= 120 {
-        let excess = series.len() + 1 - 120;
+    if series.len() >= cap {
+        let excess = series.len() + 1 - cap;
         series.drain(0..excess);
     }
     series.push(sample);
+}
+
+pub fn push_guest_rrd_sample(map: &mut GuestRrdMap, key: &str, sample: GuestRrdSample) {
+    push_guest_rrd_sample_cap(map, key, sample, GUEST_SHORT_CAP);
+}
+
+fn push_guest_hourly_sample(map: &mut GuestRrdMap, key: &str, sample: GuestRrdSample) {
+    let due = map
+        .get(key)
+        .and_then(|s| s.last())
+        .map(|p| sample.ts.saturating_sub(p.ts) >= 3600)
+        .unwrap_or(true);
+    if due {
+        push_guest_rrd_sample_cap(map, key, sample, GUEST_HOURLY_CAP);
+    }
+}
+
+fn write_guest_rrd_map(path_str: &str, map: &GuestRrdMap) {
+    if let Ok(json) = serde_json::to_string(map) {
+        let tmp = format!("{path_str}.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path_str);
+        }
+    }
 }
 
 pub fn record_guest_rrd_samples() {
@@ -43,25 +78,26 @@ pub fn record_guest_rrd_samples() {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let path = Path::new(GUEST_RRD_PATH);
+    let hpath = Path::new(GUEST_HOURLY_RRD_PATH);
     let mut map = load_guest_rrd_map(path);
+    let mut hmap = load_guest_rrd_map(hpath);
+    let hprev_snapshot = hmap.clone();
     let mut active_keys = std::collections::HashSet::new();
     if let Ok(vms) = crate::kvm::list_vms() {
         for v in vms {
             let key = format!("vm:{}", v.config.id);
             active_keys.insert(key.clone());
             if v.status == "running" {
-                push_guest_rrd_sample(
-                    &mut map,
-                    &key,
-                    GuestRrdSample {
-                        ts,
-                        cpu_usage_usec: v.cpu_usage_usec,
-                        mem_used_bytes: v.mem_used_bytes,
-                        mem_total_bytes: v.config.memory_mb.saturating_mul(1024 * 1024),
-                        disk_io_bytes: v.disk_io_bytes,
-                        net_bytes: v.net_bytes,
-                    },
-                );
+                let sample = GuestRrdSample {
+                    ts,
+                    cpu_usage_usec: v.cpu_usage_usec,
+                    mem_used_bytes: v.mem_used_bytes,
+                    mem_total_bytes: v.config.memory_mb.saturating_mul(1024 * 1024),
+                    disk_io_bytes: v.disk_io_bytes,
+                    net_bytes: v.net_bytes,
+                };
+                push_guest_rrd_sample(&mut map, &key, sample.clone());
+                push_guest_hourly_sample(&mut hmap, &key, sample);
             }
         }
     }
@@ -70,36 +106,68 @@ pub fn record_guest_rrd_samples() {
             let key = format!("ct:{}", c.name);
             active_keys.insert(key.clone());
             if c.state == "running" {
-                push_guest_rrd_sample(
-                    &mut map,
-                    &key,
-                    GuestRrdSample {
-                        ts,
-                        cpu_usage_usec: c.cpu_usage_usec,
-                        mem_used_bytes: c.memory_used_bytes,
-                        mem_total_bytes: c.memory_max_mb.saturating_mul(1024 * 1024),
-                        disk_io_bytes: c.disk_io_bytes,
-                        net_bytes: c.net_bytes,
-                    },
-                );
+                let sample = GuestRrdSample {
+                    ts,
+                    cpu_usage_usec: c.cpu_usage_usec,
+                    mem_used_bytes: c.memory_used_bytes,
+                    mem_total_bytes: c.memory_max_mb.saturating_mul(1024 * 1024),
+                    disk_io_bytes: c.disk_io_bytes,
+                    net_bytes: c.net_bytes,
+                };
+                push_guest_rrd_sample(&mut map, &key, sample.clone());
+                push_guest_hourly_sample(&mut hmap, &key, sample);
             }
         }
     }
     if !active_keys.is_empty() {
         map.retain(|k, _| active_keys.contains(k));
+        hmap.retain(|k, _| active_keys.contains(k));
     }
-    if let Ok(json) = serde_json::to_string(&map) {
-        let tmp = format!("{GUEST_RRD_PATH}.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, path);
-        }
+    write_guest_rrd_map(GUEST_RRD_PATH, &map);
+    if hmap.len() != hprev_snapshot.len()
+        || hmap.iter().any(|(k, v)| hprev_snapshot.get(k).map(|p| p.len()) != Some(v.len()))
+        || hmap.iter().any(|(k, v)| hprev_snapshot.get(k).and_then(|p| p.last()).map(|s| s.ts) != v.last().map(|s| s.ts))
+    {
+        write_guest_rrd_map(GUEST_HOURLY_RRD_PATH, &hmap);
     }
 }
 
 pub fn read_guest_rrd(key: &str) -> Vec<GuestRrdSample> {
+    read_guest_rrd_range(key, "hour")
+}
+
+pub fn read_guest_rrd_range(key: &str, range: &str) -> Vec<GuestRrdSample> {
+    let max_age: Option<u64> = match range {
+        "day" => Some(86400),
+        "week" => Some(7 * 86400),
+        "month" => Some(30 * 86400),
+        "year" => Some(365 * 86400),
+        _ => None,
+    };
+    let Some(age) = max_age else {
+        return load_guest_rrd_map(Path::new(GUEST_RRD_PATH))
+            .remove(key)
+            .unwrap_or_default();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hourly: Vec<GuestRrdSample> = load_guest_rrd_map(Path::new(GUEST_HOURLY_RRD_PATH))
+        .remove(key)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| now.saturating_sub(p.ts) <= age)
+        .collect();
+    if hourly.len() > 1 {
+        return hourly;
+    }
     load_guest_rrd_map(Path::new(GUEST_RRD_PATH))
         .remove(key)
         .unwrap_or_default()
+        .into_iter()
+        .filter(|p| now.saturating_sub(p.ts) <= age)
+        .collect()
 }
 
 static PREV_PROC_STAT: OnceLock<Mutex<Option<(u64, u64, u64)>>> = OnceLock::new();
@@ -132,6 +200,19 @@ pub fn load_history_range(range: &str) -> Vec<HistoryPoint> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+            if matches!(range, "month" | "year") {
+                let hourly: Vec<HistoryPoint> = fs::read_to_string(PERSISTENT_HOURLY_HISTORY_PATH)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let hf: Vec<HistoryPoint> = hourly
+                    .into_iter()
+                    .filter(|p| now.saturating_sub(p.ts) <= max_age)
+                    .collect();
+                if hf.len() > 1 {
+                    return hf;
+                }
+            }
             let pts: Vec<HistoryPoint> = fs::read_to_string(PERSISTENT_HISTORY_PATH)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
@@ -772,5 +853,30 @@ mod tests {
         assert_eq!(t.power_watts, None);
         assert_eq!(t.energy_kwh, None);
         assert_eq!(t.power_source, None);
+    }
+
+    #[test]
+    fn guest_hourly_rrd_dedups_within_hour_and_caps() {
+        let mut map = GuestRrdMap::new();
+        let mk = |ts| GuestRrdSample {
+            ts,
+            cpu_usage_usec: ts,
+            mem_used_bytes: 100,
+            mem_total_bytes: 200,
+            disk_io_bytes: 0,
+            net_bytes: 0,
+        };
+        push_guest_hourly_sample(&mut map, "vm:100", mk(1000));
+        push_guest_hourly_sample(&mut map, "vm:100", mk(2000));
+        assert_eq!(map["vm:100"].len(), 1);
+        push_guest_hourly_sample(&mut map, "vm:100", mk(4600));
+        assert_eq!(map["vm:100"].len(), 2);
+
+        let mut capped = GuestRrdMap::new();
+        for i in 0..5 {
+            push_guest_rrd_sample_cap(&mut capped, "ct:web", mk(i), 3);
+        }
+        assert_eq!(capped["ct:web"].len(), 3);
+        assert_eq!(capped["ct:web"][0].ts, 2);
     }
 }

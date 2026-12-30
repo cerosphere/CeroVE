@@ -359,6 +359,16 @@
         justify-content: flex-end;
         gap: 8px;
       }
+      @media (max-width: 900px) {
+        body { padding: 10px; }
+        .wizard { width: 100%; border-radius: 10px; }
+        .grid-2, .opts-grid { grid-template-columns: 1fr !important; }
+        .steps { overflow-x: auto; flex-wrap: nowrap; }
+        table { display: block; overflow-x: auto; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+      }
     </style>
   </head>
   <body>
@@ -682,6 +692,10 @@
         "zfs-raidz3": "zfs (RAIDZ-3)",
       }[fs] || fs);
 
+      function esc(v) {
+        return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      }
+
       function initLocations(tzList = null) {
         const cSel = $("#loc-country");
         const tSel = $("#loc-tz");
@@ -774,17 +788,17 @@
         $("#disk-select").disabled = multi;
         $("#disk-col-sel").textContent = multi ? "Use" : "";
         $("#disk-select").innerHTML = state.disks
-          .map((d) => `<option value="${d.device}">${d.device} — ${d.size} (${d.model})</option>`)
+          .map((d) => `<option value="${esc(d.device)}">${esc(d.device)} - ${esc(d.size)} (${esc(d.model)})</option>`)
           .join("");
         if (state.selectedDisks.length) $("#disk-select").value = state.selectedDisks[0];
         $("#disk-tbody").innerHTML = state.disks
           .map((d) => {
             const sel = state.selectedDisks.includes(d.device);
             const inp = multi
-              ? `<input type="checkbox" class="disk-chk" value="${d.device}" ${sel ? "checked" : ""} />`
-              : `<input type="radio" name="disk-rad" value="${d.device}" ${sel ? "checked" : ""} />`;
-            return `<tr class="disk-row ${sel ? "selected" : ""}" data-disk="${d.device}">
-              <td>${inp}</td><td><code>${d.device}</code></td><td>${d.size}</td><td><code>${d.tran || "-"}</code></td><td>${d.model}</td>
+              ? `<input type="checkbox" class="disk-chk" value="${esc(d.device)}" ${sel ? "checked" : ""} />`
+              : `<input type="radio" name="disk-rad" value="${esc(d.device)}" ${sel ? "checked" : ""} />`;
+            return `<tr class="disk-row ${sel ? "selected" : ""}" data-disk="${esc(d.device)}">
+              <td>${inp}</td><td><code>${esc(d.device)}</code></td><td>${esc(d.size)}</td><td><code>${esc(d.tran || "-")}</code></td><td>${esc(d.model)}</td>
             </tr>`;
           }).join("");
         $("#disk-tbody").querySelectorAll("tr[data-disk]").forEach((tr) => {
@@ -852,7 +866,7 @@
             ["Network Mode", netVal],
             ["Firmware Boot Mode", state.uefi ? "UEFI" : "Legacy BIOS"],
           ];
-          $("#summary-tbody").innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+          $("#summary-tbody").innerHTML = rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("");
         }
       }
 
@@ -893,11 +907,12 @@
             nicSel.innerHTML = state.nics.map((n) => {
               const link = n.is_up ? "UP" : "DOWN";
               const ip = n.ipv4_cidr ? ` · ${n.ipv4_cidr}` : "";
-              return `<option value="${n.name}">${n.name} — ${n.mac || "no-mac"} (${link}${ip})</option>`;
+              return `<option value="${esc(n.name)}">${esc(n.name)} - ${esc(n.mac || "no-mac")} (${link}${esc(ip)})</option>`;
             }).join("");
             if (info.nic) nicSel.value = info.nic;
           } else {
-            nicSel.innerHTML = `<option value="${info.nic || "enp0s3"}">${info.nic || "enp0s3"}</option>`;
+            const fallbackNic = info.nic || "enp0s3";
+            nicSel.innerHTML = `<option value="${esc(fallbackNic)}">${esc(fallbackNic)}</option>`;
           }
 
           const ln = info.live_net || {};

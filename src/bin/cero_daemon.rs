@@ -43,24 +43,24 @@ use cero_core::auth::{
 use cero_core::backup::{
     add_pbs_job, add_schedule, backups_dir_for, create_ct_backup_opts, create_vm_backup_opts,
     create_vm_incremental_backup, delete_backup_in, delete_pbs_job, delete_schedule,
-    encrypt_backup_in, extract_backup_file, get_remote_backup_config, inspect_backup_config,
-    list_backup_files, list_backups_in, list_pbs_jobs, list_pbs_snapshots, list_schedules,
-    prune_backups_in, restore_backup_opts_ext, run_pbs_job_now, run_schedule_now,
+    delete_remote_backup, delete_s3_backup, encrypt_backup_in, extract_backup_file, get_remote_backup_config, inspect_backup_config,
+    list_backup_files, list_backups_in, list_pbs_jobs, list_pbs_snapshots, list_remote_backups, list_s3_backups, list_schedules,
+    prune_backups_in, prune_s3_backups, pull_remote_backup, pull_s3_backup, restore_backup_opts_ext, run_pbs_job_now, run_schedule_now,
     save_remote_backup_config, set_backup_protection_in, sync_backup_to_remote,
     verify_backup_in, vm_dirty_bitmap_op, AddPbsJobRequest, AddScheduleRequest,
     RemoteBackupConfig, RestoreOptions,
 };
 use cero_core::cluster::{
     add_cluster_node, cluster_config_state, create_cluster, delete_ha_affinity, delete_ha_group,
-    delete_ha_resource, ensure_cluster_write_quorum, evacuate_node_ha_guests, fetch_cluster_peers,
-    get_ha_maintenance, get_watchdog_cfg, is_quorum_gated_mutation, list_ha_affinity,
-    list_ha_groups, list_ha_resources, load_cluster, migrate_ct_to_peer, migrate_vm_to_peer,
-    proxy_peer_api, proxy_peer_download_bytes, proxy_peer_upload, remove_cluster_node,
-    save_watchdog_cfg, seed_cluster_peers_from_config, set_ha_maintenance, stream_clone_ct_to_peer,
-    stream_clone_vm_to_peer, sync_cluster_configs,
-    upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, ClusterPeerOverview,
-    CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest, UpsertHaAffinityRequest,
-    UpsertHaGroupRequest, UpsertHaRequest,
+    delete_ha_resource, delete_stonith_device, ensure_cluster_write_quorum, evacuate_node_ha_guests,
+    fence_node, fetch_cluster_peers, get_ha_maintenance, get_watchdog_cfg, is_quorum_gated_mutation,
+    list_ha_affinity, list_ha_groups, list_ha_resources, list_stonith_devices, load_cluster,
+    migrate_ct_to_peer, migrate_vm_to_peer, proxy_peer_api, proxy_peer_download_bytes,
+    proxy_peer_upload, remove_cluster_node, save_watchdog_cfg, seed_cluster_peers_from_config,
+    set_ha_maintenance, stream_clone_ct_to_peer, stream_clone_vm_to_peer, sync_cluster_configs,
+    upsert_ha_affinity, upsert_ha_group, upsert_ha_resource, upsert_stonith_device,
+    ClusterPeerOverview, CreateClusterRequest, HaWatchdogConfig, JoinNodeRequest, StonithDevice,
+    UpsertHaAffinityRequest, UpsertHaGroupRequest, UpsertHaRequest,
 };
 use cero_core::esxi::{
     delete_esxi_source, import_esxi_vm, list_esxi_sources, list_esxi_vms, upsert_esxi_source,
@@ -69,9 +69,10 @@ use cero_core::esxi::{
 use cero_core::enterprise::{
     add_realm, bootstrap_ceph_mon, ceph_crush_and_logs, ceph_osd_action, ceph_rgw_status,
     ceph_scrub, ceph_status, create_ceph_osd, create_ceph_pool, create_cephfs, delete_ceph_pool,
-    delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_osds, list_ceph_pools,
-    list_realms, quorum_status, read_or_render_corosync_conf, renew_acme_cert, save_acme_config,
-    sync_ceph_to_cluster, update_ceph_pool, AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
+    configure_qdevice, delete_realm, get_acme_config, init_corosync, install_ceph, list_ceph_osds,
+    list_ceph_pools, list_realms, qdevice_status, quorum_status, read_or_render_corosync_conf,
+    remove_qdevice, renew_acme_cert, save_acme_config, sync_ceph_to_cluster, update_ceph_pool,
+    AcmeConfig, AddRealmRequest, UpdateCephPoolRequest,
 };
 use cero_core::firewall::{
     add_alias, add_ipset, add_rule, add_security_group_v2, apply_nftables, delete_alias,
@@ -133,7 +134,7 @@ use cero_core::storage::{
 use cero_core::storage_pools::{
     add_pool, create_lvm_thin, create_zfs_pool_opts, create_zfs_snapshot, delete_pool,
     list_iscsi_sessions, list_lvm_thin, list_pools, list_zfs_pools, list_zfs_snapshots,
-    login_iscsi, logout_iscsi, update_pool, zfs_scrub, zfs_snapshot_action, AddPoolRequest,
+    logout_iscsi, update_pool, zfs_scrub, zfs_snapshot_action, AddPoolRequest,
     UpdatePoolRequest,
 };
 use cero_core::system::{
@@ -148,7 +149,7 @@ use cero_core::system::{
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
-    collect_telemetry, load_history_range, read_guest_rrd, NodeTelemetry, TELEMETRY_CACHE_PATH,
+    collect_telemetry, load_history_range, read_guest_rrd_range, NodeTelemetry, TELEMETRY_CACHE_PATH,
 };
 
 #[derive(Clone)]
@@ -415,6 +416,8 @@ struct CephFsRequest {
 struct IscsiRequest {
     portal: String,
     iqn: Option<String>,
+    chap_user: Option<String>,
+    chap_password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -648,6 +651,10 @@ async fn main() {
         .route("/api/v1/cluster/quorum", get(api_quorum_status))
         .route("/api/v1/cluster/corosync-init", post(api_corosync_init))
         .route("/api/v1/cluster/corosync-conf", get(api_corosync_conf))
+        .route("/api/v1/cluster/stonith", get(api_list_stonith).post(api_upsert_stonith))
+        .route("/api/v1/cluster/stonith/{node}", delete(api_delete_stonith))
+        .route("/api/v1/cluster/stonith/{node}/fence", post(api_fence_stonith))
+        .route("/api/v1/cluster/qdevice", get(api_get_qdevice).post(api_set_qdevice).delete(api_delete_qdevice))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
         .route("/api/v1/realms/{name}", delete(api_delete_realm))
         .route("/api/v1/realms/{name}/sync", post(api_sync_realm))
@@ -666,6 +673,7 @@ async fn main() {
         .route("/api/v1/tasks/{id}/stream", get(api_task_stream))
         .route("/api/v1/tasks/{id}/cancel", post(api_task_cancel))
         .route("/api/v1/cluster", get(api_get_cluster))
+        .route("/api/v1/cluster/join-info", post(api_cluster_join_info))
         .route("/api/v1/cluster/status", get(api_cluster_status))
         .route("/api/v1/cluster/resources", get(api_cluster_resources))
         .route("/api/v1/cluster/peers", get(api_cluster_peers))
@@ -820,6 +828,13 @@ async fn main() {
         .route("/api/v1/backups/verify", post(api_verify_backup))
         .route("/api/v1/backups/prune", post(api_prune_backups))
         .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
+        .route("/api/v1/backups/s3-objects", get(api_s3_objects))
+        .route("/api/v1/backups/s3-pull", post(api_s3_pull))
+        .route("/api/v1/backups/s3-prune", post(api_s3_prune))
+        .route("/api/v1/backups/s3-objects/{name}", delete(api_s3_delete))
+        .route("/api/v1/backups/remote-objects", get(api_remote_objects))
+        .route("/api/v1/backups/remote-pull", post(api_remote_pull))
+        .route("/api/v1/backups/remote-objects/{name}", delete(api_remote_delete))
         .route("/api/v1/backups/pbs-jobs", get(api_list_pbs_jobs).post(api_add_pbs_job))
         .route("/api/v1/backups/pbs-jobs/{id}", delete(api_delete_pbs_job))
         .route("/api/v1/backups/pbs-jobs/{id}/run", post(api_run_pbs_job))
@@ -839,6 +854,8 @@ async fn main() {
         .route("/api/v1/backups/{name}/download-file", get(api_download_backup_file))
         .route("/api/v1/storage/pools", get(api_list_pools).post(api_add_pool))
         .route("/api/v1/storage/pools/{id}", put(api_update_pool).delete(api_delete_pool))
+        .route("/api/v1/storage/orphans", get(api_list_orphan_volumes))
+        .route("/api/v1/storage/orphans/purge", post(api_purge_orphan_volumes))
         .route("/api/v1/storage/zfs", get(api_list_zfs).post(api_create_zfs_pool))
         .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
         .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
@@ -846,6 +863,7 @@ async fn main() {
         .route("/api/v1/storage/lvmthin", get(api_list_lvmthin).post(api_create_lvmthin))
         .route("/api/v1/storage/iscsi", get(api_list_iscsi).post(api_login_iscsi))
         .route("/api/v1/storage/iscsi/logout", post(api_logout_iscsi))
+        .route("/api/v1/storage/multipath", get(api_list_multipath))
         .route("/api/v1/storage/lxc-templates", get(api_list_lxc_templates))
         .route("/api/v1/storage/lxc-templates/update", post(api_update_lxc_templates))
         .route("/api/v1/storage/lxc-templates/download", post(api_download_lxc_template))
@@ -861,6 +879,7 @@ async fn main() {
         .route("/api/v1/storage/volumes/{name}", delete(api_delete_orphan_volume))
         .route("/api/v1/storage/snippets", get(api_list_snippets).post(api_save_snippet))
         .route("/api/v1/storage/snippets/{name}", get(api_read_snippet).delete(api_delete_snippet))
+        .layer(middleware::from_fn(csrf_guard_mw))
         .layer(middleware::from_fn(quorum_write_gate_mw))
         .with_state(state);
 
@@ -1222,7 +1241,11 @@ async fn api_webauthn_reg_finish(
     if !state.auth.consume_webauthn_challenge(&req.challenge, Some(&info.username)).await {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Invalid or expired WebAuthn challenge" }))).into_response();
     }
-    match verify_webauthn_registration(&req.challenge, &req.client_data_json, &req.attestation_object) {
+    let exp_host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(header::HOST))
+        .and_then(|v| v.to_str().ok());
+    match verify_webauthn_registration(&req.challenge, &req.client_data_json, &req.attestation_object, exp_host) {
         Ok((id, x, y, sign_count)) => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let label = req.label.unwrap_or_else(|| "Security Key".into()).trim().chars().take(48).collect::<String>();
@@ -1345,7 +1368,11 @@ async fn api_tfa_finish(
                 match state.auth.consume_webauthn_challenge_user(ch).await {
                     Some(exp_user) if exp_user == pending.username => match get_webauthn_cred(id) {
                         Some(cred) if cred.username == pending.username => {
-                            match verify_webauthn_assertion(&cred, ch, cdj, ad, sig) {
+                            let exp_host = in_headers
+                                .get("x-forwarded-host")
+                                .or_else(|| in_headers.get(header::HOST))
+                                .and_then(|v| v.to_str().ok());
+                            match verify_webauthn_assertion(&cred, ch, cdj, ad, sig, exp_host) {
                                 Ok(new_cnt) => {
                                     let _ = update_webauthn_sign_count(&cred.id, new_cnt);
                                     Ok(())
@@ -1413,8 +1440,14 @@ async fn api_vm_spice_ticket(
         String::new()
     };
     let safe_name = vm.name.replace(['\r', '\n'], "");
+    let pw_line = fs::read_to_string(cero_core::kvm::vm_spice_pw_path(id))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("password={s}\n"))
+        .unwrap_or_default();
     let vv = format!(
-        "[virt-viewer]\ntype=spice\nhost={ticket}.spice\nport={port}\nproxy={scheme}://{host_hdr}\n{ca_line}title=Cero VE VM {id} ({safe_name})\ndelete-this-file=1\nfullscreen=0\n"
+        "[virt-viewer]\ntype=spice\nhost={ticket}.spice\nport={port}\nproxy={scheme}://{host_hdr}\n{pw_line}{ca_line}title=Cero VE VM {id} ({safe_name})\ndelete-this-file=1\nfullscreen=0\n"
     );
     Json(json!({ "data": { "ticket": ticket, "port": port, "expires_in": 60, "vv": vv } })).into_response()
 }
@@ -1856,7 +1889,7 @@ async fn api_cluster_resources(
         }
     }
     if priv_reader && want("storage") {
-        for p in list_pools() {
+        for p in tokio::task::spawn_blocking(list_pools).await.unwrap_or_default() {
             items.push(json!({
                 "type": "storage",
                 "id": format!("storage/{host}/{}", p.id),
@@ -2183,9 +2216,9 @@ async fn ws_vnc_proxy(
             }
         }
         if wants_binary {
-            return ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, port)).into_response();
+            return ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, id, port)).into_response();
         }
-        return ws.on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, port)).into_response();
+        return ws.on_upgrade(move |socket| handle_vnc_peer_socket(socket, host, id, port)).into_response();
     }
     let cfg = match get_vm_config(id) {
         Ok(c) => c,
@@ -2193,20 +2226,24 @@ async fn ws_vnc_proxy(
     };
     let port = cfg.vnc_port;
     if wants_binary {
-        ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
+        ws.protocols(["binary"]).on_upgrade(move |socket| handle_vnc_socket(socket, id, port)).into_response()
     } else {
-        ws.on_upgrade(move |socket| handle_vnc_socket(socket, port)).into_response()
+        ws.on_upgrade(move |socket| handle_vnc_socket(socket, id, port)).into_response()
     }
 }
 
-async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vnc_port: u16) {
+async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vm_id: u32, vnc_port: u16) {
+    let remote_cmd = format!(
+        "if [ -S /run/cero-ve/vnc/vm-{vm_id}.sock ]; then exec socat STDIO UNIX-CONNECT:/run/cero-ve/vnc/vm-{vm_id}.sock; else exec nc 127.0.0.1 {vnc_port}; fi"
+    );
     let Ok(mut child) = tokio::process::Command::new("ssh")
         .args([
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-W", &format!("127.0.0.1:{vnc_port}"),
+            "-o", cero_core::cluster::cluster_ssh_strict(&host),
+            "-o", cero_core::cluster::cluster_ssh_kh(&host),
             &format!("root@{host}"),
+            &remote_cmd,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2240,25 +2277,50 @@ async fn handle_vnc_peer_socket(ws: WebSocket, host: String, vnc_port: u16) {
     let _ = child.kill().await;
 }
 
-async fn handle_vnc_socket(ws: WebSocket, vnc_port: u16) {
-    let Ok(tcp) = TcpStream::connect(("127.0.0.1", vnc_port)).await else { return };
-    let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let (mut ws_tx, mut ws_rx) = ws.split();
-    let mut to_ws = tokio::spawn(async move {
-        let mut buf = [0u8; 16384];
-        while let Ok(n) = tcp_read.read(&mut buf).await {
-            if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
+async fn handle_vnc_socket(ws: WebSocket, vm_id: u32, vnc_port: u16) {
+    let (mut to_ws, mut to_tcp) = match tokio::net::UnixStream::connect(cero_core::kvm::vm_vnc_sock_path(vm_id)).await {
+        Ok(us) => {
+            let (mut r, mut w) = us.into_split();
+            let (mut ws_tx, mut ws_rx) = ws.split();
+            let a = tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
+                }
+            });
+            let b = tokio::spawn(async move {
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    match msg {
+                        Message::Binary(data) => { if w.write_all(&data).await.is_err() { break; } }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            });
+            (a, b)
         }
-    });
-    let mut to_tcp = tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws_rx.next().await {
-            match msg {
-                Message::Binary(data) => { if tcp_write.write_all(&data).await.is_err() { break; } }
-                Message::Close(_) => break,
-                _ => {}
-            }
+        Err(_) => {
+            let Ok(tcp) = TcpStream::connect(("127.0.0.1", vnc_port)).await else { return };
+            let (mut tcp_read, mut tcp_write) = tcp.into_split();
+            let (mut ws_tx, mut ws_rx) = ws.split();
+            let a = tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                while let Ok(n) = tcp_read.read(&mut buf).await {
+                    if n == 0 || ws_tx.send(Message::Binary(buf[..n].to_vec().into())).await.is_err() { break; }
+                }
+            });
+            let b = tokio::spawn(async move {
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    match msg {
+                        Message::Binary(data) => { if tcp_write.write_all(&data).await.is_err() { break; } }
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            });
+            (a, b)
         }
-    });
+    };
     tokio::select! {
         _ = &mut to_ws => { to_tcp.abort(); },
         _ = &mut to_tcp => { to_ws.abort(); },
@@ -2386,19 +2448,20 @@ async fn handle_shell_socket(ws: WebSocket, target: String, cols: u16, rows: u16
     let shell_cmd = if let Some(peer_rest) = target.strip_prefix("peer:") {
         let Some((pnode, sub)) = peer_rest.split_once(':') else { return };
         let Ok(host) = peer_host_by_name(pnode) else { return };
+        let ssh_opts = cero_core::cluster::cluster_ssh_opts_str(&host);
         if let Some(ct) = sub.strip_prefix("lxc:").or_else(|| sub.strip_prefix("ct:")) {
             let Ok(clean) = sanitize_tag(ct) else { return };
             format!(
-                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host} 'cero ct enter {clean}'"
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt {ssh_opts} -o ConnectTimeout=5 root@{host} 'cero ct enter {clean}'"
             )
         } else if let Some(vid_s) = sub.strip_prefix("serial:").or_else(|| sub.strip_prefix("vm:")) {
             let Ok(vid) = vid_s.parse::<u32>() else { return };
             format!(
-                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host} 'if command -v socat >/dev/null 2>&1; then exec socat -,raw,echo=0 UNIX-CONNECT:/run/cero-ve/vm-{vid}.serial; else exec nc -U /run/cero-ve/vm-{vid}.serial; fi'"
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt {ssh_opts} -o ConnectTimeout=5 root@{host} 'if command -v socat >/dev/null 2>&1; then exec socat -,raw,echo=0 UNIX-CONNECT:/run/cero-ve/vm-{vid}.serial; else exec nc -U /run/cero-ve/vm-{vid}.serial; fi'"
             )
         } else {
             format!(
-                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new root@{host}"
+                "stty cols {cols} rows {rows} 2>/dev/null; exec ssh -tt {ssh_opts} -o ConnectTimeout=5 root@{host}"
             )
         }
     } else if let Some(ct) = target.strip_prefix("lxc:") {
@@ -3073,14 +3136,27 @@ async fn api_delete_snippet(State(state): State<AppState>, headers: HeaderMap, Q
 }
 
 async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut cl = load_cluster();
-    if !info.is_admin() || info.username == "@cluster" {
-        if let Some(ref mut c) = cl {
+    // Never expose raw cluster join_token on GET.
+    if let Some(ref mut c) = cl {
+        if !c.join_token.is_empty() {
             c.join_token = "********".into();
         }
     }
     Json(json!({ "data": cl })).into_response()
+}
+
+async fn api_cluster_join_info(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if info.username == "@cluster" {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cluster token cannot retrieve join token" }))).into_response();
+    }
+    let Some(cl) = load_cluster() else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Cluster not initialized" }))).into_response();
+    };
+    record_audit(&info.username, "cluster-join-info", &cl.cluster_name, true, "Copied join token");
+    Json(json!({ "data": { "cluster_name": cl.cluster_name, "join_token": cl.join_token } })).into_response()
 }
 
 async fn api_create_cluster(State(state): State<AppState>, headers: HeaderMap, Json(mut req): Json<CreateClusterRequest>) -> impl IntoResponse {
@@ -3794,7 +3870,8 @@ async fn api_sync_cluster(State(state): State<AppState>, headers: HeaderMap) -> 
 
 async fn api_list_pools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_pools() })).into_response()
+    let data = tokio::task::spawn_blocking(list_pools).await.unwrap_or_default();
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_add_pool(
@@ -3836,6 +3913,33 @@ async fn api_delete_pool(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_pool(&id) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OrphanPurgeReq {
+    uris: Vec<String>,
+}
+
+async fn api_list_orphan_volumes(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    let list = tokio::task::spawn_blocking(cero_core::storage_pools::find_orphan_volumes).await.unwrap_or_default();
+    Json(json!({ "data": list })).into_response()
+}
+
+async fn api_purge_orphan_volumes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OrphanPurgeReq>,
+) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = tokio::task::spawn_blocking(move || cero_core::storage_pools::purge_orphan_volumes(&req.uris))
+        .await
+        .unwrap_or_else(|e| Err(format!("purge task failed: {e}")));
+    record_audit(&info.username, "storage-orphan-purge", "storage", res.is_ok(), "");
+    match res {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -4350,13 +4454,11 @@ async fn api_refresh_updates(State(state): State<AppState>, headers: HeaderMap) 
 }
 
 async fn api_get_notifications(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut cfg = get_notification_config();
-    if !info.is_admin() {
-        if !cfg.smtp_pass.is_empty() { cfg.smtp_pass = "********".into(); }
-        if !cfg.gotify_token.is_empty() { cfg.gotify_token = "********".into(); }
-        if !cfg.webhook_url.is_empty() { cfg.webhook_url = "********".into(); }
-    }
+    if !cfg.smtp_pass.is_empty() { cfg.smtp_pass = "********".into(); }
+    if !cfg.gotify_token.is_empty() { cfg.gotify_token = "********".into(); }
+    if !cfg.webhook_url.is_empty() { cfg.webhook_url = "********".into(); }
     Json(json!({ "data": cfg })).into_response()
 }
 
@@ -4444,7 +4546,11 @@ async fn api_save_note(
 
 async fn api_ceph_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": ceph_status() })).into_response()
+    let data = match tokio::task::spawn_blocking(ceph_status).await {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response(),
+    };
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_ceph_install(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -4474,6 +4580,51 @@ async fn api_ceph_osd(
     }
 }
 
+async fn csrf_guard_mw(req: Request<Body>, next: Next) -> Response {
+    let method = req.method().as_str();
+    let is_mutation = matches!(method, "POST" | "PUT" | "PATCH" | "DELETE");
+    let path = req.uri().path();
+    let is_login = matches!(path, "/api/v1/auth/login" | "/api/v1/auth/tfa/finish");
+    if is_mutation && !is_login {
+        let headers = req.headers();
+        let has_cookie = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("CeroSession="));
+        let has_api_token = headers.get(header::AUTHORIZATION).is_some()
+            || headers.get("x-cero-cluster-token").is_some();
+        if has_cookie && !has_api_token {
+            let sfs = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if sfs.eq_ignore_ascii_case("cross-site") {
+                return (StatusCode::FORBIDDEN, Json(json!({ "error": "Cross-site request blocked (CSRF)" }))).into_response();
+            }
+            if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+                let host = headers
+                    .get("x-forwarded-host")
+                    .or_else(|| headers.get(header::HOST))
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let origin_hp = origin
+                    .strip_prefix("https://")
+                    .or_else(|| origin.strip_prefix("http://"))
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("");
+                fn host_only(s: &str) -> &str {
+                    if let Some(r) = s.strip_prefix('[') {
+                        r.split(']').next().unwrap_or("")
+                    } else {
+                        s.split(':').next().unwrap_or("")
+                    }
+                }
+                if !host.is_empty() && !host_only(origin_hp).eq_ignore_ascii_case(host_only(host)) {
+                    return (StatusCode::FORBIDDEN, Json(json!({ "error": "Origin mismatch (CSRF)" }))).into_response();
+                }
+            }
+        }
+    }
+    next.run(req).await
+}
+
 async fn quorum_write_gate_mw(req: Request<Body>, next: Next) -> Response {
     if is_quorum_gated_mutation(req.method().as_str(), req.uri().path()) {
         let check = tokio::task::spawn_blocking(ensure_cluster_write_quorum)
@@ -4495,6 +4646,89 @@ async fn api_quorum_status(State(state): State<AppState>, headers: HeaderMap) ->
     Json(json!({ "data": quorum_status(), "config": cluster_config_state() })).into_response()
 }
 
+#[derive(Deserialize)]
+struct FenceReq {
+    action: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QDeviceReq {
+    host: String,
+    port: Option<u16>,
+    algorithm: Option<String>,
+}
+
+fn mask_stonith(mut list: Vec<StonithDevice>) -> Vec<StonithDevice> {
+    for d in &mut list {
+        if !d.password.is_empty() {
+            d.password = "********".into();
+        }
+    }
+    list
+}
+
+async fn api_list_stonith(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": mask_stonith(list_stonith_devices()) })).into_response()
+}
+
+async fn api_upsert_stonith(State(state): State<AppState>, headers: HeaderMap, Json(dev): Json<StonithDevice>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let node = dev.node.clone();
+    let res = upsert_stonith_device(dev);
+    record_audit(&info.username, "stonith-upsert", &node, res.is_ok(), "");
+    match res {
+        Ok(list) => Json(json!({ "ok": true, "data": mask_stonith(list) })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_stonith(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = delete_stonith_device(&node);
+    record_audit(&info.username, "stonith-delete", &node, res.is_ok(), "");
+    match res {
+        Ok(list) => Json(json!({ "ok": true, "data": mask_stonith(list) })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_fence_stonith(State(state): State<AppState>, headers: HeaderMap, Path(node): Path<String>, Json(req): Json<FenceReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let act = req.action.unwrap_or_else(|| "reset".into());
+    let res = fence_node(&node, &act).await;
+    record_audit(&info.username, "stonith-fence", &node, res.is_ok(), &act);
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_get_qdevice(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": qdevice_status() })).into_response()
+}
+
+async fn api_set_qdevice(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<QDeviceReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = configure_qdevice(&req.host, req.port.unwrap_or(5403), req.algorithm.as_deref().unwrap_or("ffsplit"));
+    record_audit(&info.username, "qdevice-set", &req.host, res.is_ok(), "");
+    match res {
+        Ok(cfg) => Json(json!({ "ok": true, "data": cfg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_delete_qdevice(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = remove_qdevice();
+    record_audit(&info.username, "qdevice-delete", "cluster", res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let res = init_corosync();
@@ -4509,13 +4743,11 @@ async fn api_corosync_init(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 async fn api_list_realms(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut list = list_realms();
-    if !info.is_admin() {
-        for r in &mut list {
-            if !r.client_secret.is_empty() {
-                r.client_secret = "********".into();
-            }
+    for r in &mut list {
+        if !r.client_secret.is_empty() {
+            r.client_secret = "********".into();
         }
     }
     Json(json!({ "data": list })).into_response()
@@ -4584,9 +4816,9 @@ async fn api_sync_realm(
 }
 
 async fn api_get_acme(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut cfg = get_acme_config();
-    if !info.is_admin() && !cfg.dns_api_token.is_empty() {
+    if !cfg.dns_api_token.is_empty() {
         cfg.dns_api_token = "********".into();
     }
     Json(json!({ "data": cfg })).into_response()
@@ -5662,7 +5894,8 @@ async fn api_ceph_bootstrap(State(state): State<AppState>, headers: HeaderMap, J
 
 async fn api_list_ceph_pools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_ceph_pools() })).into_response()
+    let data = tokio::task::spawn_blocking(list_ceph_pools).await.unwrap_or_default();
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_create_ceph_pool(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CephPoolRequest>) -> impl IntoResponse {
@@ -5692,9 +5925,23 @@ async fn api_list_iscsi(State(state): State<AppState>, headers: HeaderMap) -> im
     Json(json!({ "data": list_iscsi_sessions() })).into_response()
 }
 
+async fn api_list_multipath(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let list = tokio::task::spawn_blocking(cero_core::storage_pools::list_multipath_devices).await.unwrap_or_default();
+    Json(json!({ "data": list })).into_response()
+}
+
 async fn api_login_iscsi(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<IscsiRequest>) -> impl IntoResponse {
     let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    let res = login_iscsi(&req.portal, req.iqn.as_deref());
+    let portal = req.portal.clone();
+    let iqn = req.iqn.clone();
+    let cu = req.chap_user.clone();
+    let cp = req.chap_password.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        cero_core::storage_pools::login_iscsi_chap(&portal, iqn.as_deref(), cu.as_deref(), cp.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("iscsi task failed: {e}")));
     state.tasks.record_instant("iscsi-login", &req.portal, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     record_audit(&info.username, "iscsi-login", &req.portal, res.is_ok(), "");
     match res {
@@ -5995,15 +6242,16 @@ async fn api_save_dc_options(
     }
 }
 
-async fn api_vm_rrd(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
+async fn api_vm_rrd(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/vms/{id}"), false) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
     }
-    Json(json!({ "data": read_guest_rrd(&format!("vm:{id}")) })).into_response()
+    let range = q.range.as_deref().unwrap_or("hour");
+    Json(json!({ "data": read_guest_rrd_range(&format!("vm:{id}"), range) })).into_response()
 }
 
-async fn api_ct_rrd(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+async fn api_ct_rrd(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let clean = match sanitize_tag(&name) {
         Ok(c) => c,
@@ -6012,7 +6260,8 @@ async fn api_ct_rrd(State(state): State<AppState>, headers: HeaderMap, Path(name
     if !can_access_object(&info, &format!("/cts/{clean}"), false) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{clean}") }))).into_response();
     }
-    Json(json!({ "data": read_guest_rrd(&format!("ct:{clean}")) })).into_response()
+    let range = q.range.as_deref().unwrap_or("hour");
+    Json(json!({ "data": read_guest_rrd_range(&format!("ct:{clean}"), range) })).into_response()
 }
 
 async fn api_download_backup_file(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<BackupFileQuery>, Path(name): Path<String>) -> impl IntoResponse {
@@ -6323,12 +6572,12 @@ struct WafBanReq {
 }
 
 async fn api_waf_overview(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": cero_core::waf::get_overview() })).into_response()
 }
 
 async fn api_waf_config(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     Json(json!({
         "data": cero_core::waf::get_config(),
         "status": cero_core::waf::get_runtime_status(),
@@ -6439,7 +6688,7 @@ async fn api_waf_events(
     headers: HeaderMap,
     Query(q): Query<WafEventsQuery>,
 ) -> impl IntoResponse {
-    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     let limit = q.limit.unwrap_or(200);
     let action = q.action.as_deref().unwrap_or("all");
     let risk = q.risk.as_deref().unwrap_or("all");
@@ -6578,6 +6827,77 @@ async fn api_update_ceph_pool(
 async fn api_pbs_snapshots(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_pbs_snapshots().await })).into_response()
+}
+
+#[derive(Deserialize)]
+struct S3PullReq {
+    name: String,
+    storage: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct S3PruneReq {
+    keep_last: usize,
+}
+
+async fn api_s3_objects(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_s3_backups().await })).into_response()
+}
+
+async fn api_s3_pull(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<S3PullReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = pull_s3_backup(req.storage.as_deref(), &req.name).await;
+    record_audit(&info.username, "s3-pull", &req.name, res.is_ok(), &format!("{:?}", res.as_ref().map(|_| "ok")));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_s3_delete(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = delete_s3_backup(&name).await;
+    record_audit(&info.username, "s3-delete", &name, res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_s3_prune(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<S3PruneReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = prune_s3_backups(req.keep_last).await;
+    record_audit(&info.username, "s3-prune", "s3", res.is_ok(), &format!("keep_last={}", req.keep_last));
+    match res {
+        Ok((deleted, kept)) => Json(json!({ "ok": true, "deleted": deleted, "kept": kept })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_remote_objects(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": list_remote_backups().await })).into_response()
+}
+
+async fn api_remote_pull(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<S3PullReq>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = pull_remote_backup(req.storage.as_deref(), &req.name).await;
+    record_audit(&info.username, "remote-pull", &req.name, res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_remote_delete(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = delete_remote_backup(&name).await;
+    record_audit(&info.username, "remote-delete", &name, res.is_ok(), "");
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_list_pbs_jobs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -7064,7 +7384,8 @@ async fn api_ceph_join(State(state): State<AppState>, headers: HeaderMap) -> imp
 
 async fn api_list_ceph_osds(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_ceph_osds() })).into_response()
+    let data = tokio::task::spawn_blocking(list_ceph_osds).await.unwrap_or_default();
+    Json(json!({ "data": data })).into_response()
 }
 
 async fn api_delete_ceph_pool(

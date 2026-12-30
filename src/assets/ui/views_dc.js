@@ -11,7 +11,7 @@ export function renderDatacenterView(t, host, toolbar) {
       html = `<section class="panel"><div class="panel-head"><h2>Datacenter Options</h2></div>
         <form id="dc-options-form" class="field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Keyboard Layout</label><select name="keyboard">${["en-us","de","fr","es","it","ja","pt-br"].map((k) => `<option value="${k}" ${o.keyboard === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
-          <div class="field-group" style="margin:0;"><label>Language</label><select name="language">${[["en","English"],["id","Bahasa Indonesia"],["de","Deutsch"],["fr","French"],["ja","Japanese"]].map(([k, l]) => `<option value="${k}" ${o.language === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+          <div class="field-group" style="margin:0;"><label>Language</label><select name="language">${[["en","English"],["id","Bahasa Indonesia"]].map(([k, l]) => `<option value="${k}" ${o.language === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
           <div class="field-group" style="margin:0;"><label>Console Viewer</label><select name="console"><option value="novnc" ${o.console !== "xtermjs" ? "selected" : ""}>noVNC</option><option value="xtermjs" ${o.console === "xtermjs" ? "selected" : ""}>xterm.js</option></select></div>
           <div class="field-group" style="margin:0;"><label>Migration Mode</label><select name="migration_type"><option value="secure" ${o.migration_type !== "insecure" ? "selected" : ""}>secure (SSH/TLS)</option><option value="insecure" ${o.migration_type === "insecure" ? "selected" : ""}>insecure (fast LAN)</option></select></div>
           <div class="field-group" style="margin:0;"><label>Migration Network (CIDR)</label><input name="migration_network" value="${esc(o.migration_network || "")}" placeholder="10.10.0.0/24" /></div>
@@ -259,6 +259,31 @@ export function renderDatacenterView(t, host, toolbar) {
             <label class="check-row" style="margin:0;"><input type="checkbox" name="softdog_enabled" value="1" ${state.haWatchdog?.softdog_enabled ? "checked" : ""} /> Enable Linux softdog fencing on quorum loss (30s timeout)</label>
             <button type="submit" class="btn-secondary btn-sm">Save Watchdog</button>
           </form>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>STONITH Fencing (IPMI / Redfish)</h2></div>
+          <form id="stonith-form" class="field-row" style="align-items:end;margin-bottom:10px;">
+            <div class="field-group" style="margin:0;"><label>Node</label><input name="node" required placeholder="cero-lab2" /></div>
+            <div class="field-group" style="margin:0;"><label>Kind</label><select name="kind"><option value="ipmi">IPMI</option><option value="redfish">Redfish</option></select></div>
+            <div class="field-group" style="margin:0;flex:1;"><label>BMC Host / URL</label><input name="host" required placeholder="192.168.10.22 or https://bmc.local" /></div>
+            <div class="field-group" style="margin:0;"><label>Username</label><input name="username" placeholder="admin" /></div>
+            <div class="field-group" style="margin:0;"><label>Password</label><input name="password" type="password" placeholder="Optional" /></div>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="tls_verify" value="1" checked /> Verify TLS</label>
+            <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" checked /> Enabled</label>
+            <button type="submit" class="btn-secondary btn-sm">Save STONITH</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Node</th><th>Kind</th><th>Host</th><th>User</th><th>Enabled</th><th>Action</th></tr></thead>
+          <tbody>${(state.stonithDevices || []).map((d) => `<tr><td><strong>${esc(d.node)}</strong></td><td><code>${esc(d.kind)}</code></td><td><code>${esc(d.host)}</code></td><td>${esc(d.username || "-")}</td><td>${d.enabled ? "yes" : "no"}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-stonith-fence="${esc(d.node)}" data-stonith-act="status">Status</button><button type="button" class="btn-secondary btn-xs" data-stonith-fence="${esc(d.node)}" data-stonith-act="reset">Fence Reset</button><button type="button" class="btn-danger btn-xs" data-stonith-del="${esc(d.node)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="6">No STONITH devices configured.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Corosync QDevice (Net Quorum Tiebreaker)</h2><span class="status-tag status-${state.qdeviceStatus?.active ? "running" : "stopped"}">${state.qdeviceStatus?.installed ? (state.qdeviceStatus.active ? "Active" : "Installed") : "Not installed"}</span></div>
+          <form id="qdevice-form" class="field-row" style="align-items:end;">
+            <div class="field-group" style="margin:0;flex:1;"><label>QNetd Host</label><input name="host" value="${esc(state.qdeviceStatus?.config?.host || "")}" placeholder="192.168.56.99" required /></div>
+            <div class="field-group" style="margin:0;"><label>Port</label><input class="in-num" name="port" type="number" min="1" max="65535" value="${esc(state.qdeviceStatus?.config?.port || 5403)}" /></div>
+            <div class="field-group" style="margin:0;"><label>Algorithm</label><select name="algorithm"><option value="ffsplit" ${(state.qdeviceStatus?.config?.algorithm || "ffsplit") === "ffsplit" ? "selected" : ""}>ffsplit</option><option value="lms" ${state.qdeviceStatus?.config?.algorithm === "lms" ? "selected" : ""}>lms</option></select></div>
+            <button type="submit" class="btn-secondary btn-sm">Save QDevice</button>
+            ${state.qdeviceStatus?.config ? `<button type="button" class="btn-danger btn-sm" id="qdevice-del-btn">Remove QDevice</button>` : ""}
+          </form>
         </section>`;
     } else if (state.tab === "firewall") {
       const fsub = state.fwSubTab || "rules";
@@ -447,6 +472,26 @@ export function renderDatacenterView(t, host, toolbar) {
           </form></template>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Kind</th><th>Repository</th><th>Namespace</th><th>Schedule</th><th>Last Status</th><th>Actions</th></tr></thead>
           <tbody>${(state.pbsJobs || []).map((j) => `<tr><td>${j.id}</td><td><code>${esc(j.kind)}</code></td><td><code>${esc(j.repository)}</code></td><td><code>${esc(j.namespace || "/")}</code></td><td>Every ${j.interval_hours}h${j.enabled ? "" : " (paused)"}</td><td>${j.last_status ? `<span class="status-tag status-${j.last_status === "ok" ? "running" : "stopped"}" title="${esc(j.last_message || "")}">${esc(j.last_status)}</span>` : "Pending"}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-pbs-job-run="${j.id}">Run Now</button><button type="button" class="btn-danger btn-xs" data-pbs-job-del="${j.id}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="7">No PBS jobs configured.</td></tr>`}</tbody></table></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Remote Backup Browser</h2>
+            <div class="action-row">
+              <label for="s3-keep-last" class="helper-text" style="margin:0;">Keep last</label>
+              <input id="s3-keep-last" class="in-num" type="number" min="1" value="${esc(state.s3KeepLast || 5)}" aria-label="Keep last S3 objects" />
+              <button type="button" class="btn-secondary btn-sm" id="s3-prune-btn"${state.s3Loading || (state.s3Objects?.kind && state.s3Objects.kind !== "s3") ? " disabled" : ""}>Prune S3</button>
+              <button type="button" class="btn-secondary btn-sm" id="s3-list-btn"${state.s3Loading ? " disabled" : ""}>${state.s3Loading ? "Loading..." : "Load Objects"}</button>
+            </div>
+          </div>
+          ${(() => {
+            if (state.s3Loading) return `<p class="helper-text" style="margin:0;">Querying remote backup target...</p>`;
+            const sd = state.s3Objects;
+            if (!sd) return `<p class="helper-text" style="margin:0;">Save an S3, rclone, or SSH target above, then click 'Load Objects' to list, pull, prune (S3), or delete remote archives.</p>`;
+            const objs = Array.isArray(sd.objects) ? sd.objects : [];
+            const kindLabel = sd.kind || "none";
+            return `<p class="helper-text" style="margin:0 0 8px;">Kind: <code>${esc(kindLabel)}</code> · Tool: <strong>${sd.installed ? "installed" : "not installed"}</strong> · Configured: <strong>${sd.configured ? "yes" : "no"}</strong>${sd.bucket ? ` · Target: <code>${esc(sd.bucket)}</code>` : ""}${sd.message ? ` · ${esc(sd.message)}` : ""}</p>
+              <div class="table-wrap"><table><thead><tr><th>Object</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead>
+              <tbody>${objs.map((o) => `<tr><td><code>${esc(o.name)}</code></td><td>${o.size_bytes ? formatBytes(o.size_bytes) : "-"}</td><td>${esc(o.modified || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-s3-pull="${esc(o.name)}">Pull</button><button type="button" class="btn-danger btn-xs" data-s3-del="${esc(o.name)}">Delete</button></div></td></tr>`).join("") || `<tr><td colspan="4">No remote objects found.</td></tr>`}</tbody></table></div>`;
+          })()}
         </section>`;
     } else if (state.tab === "replication") {
       html = `
@@ -778,14 +823,28 @@ export function renderDatacenterView(t, host, toolbar) {
           </form>
           <div class="table-wrap"><table><thead><tr><th>VG</th><th>Thinpool LV</th><th>Size</th><th>Data %</th></tr></thead>
           <tbody>${state.lvmThin.map((l) => `<tr><td><strong>${esc(l.vg)}</strong></td><td><code>${esc(l.lv)}</code></td><td>${esc(l.size)}</td><td>${esc(l.data_pct)}%</td></tr>`).join("") || `<tr><td colspan="4">No LVM-Thin pools detected.</td></tr>`}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>Orphan Guest Volumes</h2>
+          <button type="button" class="btn-secondary btn-sm" id="orphan-scan-btn"${state.orphanLoading ? " disabled" : ""}>${state.orphanLoading ? "Loading..." : "Scan Orphans"}</button></div>
+          ${(() => {
+            if (state.orphanLoading) return `<p class="helper-text" style="margin:0;">Scanning local ZFS/LVM-Thin pools...</p>`;
+            if (!state.orphanVolumes) return `<p class="helper-text" style="margin:0;">Click 'Scan Orphans' to check local ZFS/LVM-Thin pools for unreferenced guest volumes (vm-*-disk-* / ct-*-disk-*).</p>`;
+            if (!state.orphanVolumes.length) return `<p class="helper-text" style="margin:0;">No orphan guest volumes detected.</p>`;
+            return `<div class="table-wrap"><table><thead><tr><th>Pool</th><th>Kind</th><th>Volume URI</th><th>Size</th><th>Action</th></tr></thead>
+              <tbody>${state.orphanVolumes.map((o) => `<tr><td><code>${esc(o.pool_id)}</code></td><td><code>${esc(o.kind)}</code></td><td><code>${esc(o.uri)}</code></td><td>${o.size_bytes ? formatBytes(o.size_bytes) : "-"}</td><td><button type="button" class="btn-danger btn-xs" data-orphan-purge="${esc(o.uri)}">Purge</button></td></tr>`).join("")}</tbody></table></div>`;
+          })()}</section>
         <section class="panel"><div class="panel-head"><h2>iSCSI SAN Initiator (open-iscsi)</h2></div>
           <form id="iscsi-form" class="field-row" style="margin-bottom:10px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Portal (IP:Port)</label><input name="portal" placeholder="192.168.1.50:3260" required /></div>
             <div class="field-group" style="margin:0;"><label>Target IQN (optional, auto-discovers)</label><input name="iqn" placeholder="iqn.2026-01.lan:target0" /></div>
+            <div class="field-group" style="margin:0;"><label>CHAP User (opt.)</label><input name="chap_user" placeholder="Optional" /></div>
+            <div class="field-group" style="margin:0;"><label>CHAP Password (opt.)</label><input name="chap_password" type="password" placeholder="Optional" /></div>
             <button type="submit" class="btn-secondary">Discover &amp; Login</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Transport</th><th>Portal</th><th>Target IQN</th><th>Action</th></tr></thead>
-          <tbody>${(state.iscsi || []).map((s) => `<tr><td><code>${esc(s.transport)}</code></td><td><code>${esc(s.portal)}</code></td><td><code>${esc(s.iqn)}</code></td><td><button type="button" class="btn-danger btn-xs" data-iscsi-logout="${esc(s.portal)}|${esc(s.iqn)}">Logout</button></td></tr>`).join("") || `<tr><td colspan="4">No active iSCSI sessions.</td></tr>`}</tbody></table></div></section>
+          <tbody>${(state.iscsi || []).map((s) => `<tr><td><code>${esc(s.transport)}</code></td><td><code>${esc(s.portal)}</code></td><td><code>${esc(s.iqn)}</code></td><td><button type="button" class="btn-danger btn-xs" data-iscsi-logout="${esc(s.portal)}|${esc(s.iqn)}">Logout</button></td></tr>`).join("") || `<tr><td colspan="4">No active iSCSI sessions.</td></tr>`}</tbody></table></div>
+          <h3 style="margin:12px 0 6px;font-size:0.9rem;">Multipath Devices (dm-multipath)</h3>
+          <div class="table-wrap"><table><thead><tr><th>Name</th><th>WWID</th><th>DM</th><th>Size</th><th>Paths</th></tr></thead>
+          <tbody>${(state.multipath || []).map((m) => `<tr><td><strong>${esc(m.name)}</strong></td><td><code>${esc(m.wwid)}</code></td><td><code>${esc(m.dm_dev)}</code></td><td>${esc(m.size || "-")}</td><td>${(m.paths || []).map((p) => `<code>${esc(p)}</code>`).join("<br/>") || "-"}</td></tr>`).join("") || `<tr><td colspan="5">No multipath devices detected.</td></tr>`}</tbody></table></div></section>
         <section class="panel"><div class="panel-head"><h2>ESXi Import Sources (VMware .vmx / .vmdk &amp; vSphere SOAP)</h2><button type="button" class="btn-primary btn-sm" data-quick-modal="dc-esxi-src" data-modal-title="Add ESXi Source">Add ESXi Source</button></div>
           <template data-modal-tpl="dc-esxi-src"><form id="esxi-src-form" class="field-row" style="align-items:end;">
             <div class="field-group" style="margin:0;"><label>Name</label><input name="name" required placeholder="esxi-lab01" /></div>

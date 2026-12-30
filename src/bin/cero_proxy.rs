@@ -28,7 +28,14 @@ async fn main() {
     let key_path = env::var("CERO_TLS_KEY").unwrap_or_else(|_| DEFAULT_KEY.into());
 
     let tls_acceptor = if tls_enabled && Path::new(&cert_path).exists() && Path::new(&key_path).exists() {
-        load_tls_acceptor(&cert_path, &key_path).ok()
+        match load_tls_acceptor(&cert_path, &key_path) {
+            Ok(acc) => Some(acc),
+            Err(e) => {
+                // Fail closed: never downgrade silently to plaintext HTTP when TLS certs are configured.
+                eprintln!("cero-proxy FATAL: failed to load TLS cert/key ({cert_path}, {key_path}): {e}");
+                std::process::exit(1);
+            }
+        }
     } else {
         None
     };
@@ -118,9 +125,17 @@ where
                 let (k, v) = l.split_once(':')?;
                 k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
             })
-            .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_ascii_control() || c.is_whitespace()));
+            .filter(|h| {
+                !h.is_empty()
+                    && h.len() <= 255
+                    && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+            });
         if let Some(h) = host {
-            let clean_uri: String = uri.chars().filter(|c| !c.is_ascii_control()).collect();
+            let clean_uri: String = if uri.starts_with('/') && !uri.starts_with("//") {
+                uri.chars().filter(|c| !c.is_ascii_control()).collect()
+            } else {
+                "/".to_string()
+            };
             let resp = format!(
                 "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{h}{clean_uri}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );

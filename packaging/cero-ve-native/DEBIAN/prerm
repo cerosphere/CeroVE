@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+# Only stop services on package removal, never during in-place upgrades.
+if [ "${1:-}" = "remove" ] || [ "${1:-}" = "deconfigure" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop cero-waf-geoip-update.timer cero-waf.service cero-proxy.service cero-daemon.service cero-statd.service cero-ha.service cero-guests.service 2>/dev/null || true
+    systemctl disable cero-waf-geoip-update.timer cero-waf.service cero-proxy.service cero-daemon.service cero-statd.service cero-ha.service cero-guests.service 2>/dev/null || true
+  fi
+fi
+
+exit 0

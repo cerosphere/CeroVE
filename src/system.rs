@@ -15,6 +15,13 @@ const ALLOWED_SERVICES: &[&str] = &[
     "cero-daemon",
     "cero-statd",
     "cero-ha",
+    "cero-waf",
+    "smbd",
+    "corosync",
+    "frr",
+    "chrony",
+    "systemd-timesyncd",
+    "smartd",
     "lxcfs",
     "ssh",
     "nftables",
@@ -408,7 +415,7 @@ pub fn set_ksm(
 }
 
 pub fn get_notification_config() -> NotificationConfig {
-    fs::read_to_string(NOTIFY_FILE)
+    let mut cfg: NotificationConfig = fs::read_to_string(NOTIFY_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| NotificationConfig {
@@ -416,7 +423,11 @@ pub fn get_notification_config() -> NotificationConfig {
             notify_on_backup: true,
             notify_on_ha: true,
             ..NotificationConfig::default()
-        })
+        });
+    cfg.webhook_url = crate::auth::unseal_secret_or_empty(&cfg.webhook_url, "notifications.webhook_url");
+    cfg.gotify_token = crate::auth::unseal_secret_or_empty(&cfg.gotify_token, "notifications.gotify_token");
+    cfg.smtp_pass = crate::auth::unseal_secret_or_empty(&cfg.smtp_pass, "notifications.smtp_pass");
+    cfg
 }
 
 pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationConfig, String> {
@@ -432,7 +443,11 @@ pub fn save_notification_config(cfg: NotificationConfig) -> Result<NotificationC
     {
         return Err("Gotify URL must start with http:// or https://".into());
     }
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut disk = cfg.clone();
+    disk.webhook_url = crate::auth::seal_secret(&disk.webhook_url)?;
+    disk.gotify_token = crate::auth::seal_secret(&disk.gotify_token)?;
+    disk.smtp_pass = crate::auth::seal_secret(&disk.smtp_pass)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(Path::new(NOTIFY_FILE), &json)?;
     Ok(cfg)
 }
@@ -592,12 +607,7 @@ pub async fn dispatch_notification_filtered(
         let mail_path = format!("/run/cero-ve/notify-{}-{stamp}.eml", std::process::id());
         let netrc_path = format!("/run/cero-ve/notify-{}-{stamp}.netrc", std::process::id());
         let eml = format!("From: {safe_from}\r\nTo: {safe_to}\r\nSubject: {safe_subject}\r\n\r\n{rendered_body}\r\n");
-        let _ = fs::write(&mail_path, eml);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&mail_path, fs::Permissions::from_mode(0o600));
-        }
+        let _ = crate::auth::write_secret_new_file(&mail_path, eml.as_bytes());
         let mut cmd = tokio::process::Command::new("curl");
         cmd.args([
             "-sf",
@@ -617,13 +627,14 @@ pub async fn dispatch_notification_filtered(
         }
         let has_auth = !cfg.smtp_user.trim().is_empty();
         if has_auth {
-            let line = format!("machine {} login {} password {}\n", cfg.smtp_host.trim(), cfg.smtp_user.trim(), cfg.smtp_pass);
-            let _ = fs::write(&netrc_path, line);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&netrc_path, fs::Permissions::from_mode(0o600));
-            }
+            let clean_netrc = |s: &str| s.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect::<String>();
+            let line = format!(
+                "machine {} login {} password {}\n",
+                clean_netrc(cfg.smtp_host.trim()),
+                clean_netrc(cfg.smtp_user.trim()),
+                clean_netrc(&cfg.smtp_pass)
+            );
+            let _ = crate::auth::write_secret_new_file(&netrc_path, line.as_bytes());
             cmd.args(["--netrc-file", &netrc_path]);
         }
         let out = cmd.output().await;
@@ -668,12 +679,24 @@ pub fn render_prometheus_metrics() -> String {
         "# HELP cero_cpu_usage_percent Host CPU usage percentage\n\
          # TYPE cero_cpu_usage_percent gauge\n\
          cero_cpu_usage_percent {}\n\
+         # HELP cero_cpu_iowait_percent Host CPU iowait percentage\n\
+         # TYPE cero_cpu_iowait_percent gauge\n\
+         cero_cpu_iowait_percent {}\n\
+         # HELP cero_load1 Host 1-minute load average\n\
+         # TYPE cero_load1 gauge\n\
+         cero_load1 {}\n\
          # HELP cero_memory_used_bytes Host used memory in bytes\n\
          # TYPE cero_memory_used_bytes gauge\n\
          cero_memory_used_bytes {}\n\
          # HELP cero_memory_total_bytes Host total memory in bytes\n\
          # TYPE cero_memory_total_bytes gauge\n\
          cero_memory_total_bytes {}\n\
+         # HELP cero_swap_used_bytes Host used swap in bytes\n\
+         # TYPE cero_swap_used_bytes gauge\n\
+         cero_swap_used_bytes {}\n\
+         # HELP cero_swap_total_bytes Host total swap in bytes\n\
+         # TYPE cero_swap_total_bytes gauge\n\
+         cero_swap_total_bytes {}\n\
          # HELP cero_vms_total Total configured KVM VMs\n\
          # TYPE cero_vms_total gauge\n\
          cero_vms_total {}\n\
@@ -687,13 +710,36 @@ pub fn render_prometheus_metrics() -> String {
          # TYPE cero_containers_running gauge\n\
          cero_containers_running {}\n",
         t.cpu_usage_pct,
+        t.cpu_iowait_pct,
+        t.load_avg[0],
         t.mem_used_bytes,
         t.mem_total_bytes,
+        t.swap_used_bytes,
+        t.swap_total_bytes,
         vms.len(),
         vms_running,
         cts.len(),
         cts_running
     );
+    if let Some(w) = t.power_watts {
+        out.push_str(&format!(
+            "# HELP cero_power_watts Estimated host power draw in watts\n# TYPE cero_power_watts gauge\ncero_power_watts {w}\n"
+        ));
+    }
+    let quorate = if crate::enterprise::quorum_status().quorate { 1 } else { 0 };
+    out.push_str(&format!(
+        "# HELP cero_cluster_quorate Whether cluster is quorate (1=yes, 0=no)\n# TYPE cero_cluster_quorate gauge\ncero_cluster_quorate {quorate}\n"
+    ));
+    out.push_str("# HELP cero_storage_used_bytes Storage pool used bytes\n# TYPE cero_storage_used_bytes gauge\n");
+    out.push_str("# HELP cero_storage_total_bytes Storage pool total bytes\n# TYPE cero_storage_total_bytes gauge\n");
+    for p in crate::storage_pools::list_pools() {
+        let pid = escape_prom_label(&p.id);
+        let pkind = escape_prom_label(&p.kind);
+        out.push_str(&format!(
+            "cero_storage_used_bytes{{pool=\"{pid}\",kind=\"{pkind}\"}} {}\ncero_storage_total_bytes{{pool=\"{pid}\",kind=\"{pkind}\"}} {}\n",
+            p.used_bytes, p.total_bytes
+        ));
+    }
     out.push_str("# HELP cero_guest_up Guest power state (1=running, 0=stopped)\n# TYPE cero_guest_up gauge\n");
     out.push_str("# HELP cero_guest_mem_used_bytes Guest used memory bytes\n# TYPE cero_guest_mem_used_bytes gauge\n");
     for v in &vms {

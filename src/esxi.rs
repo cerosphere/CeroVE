@@ -96,14 +96,22 @@ fn validate_host(raw: &str) -> Result<String, String> {
 }
 
 fn load_sources() -> Vec<EsxiSource> {
-    fs::read_to_string(ESXI_SOURCES_FILE)
+    let mut items: Vec<EsxiSource> = fs::read_to_string(ESXI_SOURCES_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    for it in &mut items {
+        it.password = crate::auth::unseal_secret_or_empty(&it.password, "esxi_sources.password");
+    }
+    items
 }
 
 fn save_sources(items: &[EsxiSource]) -> Result<(), String> {
-    let data = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    let mut disk = items.to_vec();
+    for it in &mut disk {
+        it.password = crate::auth::seal_secret(&it.password)?;
+    }
+    let data = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     write_secret_file(Path::new(ESXI_SOURCES_FILE), &data)
 }
 

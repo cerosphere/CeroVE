@@ -869,7 +869,7 @@ async function openPreview(path, ext) {
   } else if (PREVIEW_AUD.has(ext)) {
     body.innerHTML = `<audio controls preload="metadata" src="${inUrl}"></audio>`;
   } else if (ext === "pdf") {
-    body.innerHTML = `<iframe src="${inUrl}" title="${esc(name)}"></iframe>`;
+    body.innerHTML = `<iframe src="${inUrl}" title="${esc(name)}" sandbox="allow-same-origin"></iframe>`;
   } else if (PREVIEW_TXT.has(ext)) {
     body.innerHTML = `<div class="empty-state">Loading preview...</div>`;
     try {

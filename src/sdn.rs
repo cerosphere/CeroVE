@@ -462,14 +462,14 @@ pub fn apply_frr_live() -> Result<String, String> {
         let _ = fs::remove_file("/etc/cero-ve/frr.conf");
         return Err("No VNets with BGP ASN > 0 configured; add BGP ASN under VNets & Subnets first".into());
     }
-    fs::write("/etc/cero-ve/frr.conf", &frr_cfg)
-        .map_err(|e| format!("write /etc/cero-ve/frr.conf: {e}"))?;
     let installed = Command::new("which")
         .arg("vtysh")
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !installed {
+        fs::write("/etc/cero-ve/frr.conf", &frr_cfg)
+            .map_err(|e| format!("write /etc/cero-ve/frr.conf: {e}"))?;
         return Err("FRR (vtysh) not installed on host; generated config saved to /etc/cero-ve/frr.conf".into());
     }
     let tmp = "/run/cero-frr-check.conf";
@@ -484,6 +484,8 @@ pub fn apply_frr_live() -> Result<String, String> {
         let out = String::from_utf8_lossy(&dry.stdout).trim().to_string();
         return Err(format!("FRR config validation failed: {}", if msg.is_empty() { out } else { msg }));
     }
+    fs::write("/etc/cero-ve/frr.conf", &frr_cfg)
+        .map_err(|e| format!("write /etc/cero-ve/frr.conf: {e}"))?;
     let daemons_path = std::path::Path::new("/etc/frr/daemons");
     if daemons_path.exists() {
         let cur = fs::read_to_string(daemons_path).unwrap_or_default();
@@ -777,15 +779,17 @@ pub async fn run_due_replications() {
             .map(|s| s.success())
             .unwrap_or(false);
         if snap_ok {
+            let ssh_host = job.target_host.rsplit_once('@').map(|(_, h)| h).unwrap_or(&job.target_host);
+            let ssh_opts = crate::cluster::cluster_ssh_opts_str(ssh_host);
             let send_cmd = if let Some(prev) = prev_snaps.last() {
                 format!(
-                    "zfs send -i '{}' '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- '{}' zfs recv -F '{}'",
-                    prev, snap, job.target_host, job.target_dataset
+                    "zfs send -i '{}' '{}' | ssh {} -- '{}' zfs recv -F '{}'",
+                    prev, snap, ssh_opts, job.target_host, job.target_dataset
                 )
             } else {
                 format!(
-                    "zfs send '{}' | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -- '{}' zfs recv -F '{}'",
-                    snap, job.target_host, job.target_dataset
+                    "zfs send '{}' | ssh {} -- '{}' zfs recv -F '{}'",
+                    snap, ssh_opts, job.target_host, job.target_dataset
                 )
             };
             let ok = tokio::process::Command::new("sh")

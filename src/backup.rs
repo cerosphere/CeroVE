@@ -924,20 +924,33 @@ pub async fn restore_backup_opts_ext(
         }
         let stem_base = clean.trim_end_matches(".enc");
         let tmp_dec = PathBuf::from(format!("/var/tmp/cero-dec-{}-{}.tmp", now_secs(), std::process::id()));
-        let out = tokio::process::Command::new("openssl")
-            .env("CERO_BAK_KEY", pass.trim())
-            .args([
-                "enc", "-d", "-aes-256-cbc", "-pbkdf2",
-                "-in", &archive_path.to_string_lossy(),
-                "-out", &tmp_dec.to_string_lossy(),
-                "-pass", "env:CERO_BAK_KEY",
-            ])
-            .output()
-            .await
-            .map_err(|e| format!("openssl decrypt failed: {e}"))?;
-        if !out.status.success() {
-            let _ = fs::remove_file(&tmp_dec);
-            return Err("Backup decryption failed (wrong encryption key?)".into());
+        if is_aead_gcm_file(&archive_path) {
+            let p_src = archive_path.clone();
+            let p_dst = tmp_dec.clone();
+            let key_s = pass.trim().to_string();
+            let dec_res = tokio::task::spawn_blocking(move || aead_decrypt_file(&p_src, Some(&p_dst), &key_s))
+                .await
+                .map_err(|e| format!("decrypt task failed: {e}"))?;
+            if let Err(e) = dec_res {
+                let _ = fs::remove_file(&tmp_dec);
+                return Err(format!("AEAD backup decryption failed: {e}"));
+            }
+        } else {
+            let out = tokio::process::Command::new("openssl")
+                .env("CERO_BAK_KEY", pass.trim())
+                .args([
+                    "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+                    "-in", &archive_path.to_string_lossy(),
+                    "-out", &tmp_dec.to_string_lossy(),
+                    "-pass", "env:CERO_BAK_KEY",
+                ])
+                .output()
+                .await
+                .map_err(|e| format!("openssl decrypt failed: {e}"))?;
+            if !out.status.success() {
+                let _ = fs::remove_file(&tmp_dec);
+                return Err("Backup decryption failed (wrong encryption key?)".into());
+            }
         }
         let res = restore_backup_from_path(&tmp_dec, stem_base, opts).await;
         let _ = fs::remove_file(&tmp_dec);
@@ -2095,10 +2108,11 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
                 Err(e) => errors.push(format!("VM {vmid}: {e}")),
             }
             if let Ok(all) = list_backups_in(st) {
-                let prefix = format!("cero-backup-vm-{vmid}-");
+                let prefix_cero = format!("cero-backup-vm-{vmid}-");
+                let prefix_vzdump = format!("vzdump-qemu-{vmid}-");
                 let matching: Vec<_> = all
                     .into_iter()
-                    .filter(|b| b.name.starts_with(&prefix))
+                    .filter(|b| b.name.starts_with(&prefix_cero) || b.name.starts_with(&prefix_vzdump))
                     .collect();
                 let to_del = select_gfs_to_delete_ext(
                     &matching,
@@ -2117,9 +2131,16 @@ async fn execute_schedule(sched: &BackupSchedule, rcfg: &RemoteBackupConfig) -> 
     let count = created_files.len();
     for mut f in created_files {
         if rcfg.auto_encrypt && !rcfg.encryption_key.trim().is_empty() {
-            if let Ok(enc) = encrypt_backup_in(st, &f).await {
-                let _ = delete_backup_in(st, &f);
-                f = enc;
+            match encrypt_backup_in(st, &f).await {
+                Ok(enc) => {
+                    let _ = delete_backup_in(st, &f);
+                    f = enc;
+                }
+                Err(e) => {
+                    // Fail closed: never upload plaintext backup when auto_encrypt is enabled.
+                    errors.push(format!("Encrypt {f} failed (skipped remote sync): {e}"));
+                    continue;
+                }
             }
         }
         if rcfg.auto_sync {
@@ -2547,23 +2568,186 @@ pub struct RemoteBackupConfig {
 }
 
 pub fn get_remote_backup_config() -> RemoteBackupConfig {
-    fs::read_to_string(REMOTE_BACKUP_FILE)
+    let mut cfg: RemoteBackupConfig = fs::read_to_string(REMOTE_BACKUP_FILE)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    cfg.secret_key = crate::auth::unseal_secret_or_empty(&cfg.secret_key, "remote_backup.secret_key");
+    cfg
 }
 
 pub fn save_remote_backup_config(mut cfg: RemoteBackupConfig) -> Result<RemoteBackupConfig, String> {
     cfg.ca_cert_path = crate::auth::validate_ca_cert_path(&cfg.ca_cert_path)?;
-    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    let mut disk = cfg.clone();
+    disk.secret_key = crate::auth::seal_secret(&disk.secret_key)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(Path::new(REMOTE_BACKUP_FILE), &json)?;
     Ok(cfg)
+}
+
+const AEAD_MAGIC: &[u8; 8] = b"CEROGCM2";
+const AEAD_CHUNK: usize = 1024 * 1024;
+const AEAD_PBKDF2_ITERS: u32 = 100_000;
+
+fn is_aead_gcm_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == AEAD_MAGIC
+}
+
+fn aead_chunk_nonce(base: &[u8; 12], idx: u64, eof: bool) -> ring::aead::Nonce {
+    let mut n = *base;
+    let seq = if eof { idx | (1u64 << 63) } else { idx }.to_le_bytes();
+    for i in 0..8 {
+        n[4 + i] ^= seq[i];
+    }
+    ring::aead::Nonce::assume_unique_for_key(n)
+}
+
+fn aead_derive_key(passphrase: &str, salt: &[u8; 16]) -> Result<ring::aead::LessSafeKey, String> {
+    let mut key_bytes = [0u8; 32];
+    let iters = std::num::NonZeroU32::new(AEAD_PBKDF2_ITERS).ok_or("invalid iterations")?;
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        salt,
+        passphrase.as_bytes(),
+        &mut key_bytes,
+    );
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key_bytes)
+        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+    Ok(ring::aead::LessSafeKey::new(unbound))
+}
+
+/// Streaming chunked AES-256-GCM encryption (`CEROGCM2`), safe for multi-GiB backups.
+pub fn aead_encrypt_file(src: &Path, dst: &Path, passphrase: &str) -> Result<(), String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::io::{Read, Write};
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; 16];
+    let mut nonce_base = [0u8; 12];
+    rng.fill(&mut salt).map_err(|_| "salt rng failed")?;
+    rng.fill(&mut nonce_base).map_err(|_| "nonce rng failed")?;
+    let key = aead_derive_key(passphrase, &salt)?;
+
+    let mut fin = fs::File::open(src).map_err(|e| format!("open source: {e}"))?;
+    let mut fout = fs::File::create(dst).map_err(|e| format!("create encrypted output: {e}"))?;
+    fout.write_all(AEAD_MAGIC).map_err(|e| e.to_string())?;
+    fout.write_all(&salt).map_err(|e| e.to_string())?;
+    fout.write_all(&nonce_base).map_err(|e| e.to_string())?;
+
+    let mut buf = vec![0u8; AEAD_CHUNK];
+    let mut idx = 0u64;
+    loop {
+        let mut filled = 0usize;
+        while filled < AEAD_CHUNK {
+            let n = fin.read(&mut buf[filled..]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        let mut work = buf[..filled].to_vec();
+        let mut aad_bytes = [0u8; 9];
+        aad_bytes[..8].copy_from_slice(&idx.to_le_bytes());
+        key.seal_in_place_append_tag(
+            aead_chunk_nonce(&nonce_base, idx, false),
+            ring::aead::Aad::from(&aad_bytes),
+            &mut work,
+        )
+        .map_err(|_| "encrypt chunk failed")?;
+        fout.write_all(&(filled as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+        fout.write_all(&work).map_err(|e| e.to_string())?;
+        idx += 1;
+    }
+    // Authenticated EOF sentinel blocks truncation attacks.
+    let mut eof_work = Vec::new();
+    let mut eof_aad = [0u8; 9];
+    eof_aad[..8].copy_from_slice(&idx.to_le_bytes());
+    eof_aad[8] = 0xFF;
+    key.seal_in_place_append_tag(
+        aead_chunk_nonce(&nonce_base, idx, true),
+        ring::aead::Aad::from(&eof_aad),
+        &mut eof_work,
+    )
+    .map_err(|_| "encrypt EOF tag failed")?;
+    fout.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
+    fout.write_all(&eof_work).map_err(|e| e.to_string())?;
+    fout.flush().map_err(|e| e.to_string())
+}
+
+/// Streams and authenticates `CEROGCM2`; writes plaintext only when `dst` is `Some`.
+pub fn aead_decrypt_file(src: &Path, dst: Option<&Path>, passphrase: &str) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    let mut fin = fs::File::open(src).map_err(|e| format!("open encrypted: {e}"))?;
+    let mut magic = [0u8; 8];
+    let mut salt = [0u8; 16];
+    let mut nonce_base = [0u8; 12];
+    fin.read_exact(&mut magic).map_err(|_| "Truncated AEAD header")?;
+    if &magic != AEAD_MAGIC {
+        return Err("Not a CEROGCM2 archive".into());
+    }
+    fin.read_exact(&mut salt).map_err(|_| "Truncated AEAD salt")?;
+    fin.read_exact(&mut nonce_base).map_err(|_| "Truncated AEAD nonce")?;
+    let key = aead_derive_key(passphrase, &salt)?;
+    let mut fout = match dst {
+        Some(p) => Some(fs::File::create(p).map_err(|e| format!("create output: {e}"))?),
+        None => None,
+    };
+
+    let mut idx = 0u64;
+    let mut total = 0u64;
+    loop {
+        let mut len_b = [0u8; 4];
+        fin.read_exact(&mut len_b).map_err(|_| "Truncated encrypted archive (missing EOF sentinel)")?;
+        let plain_len = u32::from_le_bytes(len_b) as usize;
+        if plain_len == 0 {
+            let mut tag = [0u8; 16];
+            fin.read_exact(&mut tag).map_err(|_| "Truncated EOF authentication tag")?;
+            let mut eof_aad = [0u8; 9];
+            eof_aad[..8].copy_from_slice(&idx.to_le_bytes());
+            eof_aad[8] = 0xFF;
+            key.open_in_place(
+                aead_chunk_nonce(&nonce_base, idx, true),
+                ring::aead::Aad::from(&eof_aad),
+                &mut tag,
+            )
+            .map_err(|_| "Authentication failed (wrong key or tampered EOF)")?;
+            return Ok(total);
+        }
+        if plain_len > AEAD_CHUNK {
+            return Err("Invalid encrypted chunk size".into());
+        }
+        let mut work = vec![0u8; plain_len + 16];
+        fin.read_exact(&mut work).map_err(|_| "Truncated encrypted chunk")?;
+        let mut aad_bytes = [0u8; 9];
+        aad_bytes[..8].copy_from_slice(&idx.to_le_bytes());
+        let plain = key
+            .open_in_place(
+                aead_chunk_nonce(&nonce_base, idx, false),
+                ring::aead::Aad::from(&aad_bytes),
+                &mut work,
+            )
+            .map_err(|_| "Authentication failed (wrong key or corrupted/tampered backup)")?;
+        if let Some(ref mut w) = fout {
+            w.write_all(plain).map_err(|e| e.to_string())?;
+        }
+        total += plain.len() as u64;
+        idx += 1;
+    }
 }
 
 pub async fn encrypt_backup_in(storage: Option<&str>, name: &str) -> Result<String, String> {
     let clean = sanitize_filename(name)?;
     let cfg = get_remote_backup_config();
-    if cfg.encryption_key.trim().is_empty() {
+    let pass = cfg.encryption_key.trim().to_string();
+    if pass.is_empty() {
         return Err("Set Backup Encryption Key first under Datacenter -> Backup".into());
     }
     let dir = backups_dir_for(storage);
@@ -2573,21 +2757,20 @@ pub async fn encrypt_backup_in(storage: Option<&str>, name: &str) -> Result<Stri
     }
     let enc_name = format!("{clean}.enc");
     let dst = dir.join(&enc_name);
-    let out = tokio::process::Command::new("openssl")
-        .env("CERO_BAK_KEY", cfg.encryption_key.trim())
-        .args([
-            "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
-            "-in", &src.to_string_lossy(),
-            "-out", &dst.to_string_lossy(),
-            "-pass", "env:CERO_BAK_KEY",
-        ])
-        .output()
+    let tmp = dir.join(format!("{enc_name}.tmp"));
+    let src_c = src.clone();
+    let tmp_c = tmp.clone();
+    let res = tokio::task::spawn_blocking(move || aead_encrypt_file(&src_c, &tmp_c, &pass))
         .await
-        .map_err(|e| format!("openssl encrypt failed: {e}"))?;
-    if !out.status.success() {
-        let _ = fs::remove_file(&dst);
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        .map_err(|e| format!("encrypt task failed: {e}"))?;
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     Ok(enc_name)
 }
 
@@ -2603,8 +2786,9 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
     }
     match cfg.kind.as_str() {
         "s3" => {
-            let mut cmd = tokio::process::Command::new("aws");
-            cmd.env("AWS_ACCESS_KEY_ID", &cfg.access_key)
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "300", "aws"])
+                .env("AWS_ACCESS_KEY_ID", &cfg.access_key)
                 .env("AWS_SECRET_ACCESS_KEY", &cfg.secret_key);
             if !cfg.endpoint.trim().is_empty() {
                 cmd.args(["--endpoint-url", cfg.endpoint.trim()]);
@@ -2612,26 +2796,43 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
             let dest = format!("s3://{}/{clean}", cfg.bucket_or_path.trim().trim_matches('/'));
             let out = cmd.args(["s3", "cp", &src.to_string_lossy(), &dest]).output().await.map_err(|e| format!("aws cli failed: {e}"))?;
             if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(if out.status.code() == Some(127) {
+                    "aws CLI not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
             }
             Ok(format!("Uploaded {clean} to {dest}"))
         }
         "rclone" => {
             let dest = cfg.bucket_or_path.trim();
-            let out = tokio::process::Command::new("rclone")
-                .args(["copy", &src.to_string_lossy(), dest])
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "300", "rclone", "copy", &src.to_string_lossy(), dest])
                 .output()
                 .await
                 .map_err(|e| format!("rclone failed: {e}"))?;
             if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(if out.status.code() == Some(127) {
+                    "rclone not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
             }
             Ok(format!("Synced {clean} via rclone to {dest}"))
         }
         "ssh" => {
             let dest = format!("{}/{clean}", cfg.bucket_or_path.trim().trim_end_matches('/'));
-            let out = tokio::process::Command::new("scp")
-                .args(["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", &src.to_string_lossy(), &dest])
+            let host_part = dest.split(':').next().unwrap_or("");
+            let ssh_host = host_part.rsplit_once('@').map(|(_, h)| h).unwrap_or(host_part);
+            let out = tokio::process::Command::new("timeout")
+                .args([
+                    "-k", "2", "300", "scp",
+                    "-o", "BatchMode=yes",
+                    "-o", crate::cluster::cluster_ssh_strict(ssh_host),
+                    "-o", crate::cluster::cluster_ssh_kh(ssh_host),
+                    &src.to_string_lossy(),
+                    &dest,
+                ])
                 .output()
                 .await
                 .map_err(|e| format!("scp failed: {e}"))?;
@@ -2647,8 +2848,9 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
             }
             let stem = clean.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect::<String>();
             let spec = format!("{stem}.blob:{}", src.to_string_lossy());
-            let mut cmd = tokio::process::Command::new("proxmox-backup-client");
-            cmd.env("PBS_REPOSITORY", repo);
+            let mut cmd = tokio::process::Command::new("timeout");
+            cmd.args(["-k", "2", "300", "proxmox-backup-client"])
+                .env("PBS_REPOSITORY", repo);
             if !cfg.secret_key.trim().is_empty() {
                 cmd.env("PBS_PASSWORD", cfg.secret_key.trim());
             }
@@ -2660,11 +2862,368 @@ pub async fn sync_backup_to_remote(storage: Option<&str>, name: &str) -> Result<
                 }
             })?;
             if !out.status.success() {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                return Err(if out.status.code() == Some(127) {
+                    "proxmox-backup-client not installed on host".into()
+                } else {
+                    String::from_utf8_lossy(&out.stderr).trim().to_string()
+                });
             }
             Ok(format!("Synced {clean} to PBS repository {repo}"))
         }
         _ => Err("Configure a remote backup target (S3, rclone, SSH, or PBS) first".into()),
+    }
+}
+
+fn prepare_s3_cmd(cfg: &RemoteBackupConfig, timeout_secs: &str) -> Result<(tokio::process::Command, String), String> {
+    if cfg.kind != "s3" {
+        return Err("Set Remote Kind to 's3' and save first".into());
+    }
+    let bucket = cfg.bucket_or_path.trim().trim_matches('/');
+    if bucket.is_empty() || bucket.starts_with('-') || bucket.contains("..") {
+        return Err("Invalid S3 bucket/prefix".into());
+    }
+    let ep = cfg.endpoint.trim();
+    if !ep.is_empty() && (ep.starts_with('-') || (!ep.starts_with("https://") && !ep.starts_with("http://"))) {
+        return Err("Invalid S3 endpoint URL (use https:// or http://)".into());
+    }
+    let mut cmd = tokio::process::Command::new("timeout");
+    cmd.args(["-k", "2", timeout_secs, "aws"])
+        .env("AWS_ACCESS_KEY_ID", &cfg.access_key)
+        .env("AWS_SECRET_ACCESS_KEY", &cfg.secret_key);
+    if !ep.is_empty() {
+        cmd.args(["--endpoint-url", ep]);
+    }
+    Ok((cmd, bucket.to_string()))
+}
+
+pub fn parse_s3_ls_output(stdout: &str) -> Vec<serde_json::Value> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with("PRE ") {
+                return None;
+            }
+            let (d, rest) = t.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (tm, rest) = rest.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (sz_s, rest) = rest.split_once(char::is_whitespace)?;
+            let sz = sz_s.parse::<u64>().ok()?;
+            let key = rest.trim();
+            if key.is_empty() || key.ends_with('/') {
+                return None;
+            }
+            Some(serde_json::json!({
+                "name": key,
+                "size_bytes": sz,
+                "modified": format!("{d} {tm}"),
+            }))
+        })
+        .collect()
+}
+
+pub fn select_s3_prune_keys(objects: &[serde_json::Value], keep_last: usize) -> (Vec<String>, Vec<String>) {
+    let keep = keep_last.max(1);
+    let mut rows: Vec<(String, String)> = objects
+        .iter()
+        .filter_map(|v| {
+            let name = v.get("name").and_then(|x| x.as_str())?.trim().to_string();
+            let modified = v.get("modified").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            (!name.is_empty()).then_some((modified, name))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let kept = rows.iter().take(keep).map(|(_, n)| n.clone()).collect();
+    let delete = rows.iter().skip(keep).map(|(_, n)| n.clone()).collect();
+    (delete, kept)
+}
+
+pub async fn list_s3_backups() -> serde_json::Value {
+    let cfg = get_remote_backup_config();
+    if cfg.kind != "s3" {
+        return serde_json::json!({
+            "installed": false,
+            "configured": false,
+            "objects": [],
+            "message": "Set Remote Kind to 's3' and save first."
+        });
+    }
+    let (mut cmd, bucket) = match prepare_s3_cmd(&cfg, "15") {
+        Ok(v) => v,
+        Err(e) => {
+            return serde_json::json!({
+                "installed": false,
+                "configured": false,
+                "objects": [],
+                "message": e
+            });
+        }
+    };
+    let uri = format!("s3://{bucket}/");
+    match cmd.args(["s3", "ls", &uri]).output().await {
+        Ok(o) if o.status.success() => serde_json::json!({
+            "installed": true,
+            "configured": true,
+            "bucket": bucket,
+            "objects": parse_s3_ls_output(&String::from_utf8_lossy(&o.stdout)),
+            "message": "ok"
+        }),
+        Ok(o) if o.status.code() == Some(127) => serde_json::json!({
+            "installed": false,
+            "configured": true,
+            "bucket": bucket,
+            "objects": [],
+            "message": "aws CLI not installed on host"
+        }),
+        Ok(o) => serde_json::json!({
+            "installed": true,
+            "configured": true,
+            "bucket": bucket,
+            "objects": [],
+            "message": String::from_utf8_lossy(&o.stderr).trim().to_string()
+        }),
+        Err(e) => serde_json::json!({
+            "installed": false,
+            "configured": true,
+            "bucket": bucket,
+            "objects": [],
+            "message": format!("aws cli failed: {e}")
+        }),
+    }
+}
+
+pub async fn pull_s3_backup(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let cfg = get_remote_backup_config();
+    let (mut cmd, bucket) = prepare_s3_cmd(&cfg, "300")?;
+    let dir = backups_dir_for(storage);
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating backup dir: {e}"))?;
+    let dst = dir.join(&clean);
+    let tmp = dir.join(format!("{clean}.s3part"));
+    let uri = format!("s3://{bucket}/{clean}");
+    let out = cmd
+        .args(["s3", "cp", &uri, &tmp.to_string_lossy()])
+        .output()
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("aws cli failed: {e}")
+        })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp);
+        return Err(if out.status.code() == Some(127) {
+            "aws CLI not installed on host".into()
+        } else {
+            String::from_utf8_lossy(&out.stderr).trim().to_string()
+        });
+    }
+    fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    Ok(format!("Pulled {clean} from {uri}"))
+}
+
+pub async fn delete_s3_backup(name: &str) -> Result<String, String> {
+    let clean = sanitize_filename(name)?;
+    let cfg = get_remote_backup_config();
+    let (mut cmd, bucket) = prepare_s3_cmd(&cfg, "30")?;
+    let uri = format!("s3://{bucket}/{clean}");
+    let out = cmd
+        .args(["s3", "rm", &uri])
+        .output()
+        .await
+        .map_err(|e| format!("aws cli failed: {e}"))?;
+    if !out.status.success() {
+        return Err(if out.status.code() == Some(127) {
+            "aws CLI not installed on host".into()
+        } else {
+            String::from_utf8_lossy(&out.stderr).trim().to_string()
+        });
+    }
+    Ok(format!("Deleted {uri}"))
+}
+
+pub async fn prune_s3_backups(keep_last: usize) -> Result<(Vec<String>, Vec<String>), String> {
+    let listed = list_s3_backups().await;
+    if listed.get("configured").and_then(|v| v.as_bool()) != Some(true)
+        || listed.get("message").and_then(|v| v.as_str()) != Some("ok")
+    {
+        return Err(listed
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("S3 list failed")
+            .to_string());
+    }
+    let objs = listed.get("objects").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let (to_delete, kept) = select_s3_prune_keys(&objs, keep_last);
+    let mut deleted = Vec::new();
+    for key in to_delete {
+        delete_s3_backup(&key).await?;
+        deleted.push(key);
+    }
+    Ok((deleted, kept))
+}
+
+fn parse_ssh_remote_target(spec: &str) -> Result<(String, String, String), String> {
+    let t = spec.trim().trim_end_matches('/');
+    let (target, dir) = t.split_once(':').ok_or("SSH remote path must be user@host:/path")?;
+    let host = target.rsplit_once('@').map(|(_, h)| h).unwrap_or(target).trim();
+    if host.is_empty() || host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
+        return Err("Invalid SSH remote host".into());
+    }
+    let clean_dir = dir.trim();
+    if clean_dir.is_empty() || clean_dir.starts_with('-') || clean_dir.contains("..") || clean_dir.chars().any(|c| matches!(c, '\r' | '\n' | '\0' | '\'')) {
+        return Err("Invalid SSH remote directory".into());
+    }
+    Ok((target.to_string(), host.to_string(), clean_dir.to_string()))
+}
+
+pub fn parse_rclone_lsjson(raw: &[u8]) -> Vec<serde_json::Value> {
+    let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .filter(|v| v.get("IsDir").and_then(|x| x.as_bool()) != Some(true))
+        .filter_map(|v| {
+            let name = v.get("Name").and_then(|x| x.as_str())?.trim().to_string();
+            (!name.is_empty()).then(|| serde_json::json!({
+                "name": name,
+                "size_bytes": v.get("Size").and_then(|x| x.as_u64()).unwrap_or(0),
+                "modified": v.get("ModTime").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            }))
+        })
+        .collect()
+}
+
+pub async fn list_remote_backups() -> serde_json::Value {
+    let cfg = get_remote_backup_config();
+    match cfg.kind.as_str() {
+        "s3" => list_s3_backups().await,
+        "rclone" => {
+            let dest = cfg.bucket_or_path.trim().trim_end_matches('/');
+            if dest.is_empty() || dest.starts_with('-') {
+                return serde_json::json!({"installed": false, "configured": false, "kind": "rclone", "objects": [], "message": "Invalid rclone remote path"});
+            }
+            match tokio::process::Command::new("timeout").args(["-k", "2", "15", "rclone", "lsjson", "--files-only", dest]).output().await {
+                Ok(o) if o.status.success() => serde_json::json!({"installed": true, "configured": true, "kind": "rclone", "bucket": dest, "objects": parse_rclone_lsjson(&o.stdout), "message": "ok"}),
+                Ok(o) if o.status.code() == Some(127) => serde_json::json!({"installed": false, "configured": true, "kind": "rclone", "objects": [], "message": "rclone not installed on host"}),
+                Ok(o) => serde_json::json!({"installed": true, "configured": true, "kind": "rclone", "objects": [], "message": String::from_utf8_lossy(&o.stderr).trim().to_string()}),
+                Err(e) => serde_json::json!({"installed": false, "configured": true, "kind": "rclone", "objects": [], "message": format!("rclone failed: {e}")}),
+            }
+        }
+        "ssh" => {
+            let (target, host, dir) = match parse_ssh_remote_target(&cfg.bucket_or_path) {
+                Ok(v) => v,
+                Err(e) => return serde_json::json!({"installed": false, "configured": false, "kind": "ssh", "objects": [], "message": e}),
+            };
+            let cmd_str = format!("ls -1p -- '{dir}' 2>/dev/null | grep -v '/$'");
+            match tokio::process::Command::new("timeout")
+                .args(["-k", "2", "15", "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &target, &cmd_str])
+                .output()
+                .await
+            {
+                Ok(o) if o.status.success() => {
+                    let objs: Vec<serde_json::Value> = String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| serde_json::json!({"name": n, "size_bytes": 0, "modified": ""}))
+                        .collect();
+                    serde_json::json!({"installed": true, "configured": true, "kind": "ssh", "bucket": cfg.bucket_or_path.trim(), "objects": objs, "message": "ok"})
+                }
+                Ok(o) => serde_json::json!({"installed": true, "configured": true, "kind": "ssh", "objects": [], "message": String::from_utf8_lossy(&o.stderr).trim().to_string()}),
+                Err(e) => serde_json::json!({"installed": false, "configured": true, "kind": "ssh", "objects": [], "message": format!("ssh failed: {e}")}),
+            }
+        }
+        _ => serde_json::json!({"installed": false, "configured": false, "kind": cfg.kind, "objects": [], "message": "Configure S3, rclone, or SSH remote target first."}),
+    }
+}
+
+pub async fn pull_remote_backup(storage: Option<&str>, name: &str) -> Result<String, String> {
+    let cfg = get_remote_backup_config();
+    match cfg.kind.as_str() {
+        "s3" => pull_s3_backup(storage, name).await,
+        "rclone" => {
+            let clean = sanitize_filename(name)?;
+            let dest = cfg.bucket_or_path.trim().trim_end_matches('/');
+            if dest.is_empty() || dest.starts_with('-') {
+                return Err("Invalid rclone remote path".into());
+            }
+            let dir = backups_dir_for(storage);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let dst = dir.join(&clean);
+            let tmp = dir.join(format!("{clean}.rcpart"));
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "300", "rclone", "copyto", &format!("{dest}/{clean}"), &tmp.to_string_lossy()])
+                .output()
+                .await
+                .map_err(|e| { let _ = fs::remove_file(&tmp); format!("rclone failed: {e}") })?;
+            if !out.status.success() {
+                let _ = fs::remove_file(&tmp);
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            fs::rename(&tmp, &dst).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
+            Ok(format!("Pulled {clean} via rclone"))
+        }
+        "ssh" => {
+            let clean = sanitize_filename(name)?;
+            let (target, host, dir_r) = parse_ssh_remote_target(&cfg.bucket_or_path)?;
+            let dir = backups_dir_for(storage);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let dst = dir.join(&clean);
+            let tmp = dir.join(format!("{clean}.sshpart"));
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "300", "scp", "-o", "BatchMode=yes", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &format!("{target}:{dir_r}/{clean}"), &tmp.to_string_lossy()])
+                .output()
+                .await
+                .map_err(|e| { let _ = fs::remove_file(&tmp); format!("scp failed: {e}") })?;
+            if !out.status.success() {
+                let _ = fs::remove_file(&tmp);
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            fs::rename(&tmp, &dst).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
+            Ok(format!("Pulled {clean} via SSH"))
+        }
+        _ => Err("Configure S3, rclone, or SSH remote target first".into()),
+    }
+}
+
+pub async fn delete_remote_backup(name: &str) -> Result<String, String> {
+    let cfg = get_remote_backup_config();
+    match cfg.kind.as_str() {
+        "s3" => delete_s3_backup(name).await,
+        "rclone" => {
+            let clean = sanitize_filename(name)?;
+            let dest = cfg.bucket_or_path.trim().trim_end_matches('/');
+            if dest.is_empty() || dest.starts_with('-') {
+                return Err("Invalid rclone remote path".into());
+            }
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "30", "rclone", "deletefile", &format!("{dest}/{clean}")])
+                .output()
+                .await
+                .map_err(|e| format!("rclone failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Deleted {clean} via rclone"))
+        }
+        "ssh" => {
+            let clean = sanitize_filename(name)?;
+            let (target, host, dir_r) = parse_ssh_remote_target(&cfg.bucket_or_path)?;
+            let out = tokio::process::Command::new("timeout")
+                .args(["-k", "2", "30", "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", crate::cluster::cluster_ssh_strict(&host), "-o", crate::cluster::cluster_ssh_kh(&host), &target, &format!("rm -f -- '{dir_r}/{clean}'")])
+                .output()
+                .await
+                .map_err(|e| format!("ssh failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Deleted {clean} via SSH"))
+        }
+        _ => Err("Configure S3, rclone, or SSH remote target first".into()),
     }
 }
 
@@ -2676,7 +3235,19 @@ pub async fn verify_backup_in(storage: Option<&str>, name: &str) -> Result<Strin
         return Err(format!("Backup '{clean}' is empty (0 bytes)"));
     }
     if clean.ends_with(".enc") {
-        return Ok(format!("Encrypted archive '{clean}' readable ({} bytes); content check requires passphrase", meta.len()));
+        if is_aead_gcm_file(&path) {
+            let cfg = get_remote_backup_config();
+            let pass = cfg.encryption_key.trim().to_string();
+            if pass.is_empty() {
+                return Ok(format!("AEAD encrypted archive '{clean}' readable ({} bytes); set encryption key to verify tags", meta.len()));
+            }
+            let p_c = path.clone();
+            let plain_bytes = tokio::task::spawn_blocking(move || aead_decrypt_file(&p_c, None, &pass))
+                .await
+                .map_err(|e| format!("verify task failed: {e}"))??;
+            return Ok(format!("AEAD AES-256-GCM integrity OK for '{clean}' ({plain_bytes} plaintext bytes verified)"));
+        }
+        return Ok(format!("Legacy encrypted archive '{clean}' readable ({} bytes); content check requires passphrase", meta.len()));
     }
     let path_s = path.to_string_lossy().to_string();
     let (bin, args): (&str, Vec<&str>) = if clean.ends_with(".zst") {
@@ -3116,21 +3687,92 @@ pub async fn extract_backup_file(storage: Option<&str>, name: &str, inner_path: 
     if !path.exists() {
         return Err(format!("Backup '{clean}' not found"));
     }
+    const MAX_EXTRACT_BYTES: usize = 64 * 1024 * 1024;
     let zflag = if clean.ends_with(".gz") { "-z" } else { "--zstd" };
-    let out = tokio::process::Command::new("tar")
+    let mut child = tokio::process::Command::new("tar")
         .args([zflag, "-xOf", &path.to_string_lossy(), "--", inner])
-        .output()
-        .await
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("tar extract failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    let stdout = child.stdout.take().ok_or("tar stdout unavailable")?;
+    let mut stderr = child.stderr.take().ok_or("tar stderr unavailable")?;
+    let mut buf = Vec::new();
+    use tokio::io::AsyncReadExt;
+    let mut limited = stdout.take((MAX_EXTRACT_BYTES + 1) as u64);
+    limited.read_to_end(&mut buf).await.map_err(|e| format!("tar read failed: {e}"))?;
+    if buf.len() > MAX_EXTRACT_BYTES {
+        let _ = child.kill().await;
+        return Err(format!("Extracted file exceeds {} MiB limit", MAX_EXTRACT_BYTES / (1024 * 1024)));
     }
-    Ok(out.stdout)
+    let status = child.wait().await.map_err(|e| format!("tar wait failed: {e}"))?;
+    if !status.success() {
+        let mut err_buf = Vec::new();
+        let _ = stderr.read_to_end(&mut err_buf).await;
+        return Err(String::from_utf8_lossy(&err_buf).trim().to_string());
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aead_backup_roundtrip_and_tamper_detection() {
+        let base = std::env::temp_dir().join(format!("cero-aead-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let src = base.join("plain.tar");
+        let enc = base.join("plain.tar.enc");
+        let dec = base.join("out.tar");
+        let payload = b"hello cero-ve backup integrity test payload!";
+        fs::write(&src, payload).unwrap();
+        aead_encrypt_file(&src, &enc, "s3cr3t-pass").expect("encrypt ok");
+        assert!(is_aead_gcm_file(&enc));
+        let n = aead_decrypt_file(&enc, Some(&dec), "s3cr3t-pass").expect("decrypt ok");
+        assert_eq!(n, payload.len() as u64);
+        assert_eq!(fs::read(&dec).unwrap(), payload);
+        assert!(aead_decrypt_file(&enc, None, "wrong-pass").is_err());
+        // Flip one byte in ciphertext -> auth tag must fail
+        let mut raw = fs::read(&enc).unwrap();
+        let last = raw.len() - 5;
+        raw[last] ^= 0x01;
+        fs::write(&enc, &raw).unwrap();
+        assert!(aead_decrypt_file(&enc, None, "s3cr3t-pass").is_err());
+        // Truncate EOF sentinel -> must fail
+        raw.truncate(raw.len() - 10);
+        fs::write(&enc, &raw).unwrap();
+        assert!(aead_decrypt_file(&enc, None, "s3cr3t-pass").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_s3_ls_and_selects_prune_targets() {
+        let raw = "\
+                           PRE nested/\n\
+2026-12-28 10:00:00       1024 vzdump-qemu-100-old.vma.zst\n\
+2026-12-29 12:30:00       2048 vzdump-qemu-100-mid.vma.zst\n\
+2026-12-30 01:00:00       4096 vzdump-qemu-100-new.vma.zst\n\
+malformed line\n";
+        let objs = parse_s3_ls_output(raw);
+        assert_eq!(objs.len(), 3);
+        assert_eq!(objs[0]["size_bytes"], 1024);
+        assert_eq!(objs[2]["name"], "vzdump-qemu-100-new.vma.zst");
+        let (del, kept) = select_s3_prune_keys(&objs, 2);
+        assert_eq!(kept, vec!["vzdump-qemu-100-new.vma.zst", "vzdump-qemu-100-mid.vma.zst"]);
+        assert_eq!(del, vec!["vzdump-qemu-100-old.vma.zst"]);
+        let (del0, kept0) = select_s3_prune_keys(&objs, 0);
+        assert_eq!(kept0.len(), 1, "keep_last=0 clamps to 1");
+        assert_eq!(del0.len(), 2);
+
+        let rj = br#"[{"Name":"a.vma.zst","Size":10,"ModTime":"2026-12-30T01:00:00Z","IsDir":false},{"Name":"sub","Size":0,"IsDir":true}]"#;
+        let parsed = parse_rclone_lsjson(rj);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["name"], "a.vma.zst");
+        assert!(parse_ssh_remote_target("root@192.168.1.5:/backups").is_ok());
+        assert!(parse_ssh_remote_target("-bad:/backups").is_err());
+        assert!(parse_ssh_remote_target("root@192.168.1.5:/../etc").is_err());
+    }
 
     #[test]
     fn parses_vzdump_lxc_name_and_pct_conf() {

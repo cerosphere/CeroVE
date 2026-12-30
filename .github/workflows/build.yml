@@ -26,10 +26,14 @@ jobs:
           fetch-depth: 0
 
       - name: Run Rust unit tests (native hypervisor + installer)
-        run: cargo test
+        run: cargo test --locked
+
+      - name: Run clippy lint check (non-blocking)
+        continue-on-error: true
+        run: (rustup component add clippy || true) && cargo clippy --all-targets --locked
 
       - name: Build optimized release binaries
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package cero-ve-native .deb and stage cero-installer
         id: pkg
@@ -42,8 +46,8 @@ jobs:
           done
           cp target/release/cero-installer build/cero-installer
           chmod 0755 build/cero-installer
-          chmod 0755 packaging/cero-ve-native/DEBIAN/postinst packaging/cero-ve-native/usr/sbin/cero-banner packaging/cero-ve-native/usr/sbin/cero-waf-geoip-update packaging/cero-ve-native/etc/network/if-up.d/cero-banner
-          sed -i 's/\r$//' packaging/cero-ve-native/DEBIAN/postinst packaging/cero-ve-native/usr/sbin/cero-banner packaging/cero-ve-native/usr/sbin/cero-waf-geoip-update packaging/cero-ve-native/etc/network/if-up.d/cero-banner packaging/cero-ve-native/etc/sysctl.d/99-cero-console.conf packaging/cero-ve-native/etc/systemd/system/getty@tty1.service.d/override.conf packaging/cero-ve-native/lib/systemd/system/cero-banner.service packaging/cero-ve-native/lib/systemd/system/cero-waf.service packaging/cero-ve-native/lib/systemd/system/cero-waf-geoip-update.service packaging/cero-ve-native/lib/systemd/system/cero-waf-geoip-update.timer
+          chmod 0755 packaging/cero-ve-native/DEBIAN/postinst packaging/cero-ve-native/DEBIAN/prerm packaging/cero-ve-native/DEBIAN/postrm packaging/cero-ve-native/usr/sbin/cero-banner packaging/cero-ve-native/usr/sbin/cero-waf-geoip-update packaging/cero-ve-native/etc/network/if-up.d/cero-banner
+          sed -i 's/\r$//' packaging/cero-ve-native/DEBIAN/postinst packaging/cero-ve-native/DEBIAN/prerm packaging/cero-ve-native/DEBIAN/postrm packaging/cero-ve-native/usr/sbin/cero-banner packaging/cero-ve-native/usr/sbin/cero-waf-geoip-update packaging/cero-ve-native/etc/network/if-up.d/cero-banner packaging/cero-ve-native/etc/sysctl.d/99-cero-console.conf packaging/cero-ve-native/etc/logrotate.d/cero-ve packaging/cero-ve-native/etc/systemd/system/getty@tty1.service.d/override.conf packaging/cero-ve-native/lib/systemd/system/cero-banner.service packaging/cero-ve-native/lib/systemd/system/cero-waf.service packaging/cero-ve-native/lib/systemd/system/cero-waf-geoip-update.service packaging/cero-ve-native/lib/systemd/system/cero-waf-geoip-update.timer
 
           CARGO_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
@@ -189,35 +193,19 @@ jobs:
           name: cero-ve-native-artifacts
           path: build
 
-      - name: Build Debian APT repository index (flat repo)
+      - name: Build Debian APT repository index (GPG-signed when APT_GPG_PRIVATE_KEY secret is set)
         shell: bash
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y dpkg-dev apt-utils
-          mkdir -p apt-site/apt
-          cp build/cero-ve-native_*_amd64.deb apt-site/apt/
-          (
-            cd apt-site/apt
-            dpkg-scanpackages -m . /dev/null > Packages
-            gzip -k -f Packages
-            apt-ftparchive \
-              -o APT::FTPArchive::Release::Origin="CeroSphere" \
-              -o APT::FTPArchive::Release::Label="Cero VE" \
-              -o APT::FTPArchive::Release::Codename="trixie" \
-              -o APT::FTPArchive::Release::Architectures="amd64" \
-              release . > Release
-          )
-          cat <<'EOF' > apt-site/index.html
-          <!doctype html>
-          <meta charset="utf-8" />
-          <title>Cero VE Official APT Repository</title>
-          <body style="font-family:monospace;padding:32px;background:#090d16;color:#f5f7fa;">
-            <h1>Cero VE Native APT Repository (Debian 13 Trixie)</h1>
-            <p>Add repository:</p>
-            <pre>echo "deb [trusted=yes] https://cerosphere.github.io/CeroVE/apt ./" | sudo tee /etc/apt/sources.list.d/cero-ve.list
-          sudo apt-get update &amp;&amp; sudo apt-get upgrade -y</pre>
-          </body>
-          EOF
+          sudo apt-get install -y dpkg-dev apt-utils gnupg
+          if [ -n "${APT_GPG_PRIVATE_KEY}" ]; then
+            printf '%s' "${APT_GPG_PRIVATE_KEY}" | gpg --batch --import
+            export APT_GPG_KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/{print $5; exit}')"
+          fi
+          bash packaging/apt/build-signed-repo.sh "build/cero-ve-native_*_amd64.deb" apt-site
 
       - name: Publish APT repository to GitHub Pages (gh-pages)
         uses: peaceiris/actions-gh-pages@v4
@@ -225,4 +213,4 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: ./apt-site
           publish_branch: gh-pages
-          force_orphan: true
+          force_orphan: false

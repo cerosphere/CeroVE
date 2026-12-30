@@ -797,8 +797,18 @@ pub fn apply_nftables() -> Result<(), String> {
     let gopts = list_all_guest_fw_options();
     let nft_text = render_nftables_ruleset_v3(&rules, &aliases, &groups, &ipsets, &opts, &gopts);
     let nft_file = "/etc/cero-ve/firewall.nft";
+    let nft_tmp = "/etc/cero-ve/firewall.nft.tmp";
     let _ = fs::create_dir_all("/etc/cero-ve");
-    fs::write(nft_file, nft_text).map_err(|e| e.to_string())?;
+    fs::write(nft_tmp, nft_text).map_err(|e| e.to_string())?;
+    let check = std::process::Command::new("nft")
+        .args(["-c", "-f", nft_tmp])
+        .output()
+        .map_err(|e| format!("nft check failed: {e}"))?;
+    if !check.status.success() {
+        let _ = fs::remove_file(nft_tmp);
+        return Err(format!("nft validation failed: {}", String::from_utf8_lossy(&check.stderr).trim()));
+    }
+    fs::rename(nft_tmp, nft_file).map_err(|e| e.to_string())?;
     let out = std::process::Command::new("nft")
         .args(["-f", nft_file])
         .output()

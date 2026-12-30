@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload 2>/dev/null || true
+fi
+
+if [ "${1:-}" = "purge" ]; then
+  # Keep /var/lib/cero-ve VM/CT disks intact to avoid irreversible data loss.
+  echo "cero-ve-native purged. Guest disks and config in /var/lib/cero-ve and /etc/cero-ve were preserved."
+fi
+
+exit 0
