@@ -101,10 +101,10 @@ export function renderStorageView(t, host, toolbar) {
         <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-vmdisks" data-sort-col-idx="0">Volume</th><th class="sortable-th" data-sort-tbody="tbl-vmdisks" data-sort-col-idx="1">VM</th><th class="sortable-th" data-sort-tbody="tbl-vmdisks" data-sort-col-idx="2">Format</th><th class="sortable-th" data-sort-tbody="tbl-vmdisks" data-sort-col-idx="3">Size</th><th class="sortable-th" data-sort-tbody="tbl-vmdisks" data-sort-col-idx="4">Bus</th></tr></thead><tbody id="tbl-vmdisks">
           ${diskRows.join("") || `<tr><td colspan="5">No attached VM disks stored on '${esc(pool.id)}'.</td></tr>`}
         </tbody></table></div>
-        <div class="panel-head" style="margin-top:12px"><h3>Volume Files on '${esc(pool.id)}'</h3></div>
+        ${pool.kind === "lvmthin" ? "" : `<div class="panel-head" style="margin-top:12px"><h3>Volume Files on '${esc(pool.id)}'</h3></div>
         <div class="table-wrap"><table><thead><tr><th>Filename</th><th>Owner</th><th>Format</th><th>Size</th><th>Action</th></tr></thead><tbody>
           ${volRows || `<tr><td colspan="5">No VM disk files found in pool directory.</td></tr>`}
-        </tbody></table></div></section>`;
+        </tbody></table></div>`}</section>`;
     } else if (state.tab === "ctvolumes") {
       const lvmPrefix = pool.kind === "lvmthin" ? `/dev/${String(pool.target || "").split("/")[0]}/` : "";
       const pathMatchesPool = (p) => {
@@ -143,10 +143,10 @@ export function renderStorageView(t, host, toolbar) {
         <div class="table-wrap"><table><thead><tr><th class="sortable-th" data-sort-tbody="tbl-ctvols" data-sort-col-idx="0">Container</th><th class="sortable-th" data-sort-tbody="tbl-ctvols" data-sort-col-idx="1">Rootfs / Volume</th><th class="sortable-th" data-sort-tbody="tbl-ctvols" data-sort-col-idx="2">Format</th><th class="sortable-th" data-sort-tbody="tbl-ctvols" data-sort-col-idx="3">Size / Used</th></tr></thead><tbody id="tbl-ctvols">
           ${poolCts.map((c) => `<tr><td><strong>${esc(c.name)}</strong></td><td><code>${esc(c.rootfs_path)}</code></td><td><code>${(c.rootfs_path || "").endsWith(".raw") ? "raw (loop)" : (c.rootfs_path || "").startsWith("/dev/") ? "lvmthin" : "dir"}</code></td><td>${formatBytes(c.disk_used_bytes || 0)} / ${c.disk_total_bytes ? formatBytes(c.disk_total_bytes) : "-"}</td></tr>`).join("")}${ctMpRows.join("")}${!poolCts.length && !ctMpRows.length ? `<tr><td colspan="4">No CT volumes stored on '${esc(pool.id)}'.</td></tr>` : ""}
         </tbody></table></div>
-        <div class="panel-head" style="margin-top:12px"><h3>Raw Volume Files on '${esc(pool.id)}'</h3></div>
+        ${pool.kind === "lvmthin" ? "" : `<div class="panel-head" style="margin-top:12px"><h3>Raw Volume Files on '${esc(pool.id)}'</h3></div>
         <div class="table-wrap"><table><thead><tr><th>Filename</th><th>Owner</th><th>Format</th><th>Size</th><th>Action</th></tr></thead><tbody>
           ${rawVolRows || `<tr><td colspan="5">No raw CT volume files found in pool directory.</td></tr>`}
-        </tbody></table></div></section>`;
+        </tbody></table></div>`}</section>`;
     } else if (state.tab === "snippets") {
       html = `<section class="panel"><div class="panel-head"><h2>Snippets on '${esc(pool.id)}'</h2></div>
         <form id="snippet-form" data-storage="${esc(pool.id)}" class="field-row" style="margin-bottom:12px;align-items:end;">
