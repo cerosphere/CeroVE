@@ -4181,4 +4181,214 @@ mod tests {
         assert_eq!(cluster_ssh_strict_for(false, false, true), "StrictHostKeyChecking=accept-new");
         assert_eq!(cluster_ssh_kh_for(false, true, true), "UserKnownHostsFile=/etc/cero-ve/cluster-known-hosts");
     }
+
+    #[test]
+    fn config_store_crdt_converges_deterministically() {
+        let p_a = std::env::temp_dir().join(format!("cero-kv-a-{}.json", std::process::id()));
+        let p_b = std::env::temp_dir().join(format!("cero-kv-b-{}.json", std::process::id()));
+        let _ = fs::remove_file(&p_a);
+        let _ = fs::remove_file(&p_b);
+        let ea = config_store_put_at(&p_a, "node-a", "net/mtu", serde_json::json!(9000)).unwrap();
+        let eb = config_store_put_at(&p_b, "node-b", "net/mtu", serde_json::json!(1500)).unwrap();
+        assert_eq!(ea.lamport_ts, eb.lamport_ts);
+        // Tie-break by origin_node ("node-b" > "node-a") converges identically on both nodes.
+        let mut st_a = load_config_store_at(&p_a);
+        let mut st_b = load_config_store_at(&p_b);
+        assert_eq!(merge_kv_entries(&mut st_a, &[eb.clone()]), 1);
+        assert_eq!(merge_kv_entries(&mut st_b, &[ea]), 0);
+        assert_eq!(st_a.entries["net/mtu"].value, serde_json::json!(1500));
+        assert_eq!(st_b.entries["net/mtu"].value, serde_json::json!(1500));
+        assert!(validate_kv_key("../bad").is_err());
+        let _ = fs::remove_file(&p_a);
+        let _ = fs::remove_file(&p_b);
+    }
+}
+
+// --- Multi-Master Distributed Config Store (pmxcfs-lite, Lamport-Clock LWW CRDT) ---
+
+pub const CONFIG_STORE_PATH: &str = "/var/lib/cero-ve/config-store.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigEntry {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub lamport_ts: u64,
+    pub origin_node: String,
+    #[serde(default)]
+    pub deleted: bool,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ConfigStoreState {
+    #[serde(default)]
+    pub clock: u64,
+    #[serde(default)]
+    pub entries: std::collections::BTreeMap<String, ConfigEntry>,
+}
+
+pub fn validate_kv_key(key: &str) -> Result<String, String> {
+    let t = key.trim();
+    let ok = !t.is_empty()
+        && t.len() <= 128
+        && t.as_bytes()[0].is_ascii_alphanumeric()
+        && !t.contains("..")
+        && !t.contains("//")
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '-'));
+    if !ok {
+        return Err(format!("Invalid config store key '{t}'"));
+    }
+    Ok(t.to_string())
+}
+
+pub fn load_config_store_at(path: &Path) -> ConfigStoreState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_config_store_at(path: &Path, st: &ConfigStoreState) -> Result<(), String> {
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let json = serde_json::to_string_pretty(st).map_err(|e| e.to_string())?;
+    atomic_write_file(path, json.as_bytes())
+}
+
+pub fn merge_kv_entries(state: &mut ConfigStoreState, incoming: &[ConfigEntry]) -> usize {
+    let mut applied = 0usize;
+    for ent in incoming {
+        if validate_kv_key(&ent.key).is_err() {
+            continue;
+        }
+        state.clock = state.clock.max(ent.lamport_ts);
+        let replace = match state.entries.get(&ent.key) {
+            None => true,
+            Some(cur) => (ent.lamport_ts, ent.origin_node.as_str()) > (cur.lamport_ts, cur.origin_node.as_str()),
+        };
+        if replace {
+            state.entries.insert(ent.key.clone(), ent.clone());
+            applied += 1;
+        }
+    }
+    applied
+}
+
+fn local_node_name() -> String {
+    fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "cerove".into())
+}
+
+pub fn config_store_put_at(path: &Path, node_id: &str, key: &str, value: serde_json::Value) -> Result<ConfigEntry, String> {
+    let clean = validate_kv_key(key)?;
+    let mut st = load_config_store_at(path);
+    st.clock = st.clock.saturating_add(1);
+    let entry = ConfigEntry {
+        key: clean.clone(),
+        value,
+        lamport_ts: st.clock,
+        origin_node: node_id.to_string(),
+        deleted: false,
+        updated_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+    };
+    st.entries.insert(clean, entry.clone());
+    save_config_store_at(path, &st)?;
+    Ok(entry)
+}
+
+pub fn config_store_delete_at(path: &Path, node_id: &str, key: &str) -> Result<ConfigEntry, String> {
+    let clean = validate_kv_key(key)?;
+    let mut st = load_config_store_at(path);
+    st.clock = st.clock.saturating_add(1);
+    let entry = ConfigEntry {
+        key: clean.clone(),
+        value: serde_json::Value::Null,
+        lamport_ts: st.clock,
+        origin_node: node_id.to_string(),
+        deleted: true,
+        updated_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+    };
+    st.entries.insert(clean, entry.clone());
+    save_config_store_at(path, &st)?;
+    Ok(entry)
+}
+
+pub fn config_store_list(include_deleted: bool) -> Vec<ConfigEntry> {
+    load_config_store_at(Path::new(CONFIG_STORE_PATH))
+        .entries
+        .into_values()
+        .filter(|e| include_deleted || !e.deleted)
+        .collect()
+}
+
+pub fn config_store_get(key: &str) -> Option<ConfigEntry> {
+    let clean = validate_kv_key(key).ok()?;
+    load_config_store_at(Path::new(CONFIG_STORE_PATH))
+        .entries
+        .remove(&clean)
+        .filter(|e| !e.deleted)
+}
+
+pub fn config_store_put(key: &str, value: serde_json::Value) -> Result<ConfigEntry, String> {
+    ensure_cluster_write_quorum()?;
+    config_store_put_at(Path::new(CONFIG_STORE_PATH), &local_node_name(), key, value)
+}
+
+pub fn config_store_delete(key: &str) -> Result<ConfigEntry, String> {
+    ensure_cluster_write_quorum()?;
+    config_store_delete_at(Path::new(CONFIG_STORE_PATH), &local_node_name(), key)
+}
+
+pub fn config_store_merge(incoming: &[ConfigEntry]) -> Result<(usize, ConfigStoreState), String> {
+    let p = Path::new(CONFIG_STORE_PATH);
+    let mut st = load_config_store_at(p);
+    let applied = merge_kv_entries(&mut st, incoming);
+    if applied > 0 {
+        save_config_store_at(p, &st)?;
+    }
+    Ok((applied, st))
+}
+
+pub async fn sync_config_store() -> Result<serde_json::Value, String> {
+    let Some(cl) = load_cluster() else {
+        let st = load_config_store_at(Path::new(CONFIG_STORE_PATH));
+        return Ok(serde_json::json!({ "peers_synced": 0, "merged_entries": 0, "clock": st.clock }));
+    };
+    let me = local_node_name();
+    let p = Path::new(CONFIG_STORE_PATH);
+    let mut peers_synced = 0usize;
+    let mut merged_entries = 0usize;
+    for node in cl.nodes.iter().filter(|n| n.name != me && !is_loopback_host(&extract_host(&n.endpoint))) {
+        let local_st = load_config_store_at(p);
+        let payload = serde_json::to_string(&serde_json::json!({ "entries": local_st.entries.values().collect::<Vec<_>>() }))
+            .map_err(|e| e.to_string())?;
+        let url = format!("{}/api/v1/cluster/kv/merge", node.endpoint.trim_end_matches('/'));
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args(peer_curl_tls_args(&node.endpoint, pin_opt(&node.tls_pin), "-sf"));
+        cmd.args(["--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary", &payload, &url])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let Ok(mut child) = cmd.spawn() else { continue; };
+        if let Some(mut sin) = child.stdin.take() {
+            if let Some(hdr) = curl_cfg_header("X-Cero-Cluster-Token", &cl.join_token) {
+                let _ = sin.write_all(hdr.as_bytes()).await;
+            }
+        }
+        let Ok(out) = child.wait_with_output().await else { continue; };
+        if !out.status.success() {
+            continue;
+        }
+        if let Ok(resp) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            if let Some(arr) = resp.get("entries").and_then(|v| serde_json::from_value::<Vec<ConfigEntry>>(v.clone()).ok()) {
+                let (m, _) = config_store_merge(&arr)?;
+                merged_entries += m;
+            }
+            peers_synced += 1;
+        }
+    }
+    let final_st = load_config_store_at(p);
+    Ok(serde_json::json!({ "peers_synced": peers_synced, "merged_entries": merged_entries, "clock": final_st.clock }))
 }

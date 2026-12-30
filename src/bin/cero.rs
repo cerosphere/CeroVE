@@ -84,6 +84,11 @@ async fn main() -> ExitCode {
                     let _ = cero_core::sdn::apply_sdn();
                 }
                 println!("Applied synced cluster state ({mounts} pool(s) mounted)");
+            } else if args.get(1).map(String::as_str) == Some("kv") {
+                return match handle_cluster_kv(&args[2..], as_json).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+                };
             } else {
                 match load_cluster() {
                     Some(c) => {
@@ -1185,6 +1190,45 @@ fn handle_smb(args: &[String], as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn handle_cluster_kv(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "get" => {
+            let k = args.get(1).ok_or("Usage: cero cluster kv get <key>")?;
+            let ent = cero_core::cluster::config_store_get(k).ok_or_else(|| format!("Key '{k}' not found"))?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&ent).unwrap_or_else(|_| "{}".into())); }
+            else { println!("{} = {} (ts={} origin={})", ent.key, ent.value, ent.lamport_ts, ent.origin_node); }
+        }
+        "put" => {
+            let k = args.get(1).ok_or("Usage: cero cluster kv put <key> <json_or_str>")?;
+            let raw = args.get(2).ok_or("Missing value")?;
+            let val: serde_json::Value = serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+            let ent = cero_core::cluster::config_store_put(k, val)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&ent).unwrap_or_else(|_| "{}".into())); }
+            else { println!("Set {} (ts={} origin={})", ent.key, ent.lamport_ts, ent.origin_node); }
+        }
+        "delete" => {
+            let k = args.get(1).ok_or("Usage: cero cluster kv delete <key>")?;
+            let ent = cero_core::cluster::config_store_delete(k)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&ent).unwrap_or_else(|_| "{}".into())); }
+            else { println!("Deleted {} (tombstone ts={})", ent.key, ent.lamport_ts); }
+        }
+        "sync" => {
+            let rep = cero_core::cluster::sync_config_store().await?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())); }
+            else { println!("{rep}"); }
+        }
+        _ => {
+            let list = cero_core::cluster::config_store_list(false);
+            if as_json { println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())); }
+            else if list.is_empty() { println!("Config store is empty"); }
+            else {
+                for e in list { println!("{} = {} (ts={} origin={})", e.key, e.value, e.lamport_ts, e.origin_node); }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_tasks(args: &[String], as_json: bool) -> Result<(), String> {
     let limit: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(20).min(200);
     let raw = std::fs::read_to_string("/var/log/cero-ve/tasks/index.json").unwrap_or_else(|_| "[]".into());
@@ -1253,7 +1297,7 @@ fn print_help() {
          \x20 cero waf [status|bans] [--json]\n\
          \x20 cero tasks [limit] [--json]\n\
          \x20 cero audit [limit] [--json]\n\
-         \x20 cero cluster [status|apply-synced] [--json]\n\
+         \x20 cero cluster [status|apply-synced|kv [list|get|put|delete|sync]] [--json]\n\
          \x20 cero node [info|disks|updates|repos] [--json]\n\
          \x20 cero network [list|diff|apply|revert] [--json]\n\
          \x20 cero replication [list|add <dataset> <target_host> <target_dataset> [interval_mins]|delete <id>|run] [--json]\n\

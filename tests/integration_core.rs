@@ -1,6 +1,7 @@
 use cero_core::backup::{dedup_delete_manifest, dedup_gc, dedup_put_file, dedup_restore_file};
 use cero_core::cluster::{
-    cluster_ssh_kh_for, cluster_ssh_strict_for, peer_curl_tls_args, validate_tls_pin,
+    cluster_ssh_kh_for, cluster_ssh_strict_for, config_store_delete_at, config_store_put_at,
+    load_config_store_at, merge_kv_entries, peer_curl_tls_args, validate_kv_key, validate_tls_pin,
 };
 use cero_core::enterprise::validate_rbd_mirror_pool_mode;
 use cero_core::esxi::{esxi_folder_url, parse_esxi_vm_path, parse_vmdk_extent_file, parse_vmx_firmware_tpm};
@@ -204,4 +205,22 @@ fn backup_chunked_dedup_and_gc_integration() {
     assert_eq!(gc.removed_chunks, 1);
     assert_eq!(gc.kept_chunks, 2);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cluster_kv_crdt_lww_and_tombstone_convergence() {
+    let pa = std::env::temp_dir().join(format!("cero-int-kva-{}.json", std::process::id()));
+    let pb = std::env::temp_dir().join(format!("cero-int-kvb-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&pa);
+    let _ = std::fs::remove_file(&pb);
+    let e1 = config_store_put_at(&pa, "n1", "app/mode", serde_json::json!("ha")).unwrap();
+    let e2 = config_store_delete_at(&pb, "n2", "app/mode").unwrap();
+    assert_eq!(e1.lamport_ts, e2.lamport_ts);
+    let mut sa = load_config_store_at(&pa);
+    assert_eq!(merge_kv_entries(&mut sa, &[e2]), 1);
+    assert!(sa.entries["app/mode"].deleted);
+    assert!(validate_kv_key("app/mode").is_ok());
+    assert!(validate_kv_key("/bad").is_err());
+    let _ = std::fs::remove_file(&pa);
+    let _ = std::fs::remove_file(&pb);
 }

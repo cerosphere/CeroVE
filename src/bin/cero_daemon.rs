@@ -658,6 +658,10 @@ async fn main() {
         .route("/api/v1/cluster/stonith/{node}", delete(api_delete_stonith))
         .route("/api/v1/cluster/stonith/{node}/fence", post(api_fence_stonith))
         .route("/api/v1/cluster/qdevice", get(api_get_qdevice).post(api_set_qdevice).delete(api_delete_qdevice))
+        .route("/api/v1/cluster/kv", get(api_kv_list))
+        .route("/api/v1/cluster/kv/merge", post(api_kv_merge))
+        .route("/api/v1/cluster/kv/sync", post(api_kv_sync))
+        .route("/api/v1/cluster/kv/{*key}", get(api_kv_get).put(api_kv_put).delete(api_kv_delete))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
         .route("/api/v1/realms/{name}", delete(api_delete_realm))
         .route("/api/v1/realms/{name}/sync", post(api_sync_realm))
@@ -3145,6 +3149,66 @@ async fn api_delete_snippet(State(state): State<AppState>, headers: HeaderMap, Q
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match delete_snippet_in(q.storage.as_deref(), &name) {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct KvPutRequest { value: serde_json::Value }
+#[derive(Deserialize)]
+struct KvMergeRequest { entries: Vec<cero_core::cluster::ConfigEntry> }
+
+async fn api_kv_list(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::cluster::config_store_list(false) })).into_response()
+}
+
+async fn api_kv_get(State(state): State<AppState>, headers: HeaderMap, Path(key): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match cero_core::cluster::config_store_get(&key) {
+        Some(e) => Json(json!({ "data": e })).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Key '{key}' not found") }))).into_response(),
+    }
+}
+
+async fn api_kv_put(State(state): State<AppState>, headers: HeaderMap, Path(key): Path<String>, Json(req): Json<KvPutRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::config_store_put(&key, req.value);
+    record_audit(&info.username, "cluster-kv-put", &key, res.is_ok(), "");
+    match res {
+        Ok(e) => Json(json!({ "data": e })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kv_delete(State(state): State<AppState>, headers: HeaderMap, Path(key): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::config_store_delete(&key);
+    record_audit(&info.username, "cluster-kv-delete", &key, res.is_ok(), "");
+    match res {
+        Ok(e) => Json(json!({ "data": e })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kv_merge(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<KvMergeRequest>) -> impl IntoResponse {
+    if let Err(e) = require_priv(&state, &headers, "/cluster", "Sys.Modify").await { return e.into_response(); }
+    match cero_core::cluster::config_store_merge(&req.entries) {
+        Ok((applied, st)) => Json(json!({
+            "applied": applied,
+            "clock": st.clock,
+            "entries": st.entries.into_values().collect::<Vec<_>>(),
+        })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kv_sync(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::sync_config_store().await;
+    record_audit(&info.username, "cluster-kv-sync", "config-store", res.is_ok(), "");
+    match res {
+        Ok(v) => Json(json!({ "data": v })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
