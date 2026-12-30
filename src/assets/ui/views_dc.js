@@ -823,10 +823,21 @@ export function renderDatacenterView(t, host, toolbar) {
           </form>
           <div class="table-wrap"><table><thead><tr><th>VG</th><th>Thinpool LV</th><th>Size</th><th>Data %</th></tr></thead>
           <tbody>${state.lvmThin.map((l) => `<tr><td><strong>${esc(l.vg)}</strong></td><td><code>${esc(l.lv)}</code></td><td>${esc(l.size)}</td><td>${esc(l.data_pct)}%</td></tr>`).join("") || `<tr><td colspan="4">No LVM-Thin pools detected.</td></tr>`}</tbody></table></div></section>
+        <section class="panel"><div class="panel-head"><h2>Orphan Guest Volumes</h2>
+          <button type="button" class="btn-secondary btn-sm" id="orphan-scan-btn"${state.orphanLoading ? " disabled" : ""}>${state.orphanLoading ? "Loading..." : "Scan Orphans"}</button></div>
+          ${(() => {
+            if (state.orphanLoading) return `<p class="helper-text" style="margin:0;">Scanning local ZFS/LVM-Thin pools...</p>`;
+            if (!state.orphanVolumes) return `<p class="helper-text" style="margin:0;">Click 'Scan Orphans' to check local ZFS/LVM-Thin pools for unreferenced guest volumes (vm-*-disk-* / ct-*-disk-*).</p>`;
+            if (!state.orphanVolumes.length) return `<p class="helper-text" style="margin:0;">No orphan guest volumes detected.</p>`;
+            return `<div class="table-wrap"><table><thead><tr><th>Pool</th><th>Kind</th><th>Volume URI</th><th>Size</th><th>Action</th></tr></thead>
+              <tbody>${state.orphanVolumes.map((o) => `<tr><td><code>${esc(o.pool_id)}</code></td><td><code>${esc(o.kind)}</code></td><td><code>${esc(o.uri)}</code></td><td>${o.size_bytes ? formatBytes(o.size_bytes) : "-"}</td><td><button type="button" class="btn-danger btn-xs" data-orphan-purge="${esc(o.uri)}">Purge</button></td></tr>`).join("")}</tbody></table></div>`;
+          })()}</section>
         <section class="panel"><div class="panel-head"><h2>iSCSI SAN Initiator (open-iscsi)</h2></div>
           <form id="iscsi-form" class="field-row" style="margin-bottom:10px;align-items:end;">
             <div class="field-group" style="margin:0;"><label>Portal (IP:Port)</label><input name="portal" placeholder="192.168.1.50:3260" required /></div>
             <div class="field-group" style="margin:0;"><label>Target IQN (optional, auto-discovers)</label><input name="iqn" placeholder="iqn.2026-01.lan:target0" /></div>
+            <div class="field-group" style="margin:0;"><label>CHAP User (opt.)</label><input name="chap_user" placeholder="Optional" /></div>
+            <div class="field-group" style="margin:0;"><label>CHAP Password (opt.)</label><input name="chap_password" type="password" placeholder="Optional" /></div>
             <button type="submit" class="btn-secondary">Discover &amp; Login</button>
           </form>
           <div class="table-wrap"><table><thead><tr><th>Transport</th><th>Portal</th><th>Target IQN</th><th>Action</th></tr></thead>

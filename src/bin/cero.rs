@@ -167,26 +167,8 @@ async fn main() -> ExitCode {
             }
             Ok(())
         }
-        "firewall" => {
-            let rules = cero_core::firewall::list_rules();
-            let opts = cero_core::firewall::get_fw_options();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"options": opts, "rules": rules})).unwrap_or_else(|_| "{}".into()));
-            } else {
-                println!("Firewall enabled={} rules={}", opts.enabled, rules.len());
-            }
-            Ok(())
-        }
-        "sdn" => {
-            let vnets = cero_core::sdn::list_vnets();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&vnets).unwrap_or_else(|_| "[]".into()));
-            } else {
-                println!("SDN vnets={}", vnets.len());
-                for v in vnets { println!("  - {} ({})", v.name, v.zone); }
-            }
-            Ok(())
-        }
+        "firewall" => handle_firewall(&args[1..], as_json),
+        "sdn" => handle_sdn(&args[1..], as_json),
         "audit" => {
             let limit: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30).min(500);
             let logs = list_audit_log(limit);
@@ -648,6 +630,112 @@ fn handle_waf(args: &[String], as_json: bool) -> Result<(), String> {
     }
 }
 
+fn handle_firewall(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "add" => {
+            let direction = args.get(1).ok_or("Usage: cero firewall add <in|out> <ACCEPT|DROP|REJECT> <tcp|udp|icmp|all> [port] [comment]")?;
+            let action = args.get(2).ok_or("Missing action (ACCEPT|DROP|REJECT)")?;
+            let protocol = args.get(3).ok_or("Missing protocol (tcp|udp|icmp|all)")?;
+            let port = args.get(4).cloned().filter(|s| s != "-");
+            let comment = args.get(5).cloned();
+            let rules = cero_core::firewall::add_rule(cero_core::firewall::AddFirewallRuleRequest {
+                scope: None,
+                target_ip: None,
+                iface: None,
+                security_group: None,
+                macro_name: None,
+                direction: direction.clone(),
+                action: action.clone(),
+                protocol: protocol.clone(),
+                port,
+                src_ip: None,
+                src_port: None,
+                log_level: None,
+                comment,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?);
+            } else {
+                println!("Added firewall rule (total={})", rules.len());
+            }
+        }
+        "delete" => {
+            let id: u32 = args.get(1).and_then(|s| s.parse().ok()).ok_or("Usage: cero firewall delete <id>")?;
+            let rules = cero_core::firewall::delete_rule(id)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rules).map_err(|e| e.to_string())?);
+            } else {
+                println!("Deleted firewall rule {id} (total={})", rules.len());
+            }
+        }
+        "apply" => {
+            cero_core::firewall::apply_nftables()?;
+            println!("Applied nftables firewall rules");
+        }
+        _ => {
+            let rules = cero_core::firewall::list_rules();
+            let opts = cero_core::firewall::get_fw_options();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"options": opts, "rules": rules})).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("Firewall enabled={} rules={}", opts.enabled, rules.len());
+                for r in rules {
+                    println!("  #{} {} {} {} port={} {}", r.id, r.direction, r.action, r.protocol, r.port, r.comment);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_sdn(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("vnets") {
+        "add" => {
+            let name = args.get(1).ok_or("Usage: cero sdn add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]")?;
+            let zone_kind = args.get(2).cloned();
+            let vni = args.get(3).and_then(|s| s.parse::<u32>().ok());
+            let cidr = args.get(4).cloned();
+            let v = cero_core::sdn::add_vnet(cero_core::sdn::AddVnetRequest {
+                name: name.clone(),
+                zone: None,
+                zone_kind,
+                vni,
+                s_vlan: None,
+                peers: None,
+                cidr,
+                dhcp_range: None,
+                snat: None,
+                bgp_asn: None,
+                evpn_peers: None,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+            } else {
+                println!("Added SDN vnet '{}' ({}, vni={})", v.name, v.zone_kind, v.vni);
+            }
+        }
+        "delete" => {
+            let name = args.get(1).ok_or("Usage: cero sdn delete <name>")?;
+            cero_core::sdn::delete_vnet(name)?;
+            println!("Deleted SDN vnet '{name}'");
+        }
+        "apply" => {
+            cero_core::sdn::apply_sdn()?;
+            println!("Applied SDN configuration");
+        }
+        _ => {
+            let vnets = cero_core::sdn::list_vnets();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&vnets).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("SDN vnets={}", vnets.len());
+                for v in vnets { println!("  - {} ({}, vni={})", v.name, v.zone_kind, v.vni); }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_tasks(args: &[String], as_json: bool) -> Result<(), String> {
     let limit: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(20).min(200);
     let raw = std::fs::read_to_string("/var/log/cero-ve/tasks/index.json").unwrap_or_else(|_| "[]".into());
@@ -693,8 +781,8 @@ fn print_help() {
          \x20 cero ha status [--json]\n\
          \x20 cero stonith [list|fence <node> <status|reset|off>] [--json]\n\
          \x20 cero qdevice [status] [--json]\n\
-         \x20 cero firewall [status] [--json]\n\
-         \x20 cero sdn [vnets] [--json]",
+         \x20 cero firewall [status|list|add <in|out> <ACCEPT|DROP|REJECT> <proto> [port] [comment]|delete <id>|apply] [--json]\n\
+         \x20 cero sdn [vnets|list|add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]|delete <name>|apply] [--json]",
         env!("CARGO_PKG_VERSION")
     );
 }

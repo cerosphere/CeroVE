@@ -173,6 +173,8 @@ export const state = {
   s3Objects: null,
   s3Loading: false,
   s3KeepLast: 5,
+  orphanVolumes: null,
+  orphanLoading: false,
   pbsFilterNs: "",
   pbsJobs: [],
   esxiSources: [],
@@ -1343,6 +1345,9 @@ const I18N_ID = {
   "Save QDevice": "Simpan QDevice",
   "Remove QDevice": "Hapus QDevice",
   "Fence Reset": "Reset Fence",
+  "Orphan Guest Volumes": "Volume Guest Orphan",
+  "Scan Orphans": "Pindai Orphan",
+  "Purge": "Hapus",
 };
 
 export function applyDomI18n(root = document) {

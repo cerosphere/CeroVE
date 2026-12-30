@@ -467,6 +467,28 @@ export async function handleDcClick(e, ctx) {
       } catch (err) { state.error = err.message; renderMain(); }
       return true;
     }
+    if (e.target.id === "orphan-scan-btn") {
+      state.orphanLoading = true; renderMain();
+      try {
+        const r = await api("/storage/orphans");
+        state.orphanVolumes = r.data || [];
+      } catch (err) { state.error = err.message; }
+      state.orphanLoading = false; renderMain();
+      return true;
+    }
+    const orphanPurge = e.target.closest("[data-orphan-purge]");
+    if (orphanPurge) {
+      const uri = orphanPurge.dataset.orphanPurge;
+      if (!(await uiConfirm("Purge Orphan Volume", `Permanently delete unreferenced volume '${uri}'?`))) return true;
+      try {
+        await api("/storage/orphans/purge", "POST", { uris: [uri] });
+        flash(`Purged orphan volume ${uri}.`);
+        const lr = await api("/storage/orphans");
+        state.orphanVolumes = lr.data || [];
+        renderMain();
+      } catch (err) { state.error = err.message; renderMain(); }
+      return true;
+    }
     if (e.target.id === "s3-list-btn") {
       state.s3Loading = true; renderMain();
       try {
@@ -1176,7 +1198,11 @@ export async function handleDcSubmit(e, formId, ctx) {
       e.preventDefault();
       const fd = new FormData(e.target);
       try {
-        const r = await api("/storage/iscsi", "POST", { portal: String(fd.get("portal")), iqn: String(fd.get("iqn") || "") || null });
+        const payload = { portal: String(fd.get("portal")), iqn: String(fd.get("iqn") || "") || null };
+        const cu = String(fd.get("chap_user") || "").trim();
+        const cp = String(fd.get("chap_password") || "");
+        if (cu || cp) { payload.chap_user = cu; payload.chap_password = cp; }
+        const r = await api("/storage/iscsi", "POST", payload);
         e.target.reset(); flash(r.message || "iSCSI target connected."); await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
       return true;

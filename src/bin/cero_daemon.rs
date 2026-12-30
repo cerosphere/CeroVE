@@ -134,7 +134,7 @@ use cero_core::storage::{
 use cero_core::storage_pools::{
     add_pool, create_lvm_thin, create_zfs_pool_opts, create_zfs_snapshot, delete_pool,
     list_iscsi_sessions, list_lvm_thin, list_pools, list_zfs_pools, list_zfs_snapshots,
-    login_iscsi, logout_iscsi, update_pool, zfs_scrub, zfs_snapshot_action, AddPoolRequest,
+    logout_iscsi, update_pool, zfs_scrub, zfs_snapshot_action, AddPoolRequest,
     UpdatePoolRequest,
 };
 use cero_core::system::{
@@ -416,6 +416,8 @@ struct CephFsRequest {
 struct IscsiRequest {
     portal: String,
     iqn: Option<String>,
+    chap_user: Option<String>,
+    chap_password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -5924,7 +5926,15 @@ async fn api_list_iscsi(State(state): State<AppState>, headers: HeaderMap) -> im
 
 async fn api_login_iscsi(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<IscsiRequest>) -> impl IntoResponse {
     let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
-    let res = login_iscsi(&req.portal, req.iqn.as_deref());
+    let portal = req.portal.clone();
+    let iqn = req.iqn.clone();
+    let cu = req.chap_user.clone();
+    let cp = req.chap_password.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        cero_core::storage_pools::login_iscsi_chap(&portal, iqn.as_deref(), cu.as_deref(), cp.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("iscsi task failed: {e}")));
     state.tasks.record_instant("iscsi-login", &req.portal, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     record_audit(&info.username, "iscsi-login", &req.portal, res.is_ok(), "");
     match res {

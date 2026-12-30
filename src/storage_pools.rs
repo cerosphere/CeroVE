@@ -696,7 +696,31 @@ fn validate_iscsi_iqn(raw: &str) -> Result<String, String> {
     Ok(t.to_string())
 }
 
+fn validate_iscsi_chap(user: Option<&str>, pass: Option<&str>) -> Result<Option<(String, String)>, String> {
+    let raw_u = user.unwrap_or("");
+    let raw_p = pass.unwrap_or("");
+    if raw_u.chars().any(char::is_control) || raw_p.chars().any(char::is_control) {
+        return Err("Invalid iSCSI CHAP credentials".into());
+    }
+    let u = raw_u.trim();
+    if u.is_empty() && raw_p.is_empty() {
+        return Ok(None);
+    }
+    if u.is_empty() || raw_p.is_empty() {
+        return Err("Provide both CHAP username and password".into());
+    }
+    if u.len() > 128 || raw_p.len() > 128 || u.starts_with('-') || raw_p.starts_with('-') {
+        return Err("Invalid iSCSI CHAP credentials".into());
+    }
+    Ok(Some((u.to_string(), raw_p.to_string())))
+}
+
 pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
+    login_iscsi_chap(portal, iqn, None, None)
+}
+
+pub fn login_iscsi_chap(portal: &str, iqn: Option<&str>, chap_user: Option<&str>, chap_pass: Option<&str>) -> Result<String, String> {
+    let chap = validate_iscsi_chap(chap_user, chap_pass)?;
     let p = portal.trim();
     if p.is_empty() || p.starts_with('-') || !p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-')) {
         return Err("Invalid iSCSI portal (e.g. 192.168.1.50:3260)".into());
@@ -719,6 +743,21 @@ pub fn login_iscsi(portal: &str, iqn: Option<&str>) -> Result<String, String> {
             .transpose()?
             .ok_or_else(|| "No iSCSI targets discovered on portal".to_string())?,
     };
+    if let Some((u, pw)) = chap {
+        for (k, v) in [
+            ("node.session.auth.authmethod", "CHAP"),
+            ("node.session.auth.username", u.as_str()),
+            ("node.session.auth.password", pw.as_str()),
+        ] {
+            let out = Command::new("iscsiadm")
+                .args(["-m", "node", "-T", &target, "-p", p, "-o", "update", "-n", k, "-v", v])
+                .output()
+                .map_err(|e| format!("iscsiadm CHAP config failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("iscsiadm failed setting {k}"));
+            }
+        }
+    }
     let login = Command::new("iscsiadm")
         .args(["-m", "node", "-T", &target, "-p", p, "--login"])
         .output()
@@ -998,6 +1037,15 @@ mod tests {
         assert!(corpus_contains_token(corpus, "vm-100-disk-0"));
         assert!(!corpus_contains_token(corpus, "vm-10-disk-0"));
         assert!(!corpus_contains_token(corpus, "vm-100-disk-01"));
+    }
+
+    #[test]
+    fn validates_iscsi_chap_fields() {
+        assert_eq!(validate_iscsi_chap(None, None).unwrap(), None);
+        assert_eq!(validate_iscsi_chap(Some("u"), Some("p")).unwrap(), Some(("u".into(), "p".into())));
+        assert!(validate_iscsi_chap(Some("u"), None).is_err());
+        assert!(validate_iscsi_chap(Some("-flag"), Some("p")).is_err());
+        assert!(validate_iscsi_chap(Some("u\n"), Some("p")).is_err());
     }
 }
 
