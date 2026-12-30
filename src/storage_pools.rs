@@ -1059,6 +1059,17 @@ mod tests {
         assert_eq!(devs[0].size, "100G");
         assert_eq!(devs[0].paths.len(), 2);
     }
+
+    #[test]
+    fn validates_zfs_dataset_names_and_encrypted_list() {
+        assert_eq!(validate_zfs_dataset_name("tank/crypt").unwrap(), "tank/crypt");
+        assert!(validate_zfs_dataset_name("/tank").is_err());
+        assert!(validate_zfs_dataset_name("tank/../x").is_err());
+        assert!(validate_zfs_dataset_name("tank@snap").is_err());
+        let rows = parse_zfs_encrypted_list("tank\toff\t-\t/tank\ntank/crypt\taes-256-gcm\tunavailable\t/tank/crypt\n");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].keystatus, "unavailable");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1258,4 +1269,132 @@ pub fn purge_orphan_volumes(uris: &[String]) -> Result<Vec<String>, String> {
         deleted.push(trimmed.to_string());
     }
     Ok(deleted)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ZfsEncryptedDataset {
+    pub name: String,
+    pub encryption: String,
+    pub keystatus: String,
+    pub mountpoint: String,
+}
+
+pub fn validate_zfs_dataset_name(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.starts_with('/')
+        || t.ends_with('/')
+        || t.contains("//")
+        || t.contains("..")
+        || t.contains('@')
+        || !t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | ':'))
+    {
+        return Err(format!("Invalid ZFS dataset name '{t}'"));
+    }
+    Ok(t.to_string())
+}
+
+pub fn parse_zfs_encrypted_list(raw: &str) -> Vec<ZfsEncryptedDataset> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let name = cols.next()?.trim();
+            let encryption = cols.next()?.trim();
+            let keystatus = cols.next().unwrap_or("-").trim();
+            let mountpoint = cols.next().unwrap_or("-").trim();
+            if name.is_empty() || encryption == "off" || encryption == "-" {
+                return None;
+            }
+            Some(ZfsEncryptedDataset {
+                name: name.to_string(),
+                encryption: encryption.to_string(),
+                keystatus: keystatus.to_string(),
+                mountpoint: mountpoint.to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn list_zfs_encrypted() -> Vec<ZfsEncryptedDataset> {
+    let Ok(out) = Command::new("zfs")
+        .args(["list", "-H", "-p", "-o", "name,encryption,keystatus,mountpoint"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_zfs_encrypted_list(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn create_zfs_encrypted_dataset(dataset: &str, passphrase: &str, compression: Option<&str>) -> Result<String, String> {
+    let ds = validate_zfs_dataset_name(dataset)?;
+    crate::raid::validate_encryption_passphrase(passphrase, 8)?;
+    let comp = match compression.unwrap_or("lz4") {
+        c @ ("on" | "off" | "lz4" | "zstd" | "gzip") => c,
+        _ => "lz4",
+    };
+    use std::io::Write;
+    let mut child = Command::new("zfs")
+        .args([
+            "create",
+            "-o", "encryption=aes-256-gcm",
+            "-o", "keyformat=passphrase",
+            "-o", "keylocation=prompt",
+            "-o", &format!("compression={comp}"),
+            &ds,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("zfs create failed: {e}"))?;
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(format!("{passphrase}\n{passphrase}\n").as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("zfs wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Created AES-256-GCM encrypted ZFS dataset '{ds}' (compression={comp})"))
+}
+
+pub fn zfs_key_action(dataset: &str, action: &str, passphrase: Option<&str>) -> Result<String, String> {
+    let ds = validate_zfs_dataset_name(dataset)?;
+    match action {
+        "load" => {
+            let pass = passphrase.ok_or("Passphrase required to load ZFS key")?;
+            crate::raid::validate_encryption_passphrase(pass, 1)?;
+            use std::io::Write;
+            let mut child = Command::new("zfs")
+                .args(["load-key", &ds])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("zfs load-key failed: {e}"))?;
+            if let Some(mut sin) = child.stdin.take() {
+                sin.write_all(format!("{pass}\n").as_bytes()).map_err(|e| e.to_string())?;
+            }
+            let out = child.wait_with_output().map_err(|e| format!("zfs load-key wait failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            let _ = Command::new("zfs").args(["mount", &ds]).output();
+            Ok(format!("Loaded encryption key and mounted '{ds}'"))
+        }
+        "unload" => {
+            let _ = Command::new("zfs").args(["unmount", &ds]).output();
+            let out = Command::new("zfs")
+                .args(["unload-key", &ds])
+                .output()
+                .map_err(|e| format!("zfs unload-key failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            Ok(format!("Unmounted and unloaded encryption key for '{ds}'"))
+        }
+        other => Err(format!("Unsupported ZFS key action '{other}' (use load or unload)")),
+    }
 }

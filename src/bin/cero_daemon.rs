@@ -82,7 +82,7 @@ use cero_core::firewall::{
     FwOptions, GuestFwOptions, UpdateFirewallRuleRequest,
 };
 use cero_core::kvm::{
-    add_vm_disk_opts, change_vm_cdrom, clone_vm_full_opts, clone_vm_online_opts, convert_to_template, create_snapshot,
+    add_vm_disk_opts, bind_pci_vfio, change_vm_cdrom, clone_vm_full_opts, clone_vm_online_opts, convert_to_template, create_snapshot,
     create_vm, delete_custom_cpu_model, delete_mapping, delete_snapshot, delete_vm, dump_cloudinit_config,
     generate_cloudinit_iso, get_vm_config, import_vm_disk, list_custom_cpu_models, list_mappings, list_mdev_devices, list_pci_devices, list_qemu_machine_types, list_sriov_devices,
     list_snapshots, list_usb_devices, list_vms, move_vm_disk_live_opts, qga_exec,
@@ -241,6 +241,7 @@ struct ResizeCtRequest {
 struct MigrateVmRequest {
     target_node: String,
     online: Option<bool>,
+    live: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -608,6 +609,7 @@ async fn main() {
         .route("/api/v1/node/telemetry", get(api_telemetry))
         .route("/api/v1/node/history", get(api_history))
         .route("/api/v1/node/pci", get(api_list_pci))
+        .route("/api/v1/node/pci/{bdf}/vfio", post(api_set_pci_vfio))
         .route("/api/v1/node/usb", get(api_list_usb))
         .route("/api/v1/node/ksm", get(api_get_ksm).post(api_set_ksm))
         .route("/api/v1/mappings", get(api_list_mappings).post(api_upsert_mapping))
@@ -636,6 +638,7 @@ async fn main() {
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/diagnostics", get(api_ceph_diagnostics))
         .route("/api/v1/ceph/rgw", get(api_ceph_rgw))
+        .route("/api/v1/ceph/mirror/{pool}", get(api_ceph_mirror_status).post(api_ceph_mirror_set))
         .route("/api/v1/ceph/scrub", post(api_ceph_scrub))
         .route("/api/v1/node/sriov", get(api_list_sriov).post(api_set_sriov))
         .route("/api/v1/ceph/install", post(api_ceph_install))
@@ -655,6 +658,10 @@ async fn main() {
         .route("/api/v1/cluster/stonith/{node}", delete(api_delete_stonith))
         .route("/api/v1/cluster/stonith/{node}/fence", post(api_fence_stonith))
         .route("/api/v1/cluster/qdevice", get(api_get_qdevice).post(api_set_qdevice).delete(api_delete_qdevice))
+        .route("/api/v1/cluster/kv", get(api_kv_list))
+        .route("/api/v1/cluster/kv/merge", post(api_kv_merge))
+        .route("/api/v1/cluster/kv/sync", post(api_kv_sync))
+        .route("/api/v1/cluster/kv/{*key}", get(api_kv_get).put(api_kv_put).delete(api_kv_delete))
         .route("/api/v1/realms", get(api_list_realms).post(api_add_realm))
         .route("/api/v1/realms/{name}", delete(api_delete_realm))
         .route("/api/v1/realms/{name}/sync", post(api_sync_realm))
@@ -765,6 +772,10 @@ async fn main() {
         .route("/api/v1/disks/format", post(api_disk_format))
         .route("/api/v1/disks/wipe", post(api_disk_wipe))
         .route("/api/v1/disks/init-gpt", post(api_disk_init_gpt))
+        .route("/api/v1/disks/luks/status/{mapper}", get(api_luks_status))
+        .route("/api/v1/disks/luks/format", post(api_luks_format))
+        .route("/api/v1/disks/luks/open", post(api_luks_open))
+        .route("/api/v1/disks/luks/close", post(api_luks_close))
         .route("/api/v1/disks/spindown", post(api_disk_spindown))
         .route("/api/v1/disks/sleep", post(api_disk_sleep))
         .route("/api/v1/raid", get(api_list_raid))
@@ -817,6 +828,7 @@ async fn main() {
         .route("/api/v1/containers/{name}/clone", post(api_clone_ct))
         .route("/api/v1/containers/{name}/template", post(api_template_ct))
         .route("/api/v1/containers/{name}/migrate", post(api_migrate_ct))
+        .route("/api/v1/containers/{name}/criu-check", get(api_ct_criu_check))
         .route("/api/v1/containers/{name}/rrd", get(api_ct_rrd))
         .route("/api/v1/containers/{name}/backup", post(api_backup_ct))
         .route("/api/v1/containers/{name}/snapshots", get(api_list_ct_snaps).post(api_create_ct_snap))
@@ -827,6 +839,10 @@ async fn main() {
         .route("/api/v1/backups/remote-config", get(api_get_remote_backup).put(api_save_remote_backup))
         .route("/api/v1/backups/verify", post(api_verify_backup))
         .route("/api/v1/backups/prune", post(api_prune_backups))
+        .route("/api/v1/backups/dedup", get(api_list_dedup).post(api_put_dedup))
+        .route("/api/v1/backups/dedup/gc", post(api_gc_dedup))
+        .route("/api/v1/backups/dedup/{snap_id}", delete(api_del_dedup))
+        .route("/api/v1/backups/dedup/{snap_id}/restore", post(api_restore_dedup))
         .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
         .route("/api/v1/backups/s3-objects", get(api_s3_objects))
         .route("/api/v1/backups/s3-pull", post(api_s3_pull))
@@ -860,6 +876,8 @@ async fn main() {
         .route("/api/v1/storage/zfs/scrub", post(api_zfs_scrub))
         .route("/api/v1/storage/zfs/snapshots", get(api_list_zfs_snaps).post(api_create_zfs_snap))
         .route("/api/v1/storage/zfs/snapshots/action", post(api_zfs_snap_action))
+        .route("/api/v1/storage/zfs/encrypted", get(api_list_zfs_encrypted).post(api_create_zfs_encrypted))
+        .route("/api/v1/storage/zfs/key", post(api_zfs_key_action))
         .route("/api/v1/storage/lvmthin", get(api_list_lvmthin).post(api_create_lvmthin))
         .route("/api/v1/storage/iscsi", get(api_list_iscsi).post(api_login_iscsi))
         .route("/api/v1/storage/iscsi/logout", post(api_logout_iscsi))
@@ -3135,6 +3153,66 @@ async fn api_delete_snippet(State(state): State<AppState>, headers: HeaderMap, Q
     }
 }
 
+#[derive(Deserialize)]
+struct KvPutRequest { value: serde_json::Value }
+#[derive(Deserialize)]
+struct KvMergeRequest { entries: Vec<cero_core::cluster::ConfigEntry> }
+
+async fn api_kv_list(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::cluster::config_store_list(false) })).into_response()
+}
+
+async fn api_kv_get(State(state): State<AppState>, headers: HeaderMap, Path(key): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match cero_core::cluster::config_store_get(&key) {
+        Some(e) => Json(json!({ "data": e })).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Key '{key}' not found") }))).into_response(),
+    }
+}
+
+async fn api_kv_put(State(state): State<AppState>, headers: HeaderMap, Path(key): Path<String>, Json(req): Json<KvPutRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::config_store_put(&key, req.value);
+    record_audit(&info.username, "cluster-kv-put", &key, res.is_ok(), "");
+    match res {
+        Ok(e) => Json(json!({ "data": e })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kv_delete(State(state): State<AppState>, headers: HeaderMap, Path(key): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::config_store_delete(&key);
+    record_audit(&info.username, "cluster-kv-delete", &key, res.is_ok(), "");
+    match res {
+        Ok(e) => Json(json!({ "data": e })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kv_merge(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<KvMergeRequest>) -> impl IntoResponse {
+    if let Err(e) = require_priv(&state, &headers, "/cluster", "Sys.Modify").await { return e.into_response(); }
+    match cero_core::cluster::config_store_merge(&req.entries) {
+        Ok((applied, st)) => Json(json!({
+            "applied": applied,
+            "clock": st.clock,
+            "entries": st.entries.into_values().collect::<Vec<_>>(),
+        })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_kv_sync(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::sync_config_store().await;
+    record_audit(&info.username, "cluster-kv-sync", "config-store", res.is_ok(), "");
+    match res {
+        Ok(v) => Json(json!({ "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_get_cluster(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let mut cl = load_cluster();
@@ -3670,6 +3748,29 @@ async fn api_delete_token(
 async fn api_list_pci(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_pci_devices() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct VfioBindRequest {
+    bind: bool,
+}
+
+async fn api_set_pci_vfio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bdf): Path<String>,
+    Json(req): Json<VfioBindRequest>,
+) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await {
+        Ok(i) => i,
+        Err(e) => return e.into_response(),
+    };
+    let res = bind_pci_vfio(&bdf, req.bind);
+    record_audit(&info.username, "pci-vfio", &bdf, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_list_usb(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -5867,12 +5968,21 @@ async fn api_cluster_proxy(State(state): State<AppState>, headers: HeaderMap, Js
     }
 }
 
+async fn api_ct_criu_check(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::cluster::ct_criu_preflight(&name) })).into_response()
+}
+
 async fn api_migrate_ct(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Json(req): Json<MigrateVmRequest>) -> impl IntoResponse {
     let info = match require_priv(&state, &headers, &format!("/cts/{name}"), "VM.Migrate").await {
         Ok(i) => i,
         Err(e) => return e.into_response(),
     };
-    let res = migrate_ct_to_peer(&name, &req.target_node, req.online.unwrap_or(true)).await;
+    let res = if req.live == Some(true) {
+        cero_core::cluster::migrate_ct_live_criu(&name, &req.target_node).await
+    } else {
+        migrate_ct_to_peer(&name, &req.target_node, req.online.unwrap_or(true)).await
+    };
     state.tasks.record_instant("ct-migrate", &format!("{name}->{}", req.target_node), &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     record_audit(&info.username, "ct-migrate", &name, res.is_ok(), &req.target_node);
     match res {
@@ -5929,6 +6039,86 @@ async fn api_list_multipath(State(state): State<AppState>, headers: HeaderMap) -
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     let list = tokio::task::spawn_blocking(cero_core::storage_pools::list_multipath_devices).await.unwrap_or_default();
     Json(json!({ "data": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct LuksFormatRequest { device: String, passphrase: String }
+#[derive(Deserialize)]
+struct LuksOpenRequest { device: String, mapper: String, passphrase: String }
+#[derive(Deserialize)]
+struct LuksCloseRequest { mapper: String }
+#[derive(Deserialize)]
+struct ZfsEncryptedRequest { dataset: String, passphrase: String, compression: Option<String> }
+#[derive(Deserialize)]
+struct ZfsKeyRequest { dataset: String, action: String, passphrase: Option<String> }
+
+async fn api_luks_status(State(state): State<AppState>, headers: HeaderMap, Path(mapper): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(move || cero_core::raid::luks_status(&mapper)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(msg) => Json(json!({ "active": true, "output": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "active": false, "error": e }))).into_response(),
+    }
+}
+
+async fn api_luks_format(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LuksFormatRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let dev = req.device.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::raid::luks_format(&req.device, &req.passphrase)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "luks-format", &dev, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_luks_open(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LuksOpenRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let target = format!("{}:{}", req.device, req.mapper);
+    let res = tokio::task::spawn_blocking(move || cero_core::raid::luks_open(&req.device, &req.mapper, &req.passphrase)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "luks-open", &target, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_luks_close(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<LuksCloseRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let mapper = req.mapper.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::raid::luks_close(&req.mapper)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "luks-close", &mapper, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_zfs_encrypted(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let list = tokio::task::spawn_blocking(cero_core::storage_pools::list_zfs_encrypted).await.unwrap_or_default();
+    Json(json!({ "data": list })).into_response()
+}
+
+async fn api_create_zfs_encrypted(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ZfsEncryptedRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let ds = req.dataset.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::storage_pools::create_zfs_encrypted_dataset(&req.dataset, &req.passphrase, req.compression.as_deref())).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "zfs-encrypt-create", &ds, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => (StatusCode::CREATED, Json(json!({ "ok": true, "message": msg }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_zfs_key_action(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<ZfsKeyRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let target = format!("{}:{}", req.dataset, req.action);
+    let res = tokio::task::spawn_blocking(move || cero_core::storage_pools::zfs_key_action(&req.dataset, &req.action, req.passphrase.as_deref())).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "zfs-key", &target, res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_login_iscsi(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<IscsiRequest>) -> impl IntoResponse {
@@ -7016,6 +7206,29 @@ async fn api_ceph_rgw(State(state): State<AppState>, headers: HeaderMap) -> impl
     Json(json!({ "data": ceph_rgw_status() })).into_response()
 }
 
+#[derive(Deserialize)]
+struct CephMirrorRequest { mode: String }
+
+async fn api_ceph_mirror_status(State(state): State<AppState>, headers: HeaderMap, Path(pool): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(move || cero_core::enterprise::ceph_rbd_mirror_status(&pool)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(data) => Json(json!({ "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_ceph_mirror_set(State(state): State<AppState>, headers: HeaderMap, Path(pool): Path<String>, Json(req): Json<CephMirrorRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let p_audit = pool.clone();
+    let m_audit = req.mode.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::enterprise::ceph_rbd_mirror_enable(&pool, &req.mode)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "ceph-mirror", &format!("{p_audit}:{m_audit}"), res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_ceph_scrub(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -7127,6 +7340,104 @@ async fn api_verify_backup(
     state.tasks.record_instant("backup-verify", &req.name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     match res {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DedupPutRequest { snap_id: String, source_file: String }
+#[derive(Deserialize)]
+struct DedupRestoreRequest { dest_file: String }
+
+fn dedup_allowed_src(raw: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::Path::new(raw.trim()).canonicalize().map_err(|e| format!("Invalid source_file: {e}"))?;
+    if !p.starts_with("/var/lib/cero-ve/backups") && !p.starts_with("/var/lib/cero-ve/images") {
+        return Err("source_file must reside under /var/lib/cero-ve/backups or /var/lib/cero-ve/images".into());
+    }
+    Ok(p)
+}
+
+fn dedup_allowed_dst(raw: &str) -> Result<std::path::PathBuf, String> {
+    let t = raw.trim();
+    if t.contains("..") || t.contains('\0') {
+        return Err("Invalid dest_file".into());
+    }
+    let p = std::path::PathBuf::from(t);
+    let parent = p.parent().ok_or("Missing dest_file parent")?.canonicalize().map_err(|e| format!("Invalid dest_file parent: {e}"))?;
+    if !parent.starts_with("/var/lib/cero-ve/backups") {
+        return Err("dest_file must reside under /var/lib/cero-ve/backups".into());
+    }
+    let fname = p.file_name().ok_or("Missing dest_file filename")?;
+    Ok(parent.join(fname))
+}
+
+async fn api_list_dedup(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let list = cero_core::backup::dedup_list_manifests(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT));
+    Json(json!({ "data": list })).into_response()
+}
+
+async fn api_put_dedup(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DedupPutRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let src = match dedup_allowed_src(&req.source_file) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let sid = req.snap_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        cero_core::backup::dedup_put_file(
+            std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT),
+            &req.snap_id,
+            &src,
+            cero_core::backup::DEDUP_CHUNK_SIZE,
+        )
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "backup-dedup-put", &sid, res.is_ok(), "");
+    match res {
+        Ok(m) => (StatusCode::CREATED, Json(json!({ "data": m }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_restore_dedup(State(state): State<AppState>, headers: HeaderMap, Path(snap_id): Path<String>, Json(req): Json<DedupRestoreRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let dst = match dedup_allowed_dst(&req.dest_file) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let sid = snap_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        cero_core::backup::dedup_restore_file(
+            std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT),
+            &snap_id,
+            &dst,
+        )
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "backup-dedup-restore", &sid, res.is_ok(), "");
+    match res {
+        Ok(bytes) => Json(json!({ "ok": true, "bytes": bytes })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_del_dedup(State(state): State<AppState>, headers: HeaderMap, Path(snap_id): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::backup::dedup_delete_manifest(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT), &snap_id);
+    record_audit(&info.username, "backup-dedup-delete", &snap_id, res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_gc_dedup(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = tokio::task::spawn_blocking(|| {
+        cero_core::backup::dedup_gc(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT))
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "backup-dedup-gc", "dedup-store", res.is_ok(), "");
+    match res {
+        Ok(rep) => Json(json!({ "data": rep })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

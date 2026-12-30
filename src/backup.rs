@@ -2489,6 +2489,7 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         cores,
         cpu_type: "host".into(),
         memory_mb,
+        max_memory_mb: 0,
         balloon_min_mb: 0,
         numa: false,
         cpu_limit: 0.0,
@@ -3714,6 +3715,203 @@ pub async fn extract_backup_file(storage: Option<&str>, name: &str, inner_path: 
     Ok(buf)
 }
 
+pub const DEDUP_DEFAULT_ROOT: &str = "/var/lib/cero-ve/dedup-store";
+pub const DEDUP_CHUNK_SIZE: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DedupManifest {
+    pub id: String,
+    pub source_name: String,
+    pub created_at: u64,
+    pub chunk_size: usize,
+    pub total_bytes: u64,
+    pub unique_new_bytes: u64,
+    pub dedup_ratio_pct: f64,
+    pub chunks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DedupGcReport {
+    pub manifests: usize,
+    pub kept_chunks: usize,
+    pub removed_chunks: usize,
+    pub reclaimed_bytes: u64,
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let d = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut s = String::with_capacity(64);
+    for b in d.as_ref() {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn is_valid_chunk_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn dedup_chunk_path(store_root: &Path, hash: &str) -> PathBuf {
+    store_root.join("chunks").join(&hash[..2]).join(format!("{hash}.chunk"))
+}
+
+pub fn dedup_put_file(store_root: &Path, snap_id: &str, src_file: &Path, chunk_size: usize) -> Result<DedupManifest, String> {
+    use std::io::Read;
+    let clean_id = crate::kvm::sanitize_tag(snap_id)?;
+    let csz = chunk_size.clamp(65_536, 4 * 1024 * 1024);
+    let mut f = fs::File::open(src_file).map_err(|e| format!("open source '{}': {e}", src_file.display()))?;
+    let man_dir = store_root.join("manifests");
+    fs::create_dir_all(&man_dir).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; csz];
+    let mut chunks = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut unique_new_bytes = 0u64;
+    loop {
+        let mut filled = 0usize;
+        while filled < csz {
+            let n = f.read(&mut buf[filled..]).map_err(|e| format!("read source failed: {e}"))?;
+            if n == 0 { break; }
+            filled += n;
+        }
+        if filled == 0 { break; }
+        let slice = &buf[..filled];
+        let hash = sha256_hex(slice);
+        let cp = dedup_chunk_path(store_root, &hash);
+        if !cp.exists() {
+            if let Some(p) = cp.parent() {
+                fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            let tmp = cp.with_extension("chunk.tmp");
+            fs::write(&tmp, slice).map_err(|e| e.to_string())?;
+            fs::rename(&tmp, &cp).map_err(|e| e.to_string())?;
+            unique_new_bytes = unique_new_bytes.saturating_add(filled as u64);
+        }
+        total_bytes = total_bytes.saturating_add(filled as u64);
+        chunks.push(hash);
+    }
+    let dedup_ratio_pct = if total_bytes == 0 {
+        0.0
+    } else {
+        ((1.0 - (unique_new_bytes as f64 / total_bytes as f64)) * 1000.0).round() / 10.0
+    };
+    let manifest = DedupManifest {
+        id: clean_id.clone(),
+        source_name: src_file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        created_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        chunk_size: csz,
+        total_bytes,
+        unique_new_bytes,
+        dedup_ratio_pct,
+        chunks,
+    };
+    let mp = man_dir.join(format!("{clean_id}.json"));
+    let tmp = mp.with_extension("json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, &mp).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+pub fn dedup_restore_file(store_root: &Path, snap_id: &str, dst_file: &Path) -> Result<u64, String> {
+    use std::io::Write;
+    let clean_id = crate::kvm::sanitize_tag(snap_id)?;
+    let mp = store_root.join("manifests").join(format!("{clean_id}.json"));
+    let raw = fs::read_to_string(&mp).map_err(|e| format!("manifest '{clean_id}' not found: {e}"))?;
+    let man: DedupManifest = serde_json::from_str(&raw).map_err(|e| format!("corrupt manifest: {e}"))?;
+    if let Some(p) = dst_file.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let tmp = dst_file.with_extension("restore.tmp");
+    let mut out = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut written = 0u64;
+    for h in &man.chunks {
+        if !is_valid_chunk_hash(h) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Invalid chunk hash in manifest '{clean_id}'"));
+        }
+        let cp = dedup_chunk_path(store_root, h);
+        let data = fs::read(&cp).map_err(|e| { let _ = fs::remove_file(&tmp); format!("Missing chunk {h}: {e}") })?;
+        if sha256_hex(&data) != *h {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Chunk integrity check failed for {h}"));
+        }
+        out.write_all(&data).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
+        written = written.saturating_add(data.len() as u64);
+    }
+    out.flush().map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
+    drop(out);
+    fs::rename(&tmp, dst_file).map_err(|e| { let _ = fs::remove_file(&tmp); e.to_string() })?;
+    Ok(written)
+}
+
+pub fn dedup_list_manifests(store_root: &Path) -> Vec<DedupManifest> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(store_root.join("manifests")) else { return out; };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(man) = serde_json::from_str::<DedupManifest>(&raw) {
+                out.push(man);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    out
+}
+
+pub fn dedup_delete_manifest(store_root: &Path, snap_id: &str) -> Result<(), String> {
+    let clean_id = crate::kvm::sanitize_tag(snap_id)?;
+    let mp = store_root.join("manifests").join(format!("{clean_id}.json"));
+    if !mp.exists() {
+        return Err(format!("Dedup manifest '{clean_id}' not found"));
+    }
+    fs::remove_file(&mp).map_err(|e| e.to_string())
+}
+
+pub fn dedup_gc(store_root: &Path) -> Result<DedupGcReport, String> {
+    let manifests = dedup_list_manifests(store_root);
+    let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for m in &manifests {
+        for h in &m.chunks {
+            if is_valid_chunk_hash(h) {
+                live.insert(h.clone());
+            }
+        }
+    }
+    let mut kept_chunks = 0usize;
+    let mut removed_chunks = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let chunks_dir = store_root.join("chunks");
+    if let Ok(buckets) = fs::read_dir(&chunks_dir) {
+        for b in buckets.flatten() {
+            let bp = b.path();
+            if !bp.is_dir() { continue; }
+            if let Ok(files) = fs::read_dir(&bp) {
+                for f in files.flatten() {
+                    let fp = f.path();
+                    if fp.extension().and_then(|e| e.to_str()) != Some("chunk") { continue; }
+                    let stem = fp.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    if live.contains(stem) {
+                        kept_chunks += 1;
+                    } else {
+                        let sz = fs::metadata(&fp).map(|m| m.len()).unwrap_or(0);
+                        if fs::remove_file(&fp).is_ok() {
+                            removed_chunks += 1;
+                            reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(DedupGcReport {
+        manifests: manifests.len(),
+        kept_chunks,
+        removed_chunks,
+        reclaimed_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3960,5 +4158,45 @@ malformed line\n";
         let full = build_qmp_drive_backup_cmd("drive0", Path::new("/var/lib/cero-ve/backups/f.qcow2"), "full", Some("cbt0"));
         assert_eq!(full["arguments"]["sync"], "full");
         assert!(full["arguments"].get("bitmap").is_none());
+    }
+
+    #[test]
+    fn dedup_put_restore_tamper_and_gc_roundtrip() {
+        let root = std::env::temp_dir().join(format!("cero-dedup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src1 = root.join("a.bin");
+        let src2 = root.join("b.bin");
+        let mut data1 = vec![0x41u8; 65_536];
+        data1.extend_from_slice(&vec![0x42u8; 65_536]);
+        fs::write(&src1, &data1).unwrap();
+        let mut data2 = vec![0x41u8; 65_536];
+        data2.extend_from_slice(&vec![0x43u8; 65_536]);
+        fs::write(&src2, &data2).unwrap();
+
+        let store = root.join("store");
+        let m1 = dedup_put_file(&store, "snap-1", &src1, 65_536).unwrap();
+        assert_eq!(m1.unique_new_bytes, 131_072);
+        let m2 = dedup_put_file(&store, "snap-2", &src2, 65_536).unwrap();
+        assert_eq!(m2.unique_new_bytes, 65_536);
+        assert_eq!(m2.dedup_ratio_pct, 50.0);
+
+        let dst = root.join("restored.bin");
+        let n = dedup_restore_file(&store, "snap-2", &dst).unwrap();
+        assert_eq!(n, 131_072);
+        assert_eq!(fs::read(&dst).unwrap(), data2);
+
+        dedup_delete_manifest(&store, "snap-1").unwrap();
+        let gc = dedup_gc(&store).unwrap();
+        assert_eq!(gc.manifests, 1);
+        assert_eq!(gc.kept_chunks, 2);
+        assert_eq!(gc.removed_chunks, 1);
+        assert_eq!(gc.reclaimed_bytes, 65_536);
+
+        // Tamper detection
+        let bad_chunk = dedup_chunk_path(&store, &m2.chunks[0]);
+        fs::write(&bad_chunk, vec![0xFFu8; 65_536]).unwrap();
+        assert!(dedup_restore_file(&store, "snap-2", &dst).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

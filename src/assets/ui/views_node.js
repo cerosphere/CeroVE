@@ -283,8 +283,8 @@ export function renderNodeView(t, host, toolbar) {
           <div class="shell-box" data-scroll-key="node-ceph-diag" style="height:320px;">${esc(cd ? (cd.installed ? `=== ceph osd tree ===\n${cd.crush || "(empty)"}\n\n=== ceph log last 30 ===\n${cd.logs || "(empty)"}` : (cd.message || "Ceph CLI not installed on host.")) : "Click 'Refresh Logs' to load CRUSH tree and cluster log.")}</div></section>` : ""}`;
     } else if (state.tab === "pci") {
       html = `<section class="panel"><div class="panel-head"><h2>Host PCIe / GPU Devices (VFIO Passthrough)</h2></div>
-        <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>Device</th></tr></thead>
-        <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${esc(d.description)}</td></tr>`).join("") || `<tr><td colspan="2">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>
+        <div class="table-wrap"><table><thead><tr><th>BDF Address</th><th>IOMMU</th><th>Driver</th><th>Assigned VM</th><th>Device</th><th>VFIO</th></tr></thead>
+        <tbody>${state.pciDevices.map((d) => `<tr><td><code>${esc(d.bdf)}</code></td><td>${d.iommu_group ? `<code>#${esc(d.iommu_group)}</code>` : `<span class="muted">-</span>`}</td><td><code>${esc(d.driver || "-")}</code></td><td>${d.assigned_vm_id ? `VM ${esc(d.assigned_vm_id)}` : "-"}</td><td>${esc(d.description)}</td><td><button type="button" class="${d.bound_vfio ? "btn-secondary" : "btn-primary"} btn-xs" data-pci-vfio="${esc(d.bdf)}" data-pci-bind="${d.bound_vfio ? "0" : "1"}">${d.bound_vfio ? "Unbind" : "Bind VFIO"}</button></td></tr>`).join("") || `<tr><td colspan="6">No PCI devices reported (lspci).</td></tr>`}</tbody></table></div></section>
         <section class="panel"><div class="panel-head"><h2>PVE 9 Hardware Resource Mappings (PCI / USB / Dir)</h2></div>
         <form id="mapping-form" class="field-row" style="margin-bottom:10px;align-items:end;">
           <div class="field-group" style="margin:0;"><label>Mapping ID</label><input name="id" required placeholder="gpu-rtx" /></div>
@@ -477,6 +477,32 @@ export function renderPeerView(t, host, toolbar) {
           <div class="table-wrap"><table><thead><tr><th>Slot</th><th>Device</th><th>Class</th></tr></thead><tbody>
           ${pci.map((d) => `<tr><td><code>${esc(d.bdf || d.slot || d.id || "")}</code></td><td>${esc(d.description || d.device || "-")}</td><td>${esc(d.class || "-")}</td></tr>`).join("") || peerFallbackRow(3, "No PCIe devices reported.")}
           </tbody></table></div></section>`;
+      } else if (state.tab === "options") {
+        const si = (pd && typeof pd === "object" && !Array.isArray(pd)) ? pd : {};
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Options</h2><button type="button" class="btn-secondary btn-xs" data-quick-modal="peer-sys-edit" data-modal-title="Edit DNS / Hosts / Timezone on ${esc(peer.name)}">Edit</button></div>
+          <template data-modal-tpl="peer-sys-edit"><form id="peer-proxy-form" data-peer-node="${esc(peer.name)}" data-peer-method="POST" data-peer-path="/api/v1/node/system-info">
+            <div class="field-group"><label>DNS Servers (blank = unchanged)</label><input name="dns" placeholder="1.1.1.1, 8.8.8.8" /></div>
+            <div class="field-group"><label>Timezone (blank = unchanged)</label><input name="timezone" placeholder="Asia/Jakarta" /></div>
+            <div class="field-group"><label>/etc/hosts (blank = unchanged)</label><textarea name="hosts" rows="4" placeholder="127.0.0.1 localhost"></textarea></div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Save</button></div>
+          </form></template>
+          <div class="table-wrap"><table class="kv-table"><tbody>
+            <tr><td>System Time / Timezone</td><td><code>${esc(si.time || "-")}</code></td></tr>
+            <tr><td>DNS Resolvers</td><td><code>${esc(String(si.dns || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
+            <tr><td>Hosts (/etc/hosts)</td><td><code>${esc(String(si.hosts || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
+          </tbody></table></div></section>`;
+      } else if (state.tab === "accesslog") {
+        const logs = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Access Log</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Target</th><th>Result</th><th>Detail</th></tr></thead><tbody>
+          ${logs.slice(0, 50).map((ev) => `<tr><td>${formatTime(ev.ts)}</td><td><strong>${esc(ev.user)}</strong></td><td><code>${esc(ev.action)}</code></td><td><code>${esc(ev.target)}</code></td><td><span class="status-tag status-${ev.ok ? "running" : "stopped"}">${ev.ok ? "ok" : "denied"}</span></td><td>${esc(ev.detail || "-")}</td></tr>`).join("") || peerFallbackRow(6, "No remote access log entries.")}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "smb") {
+        const s = (pd && typeof pd === "object" && !Array.isArray(pd)) ? pd : { installed: false, active: false, shares: [], users: [] };
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' SMB / NAS Shares</h2><span class="status-tag status-${s.active ? "running" : "stopped"}">${s.installed ? (s.active ? "Samba Active" : "Samba Stopped") : "Not Installed"}</span></div>
+          <div class="table-wrap"><table><thead><tr><th>Share</th><th>Path</th><th>Access</th><th>Mode</th><th>Users</th></tr></thead><tbody>
+          ${(s.shares || []).map((sh) => `<tr><td><strong>${esc(sh.name)}</strong></td><td><code>${esc(sh.path)}</code></td><td>${sh.guest_ok ? "Public" : "Private"}</td><td>${sh.read_only ? "RO" : "RW"}</td><td>${esc(sh.valid_users || "-")}</td></tr>`).join("") || peerFallbackRow(5, "No SMB shares configured on peer.")}
+          </tbody></table></div></section>`;
       } else if (state.tab === "tasks") {
         const ptasks = Array.isArray(pd) ? pd : [];
         html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Tasks</h2></div>
@@ -580,6 +606,32 @@ export function renderPeerView(t, host, toolbar) {
             <tr><td>Tags</td><td>${(obj?.tags && obj.tags.length) ? renderTagPills(obj.tags) : "-"}</td></tr>
             <tr><td>Cores / Memory</td><td>${obj?.cores || "-"} Cores · ${obj?.memory_mb || obj?.memory_max_mb || "-"} MiB</td></tr>
           </tbody></table></section>`;
+      } else if (state.tab === "options") {
+        const si = (pd && typeof pd === "object" && !Array.isArray(pd)) ? pd : {};
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Options</h2><button type="button" class="btn-secondary btn-xs" data-quick-modal="peer-sys-edit" data-modal-title="Edit DNS / Hosts / Timezone on ${esc(peer.name)}">Edit</button></div>
+          <template data-modal-tpl="peer-sys-edit"><form id="peer-proxy-form" data-peer-node="${esc(peer.name)}" data-peer-method="POST" data-peer-path="/api/v1/node/system-info">
+            <div class="field-group"><label>DNS Servers (blank = unchanged)</label><input name="dns" placeholder="1.1.1.1, 8.8.8.8" /></div>
+            <div class="field-group"><label>Timezone (blank = unchanged)</label><input name="timezone" placeholder="Asia/Jakarta" /></div>
+            <div class="field-group"><label>/etc/hosts (blank = unchanged)</label><textarea name="hosts" rows="4" placeholder="127.0.0.1 localhost"></textarea></div>
+            <div class="modal-footer"><button type="button" class="btn-secondary" data-close-modal="quick-form-modal">Cancel</button><div class="spacer"></div><button type="submit" class="btn-primary">Save</button></div>
+          </form></template>
+          <div class="table-wrap"><table class="kv-table"><tbody>
+            <tr><td>System Time / Timezone</td><td><code>${esc(si.time || "-")}</code></td></tr>
+            <tr><td>DNS Resolvers</td><td><code>${esc(String(si.dns || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
+            <tr><td>Hosts (/etc/hosts)</td><td><code>${esc(String(si.hosts || "-").replace(/\s+/g, " ").trim())}</code></td></tr>
+          </tbody></table></div></section>`;
+      } else if (state.tab === "accesslog") {
+        const logs = Array.isArray(pd) ? pd : [];
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' Access Log</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Time</th><th>User</th><th>Action</th><th>Target</th><th>Result</th><th>Detail</th></tr></thead><tbody>
+          ${logs.slice(0, 50).map((ev) => `<tr><td>${formatTime(ev.ts)}</td><td><strong>${esc(ev.user)}</strong></td><td><code>${esc(ev.action)}</code></td><td><code>${esc(ev.target)}</code></td><td><span class="status-tag status-${ev.ok ? "running" : "stopped"}">${ev.ok ? "ok" : "denied"}</span></td><td>${esc(ev.detail || "-")}</td></tr>`).join("") || peerFallbackRow(6, "No remote access log entries.")}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "smb") {
+        const s = (pd && typeof pd === "object" && !Array.isArray(pd)) ? pd : { installed: false, active: false, shares: [], users: [] };
+        html = `<section class="panel"><div class="panel-head"><h2>Peer '${esc(peer.name)}' SMB / NAS Shares</h2><span class="status-tag status-${s.active ? "running" : "stopped"}">${s.installed ? (s.active ? "Samba Active" : "Samba Stopped") : "Not Installed"}</span></div>
+          <div class="table-wrap"><table><thead><tr><th>Share</th><th>Path</th><th>Access</th><th>Mode</th><th>Users</th></tr></thead><tbody>
+          ${(s.shares || []).map((sh) => `<tr><td><strong>${esc(sh.name)}</strong></td><td><code>${esc(sh.path)}</code></td><td>${sh.guest_ok ? "Public" : "Private"}</td><td>${sh.read_only ? "RO" : "RW"}</td><td>${esc(sh.valid_users || "-")}</td></tr>`).join("") || peerFallbackRow(5, "No SMB shares configured on peer.")}
+          </tbody></table></div></section>`;
       } else if (state.tab === "tasks") {
         const ptasks = (Array.isArray(state.peerDetail) ? state.peerDetail : []).filter((tk) => String(tk.target || "").includes(pId) || String(tk.output || "").includes(pId));
         html = `<section class="panel"><div class="panel-head"><h2>Remote Task History on '${esc(pNode)}'</h2></div>
@@ -602,6 +654,13 @@ export function renderPeerView(t, host, toolbar) {
           </div></div>
           <div class="table-wrap"><table><thead><tr><th>Snapshot</th><th>Action</th></tr></thead><tbody>
           ${snaps.map((s) => { const stag = typeof s === "string" ? s.split(/\s+/)[0] : (s.tag || s.id); return `<tr><td><code>${esc(typeof s === "string" ? s : `${s.tag} (${s.date || ""})`)}</code></td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-peer-node="${esc(pNode)}" data-peer-path="${base}/snapshots/${encodeURIComponent(stag)}/rollback">Rollback</button><button type="button" class="btn-danger btn-xs" data-peer-node="${esc(pNode)}" data-peer-method="DELETE" data-peer-path="${base}/snapshots/${encodeURIComponent(stag)}">Delete</button></div></td></tr>`; }).join("") || peerFallbackRow(2, "No remote snapshots.")}
+          </tbody></table></div></section>`;
+      } else if (state.tab === "replication") {
+        const needle = isVm ? String(pId) : pId;
+        const preps = (Array.isArray(state.peerDetail) ? state.peerDetail : []).filter((r) => String(r.dataset || "").includes(needle));
+        html = `<section class="panel"><div class="panel-head"><h2>Remote Replication Jobs on '${esc(pNode)}'</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>ID</th><th>Source</th><th>Target</th><th>Interval</th><th>Status</th></tr></thead><tbody>
+          ${preps.map((r) => `<tr><td>${r.id}</td><td><code>${esc(r.dataset)}</code></td><td><code>${esc(r.target_host)}:${esc(r.target_dataset)}</code></td><td>${r.interval_mins}m</td><td>${esc(r.last_status || "pending")}</td></tr>`).join("") || peerFallbackRow(5, `No ZFS replication jobs matching '${esc(needle)}'.`)}
           </tbody></table></div></section>`;
       } else if (state.tab === "backup") {
         const ctPrefix = isVm ? `vzdump-qemu-${pId}-` : `vzdump-lxc-${obj?.ctid || 0}-`;

@@ -84,6 +84,11 @@ async fn main() -> ExitCode {
                     let _ = cero_core::sdn::apply_sdn();
                 }
                 println!("Applied synced cluster state ({mounts} pool(s) mounted)");
+            } else if args.get(1).map(String::as_str) == Some("kv") {
+                return match handle_cluster_kv(&args[2..], as_json).await {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+                };
             } else {
                 match load_cluster() {
                     Some(c) => {
@@ -109,28 +114,11 @@ async fn main() -> ExitCode {
             }
             Ok(())
         }
-        "ha" => {
-            let list = list_ha_resources();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
-            } else if list.is_empty() {
-                println!("No HA resources configured");
-            } else {
-                println!("{:<6} {:<6} {:<16} {:<10} {:<10} {}", "ID", "TYPE", "OWNER", "STATE", "GROUP", "ENABLED");
-                for r in list {
-                    println!(
-                        "{:<6} {:<6} {:<16} {:<10} {:<10} {}",
-                        r.vmid,
-                        r.resource_type,
-                        if r.owner_node.is_empty() { "-" } else { &r.owner_node },
-                        r.desired_state,
-                        if r.group.is_empty() { "-" } else { &r.group },
-                        r.enabled
-                    );
-                }
-            }
-            Ok(())
-        }
+        "ha" => handle_ha(&args[1..], as_json),
+        "node" => handle_node(&args[1..], as_json),
+        "network" => handle_network(&args[1..], as_json),
+        "replication" => handle_replication(&args[1..], as_json).await,
+        "smb" => handle_smb(&args[1..], as_json),
         "stonith" => {
             match args.get(1).map(String::as_str).unwrap_or("list") {
                 "fence" => match args.get(2) {
@@ -526,6 +514,81 @@ fn handle_storage(args: &[String], as_json: bool) -> Result<(), String> {
             println!("Mounted {n} remote storage pool(s)");
             Ok(())
         }
+        Some("luks") => {
+            let read_pw = |raw: &str| -> Result<String, String> {
+                if raw == "-" {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+                    Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+                } else {
+                    Ok(raw.to_string())
+                }
+            };
+            match args.get(1).map(String::as_str) {
+                Some("status") => {
+                    let m = args.get(2).ok_or("Usage: cero storage luks status <mapper>")?;
+                    let txt = cero_core::raid::luks_status(m)?;
+                    if as_json { println!("{}", serde_json::json!({"active": true, "output": txt})); } else { println!("{txt}"); }
+                }
+                Some("format") => {
+                    let dev = args.get(2).ok_or("Usage: cero storage luks format <dev> <pass|->")?;
+                    let pw = read_pw(args.get(3).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::raid::luks_format(dev, &pw)?);
+                }
+                Some("open") => {
+                    let dev = args.get(2).ok_or("Usage: cero storage luks open <dev> <mapper> <pass|->")?;
+                    let m = args.get(3).ok_or("Missing <mapper>")?;
+                    let pw = read_pw(args.get(4).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::raid::luks_open(dev, m, &pw)?);
+                }
+                Some("close") => {
+                    let m = args.get(2).ok_or("Usage: cero storage luks close <mapper>")?;
+                    println!("{}", cero_core::raid::luks_close(m)?);
+                }
+                _ => return Err("Usage: cero storage luks <status|format|open|close> ...".into()),
+            }
+            Ok(())
+        }
+        Some("zfs-encrypted") => {
+            let read_pw = |raw: &str| -> Result<String, String> {
+                if raw == "-" {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+                    Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+                } else {
+                    Ok(raw.to_string())
+                }
+            };
+            match args.get(1).map(String::as_str).unwrap_or("list") {
+                "create" => {
+                    let ds = args.get(2).ok_or("Usage: cero storage zfs-encrypted create <dataset> <pass|-> [compression]")?;
+                    let pw = read_pw(args.get(3).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::storage_pools::create_zfs_encrypted_dataset(ds, &pw, args.get(4).map(String::as_str))?);
+                }
+                "load-key" => {
+                    let ds = args.get(2).ok_or("Usage: cero storage zfs-encrypted load-key <dataset> <pass|->")?;
+                    let pw = read_pw(args.get(3).ok_or("Missing passphrase or '-' for stdin")?)?;
+                    println!("{}", cero_core::storage_pools::zfs_key_action(ds, "load", Some(&pw))?);
+                }
+                "unload-key" => {
+                    let ds = args.get(2).ok_or("Usage: cero storage zfs-encrypted unload-key <dataset>")?;
+                    println!("{}", cero_core::storage_pools::zfs_key_action(ds, "unload", None)?);
+                }
+                _ => {
+                    let list = cero_core::storage_pools::list_zfs_encrypted();
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+                    } else if list.is_empty() {
+                        println!("No encrypted ZFS datasets");
+                    } else {
+                        for d in list {
+                            println!("{} {} key={} mount={}", d.name, d.encryption, d.keystatus, d.mountpoint);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         Some("add") => {
             let id = args.get(1).ok_or("Usage: cero storage add <id> <dir|nfs|cifs|zfs|lvmthin|rbd|cephfs> <target> [content]")?;
             let kind = args.get(2).ok_or("Missing storage kind")?;
@@ -659,6 +722,44 @@ async fn handle_backup(args: &[String], as_json: bool) -> Result<(), String> {
             let archive = args.get(1).ok_or("Usage: cero backup delete <filename>")?;
             delete_backup(archive)?;
             println!("Deleted backup '{archive}'");
+            Ok(())
+        }
+        Some("dedup") => {
+            let root = std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT);
+            match args.get(1).map(String::as_str).unwrap_or("list") {
+                "put" => {
+                    let sid = args.get(2).ok_or("Usage: cero backup dedup put <snap_id> <src_file>")?;
+                    let src = args.get(3).ok_or("Missing <src_file>")?;
+                    let m = cero_core::backup::dedup_put_file(root, sid, std::path::Path::new(src), cero_core::backup::DEDUP_CHUNK_SIZE)?;
+                    if as_json { println!("{}", serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?); }
+                    else { println!("Stored '{}' total={} new={} dedup={:.1}% chunks={}", m.id, m.total_bytes, m.unique_new_bytes, m.dedup_ratio_pct, m.chunks.len()); }
+                }
+                "restore" => {
+                    let sid = args.get(2).ok_or("Usage: cero backup dedup restore <snap_id> <dst_file>")?;
+                    let dst = args.get(3).ok_or("Missing <dst_file>")?;
+                    let bytes = cero_core::backup::dedup_restore_file(root, sid, std::path::Path::new(dst))?;
+                    if as_json { println!("{}", serde_json::json!({"ok": true, "bytes": bytes})); }
+                    else { println!("Restored '{}' ({bytes} bytes) -> {dst}", sid); }
+                }
+                "delete" => {
+                    let sid = args.get(2).ok_or("Usage: cero backup dedup delete <snap_id>")?;
+                    cero_core::backup::dedup_delete_manifest(root, sid)?;
+                    println!("Deleted dedup manifest '{sid}'");
+                }
+                "gc" => {
+                    let rep = cero_core::backup::dedup_gc(root)?;
+                    if as_json { println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?); }
+                    else { println!("GC manifests={} kept={} removed={} reclaimed={}B", rep.manifests, rep.kept_chunks, rep.removed_chunks, rep.reclaimed_bytes); }
+                }
+                _ => {
+                    let list = cero_core::backup::dedup_list_manifests(root);
+                    if as_json { println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?); }
+                    else if list.is_empty() { println!("No dedup snapshots"); }
+                    else {
+                        for m in list { println!("{} total={} new={} dedup={:.1}% chunks={}", m.id, m.total_bytes, m.unique_new_bytes, m.dedup_ratio_pct, m.chunks.len()); }
+                    }
+                }
+            }
             Ok(())
         }
         _ => {
@@ -812,6 +913,12 @@ fn handle_sdn(args: &[String], as_json: bool) -> Result<(), String> {
                 snat: None,
                 bgp_asn: None,
                 evpn_peers: None,
+                vrf: None,
+                l3vni: None,
+                anycast_gw: None,
+                bfd: None,
+                ebgp_asn: None,
+                ebgp_peers: None,
             })?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
@@ -835,6 +942,287 @@ fn handle_sdn(args: &[String], as_json: bool) -> Result<(), String> {
             } else {
                 println!("SDN vnets={}", vnets.len());
                 for v in vnets { println!("  - {} ({}, vni={})", v.name, v.zone_kind, v.vni); }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_ha(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "enable" => {
+            let rtype = args.get(1).ok_or("Usage: cero ha enable <vm|ct> <id> [group]")?;
+            if !matches!(rtype.as_str(), "vm" | "ct") {
+                return Err("Resource type must be 'vm' or 'ct'".into());
+            }
+            let vmid = parse_id(args.get(2))?;
+            let group = args.get(3).cloned();
+            let ct_name = if rtype == "ct" {
+                list_containers().ok().and_then(|cs| cs.into_iter().find(|c| c.ctid == vmid).map(|c| c.name))
+            } else {
+                None
+            };
+            let list = cero_core::cluster::upsert_ha_resource(cero_core::cluster::UpsertHaRequest {
+                vmid,
+                resource_type: Some(rtype.clone()),
+                ct_name,
+                group,
+                owner_node: None,
+                desired_state: "started".into(),
+                max_restart: None,
+                max_relocate: None,
+                enabled: Some(true),
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("Enabled HA for {rtype} {vmid}");
+            }
+        }
+        "disable" => {
+            let vmid = parse_id(args.get(1))?;
+            let list = cero_core::cluster::delete_ha_resource(vmid)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("Disabled HA for VMID {vmid}");
+            }
+        }
+        "groups" => {
+            let groups = cero_core::cluster::list_ha_groups();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&groups).unwrap_or_else(|_| "[]".into()));
+            } else if groups.is_empty() {
+                println!("No HA groups configured");
+            } else {
+                for g in groups {
+                    println!("{} nodes={} restricted={}", g.name, g.nodes.join(","), g.restricted);
+                }
+            }
+        }
+        "affinity" => {
+            let rules = cero_core::cluster::list_ha_affinity();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rules).unwrap_or_else(|_| "[]".into()));
+            } else if rules.is_empty() {
+                println!("No HA affinity rules configured");
+            } else {
+                for r in rules {
+                    println!("{} kind={} resources={}", r.name, r.kind, r.resources.join(","));
+                }
+            }
+        }
+        _ => {
+            let list = list_ha_resources();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()));
+            } else if list.is_empty() {
+                println!("No HA resources configured");
+            } else {
+                println!("{:<6} {:<6} {:<16} {:<10} {:<10} {}", "ID", "TYPE", "OWNER", "STATE", "GROUP", "ENABLED");
+                for r in list {
+                    println!(
+                        "{:<6} {:<6} {:<16} {:<10} {:<10} {}",
+                        r.vmid,
+                        r.resource_type,
+                        if r.owner_node.is_empty() { "-" } else { &r.owner_node },
+                        r.desired_state,
+                        if r.group.is_empty() { "-" } else { &r.group },
+                        r.enabled
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_node(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("info") {
+        "disks" => {
+            let disks = list_disks_detailed();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&disks).unwrap_or_else(|_| "[]".into()));
+            } else {
+                for d in disks {
+                    println!("{:<12} {:>8}  {} {}", d.path, d.size, d.model, d.disk_type);
+                }
+            }
+        }
+        "updates" => {
+            let pkgs = cero_core::system::list_apt_updates();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&pkgs).unwrap_or_else(|_| "[]".into()));
+            } else if pkgs.is_empty() {
+                println!("No pending APT updates");
+            } else {
+                for p in pkgs { println!("{p}"); }
+            }
+        }
+        "repos" => {
+            let repos = cero_core::system::list_apt_repos();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&repos).unwrap_or_else(|_| "[]".into()));
+            } else {
+                for r in repos {
+                    println!("[{}] {} ({})", if r.enabled { "on" } else { "off" }, r.uri, r.file);
+                }
+            }
+        }
+        _ => {
+            let t = collect_telemetry();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&t).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!(
+                    "node={} kernel={} cpu={:.1}% ({} cores) mem={}/{} MiB kvm={}",
+                    t.hostname, t.kernel, t.cpu_usage_pct, t.cpu_cores,
+                    t.mem_used_bytes / 1_048_576, t.mem_total_bytes / 1_048_576, t.kvm_available
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_network(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "diff" => {
+            let diff = cero_core::network::get_network_pending_diff();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"diff": diff})).unwrap_or_else(|_| "{}".into()));
+            } else if diff.trim().is_empty() {
+                println!("No pending network changes");
+            } else {
+                println!("{diff}");
+            }
+        }
+        "apply" => {
+            cero_core::network::apply_network()?;
+            println!("Applied network configuration");
+        }
+        "revert" => {
+            cero_core::network::revert_network_pending()?;
+            println!("Reverted pending network changes");
+        }
+        _ => {
+            let ifaces = cero_core::network::list_interfaces();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&ifaces).unwrap_or_else(|_| "[]".into()));
+            } else {
+                println!("{:<14} {:<10} {:<8} {}", "IFACE", "TYPE", "STATE", "CIDR");
+                for i in ifaces {
+                    println!(
+                        "{:<14} {:<10} {:<8} {}",
+                        i.name,
+                        i.kind,
+                        i.state,
+                        if i.ipv4.is_empty() { "-".into() } else { i.ipv4.join(",") }
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_replication(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "add" => {
+            let dataset = args.get(1).ok_or("Usage: cero replication add <dataset> <target_host> <target_dataset> [interval_mins]")?;
+            let target_host = args.get(2).ok_or("Missing <target_host>")?;
+            let target_dataset = args.get(3).ok_or("Missing <target_dataset>")?;
+            let interval_mins: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(15);
+            let job = cero_core::sdn::add_replication_job(cero_core::sdn::AddReplicationRequest {
+                dataset: dataset.clone(),
+                target_host: target_host.clone(),
+                target_dataset: target_dataset.clone(),
+                interval_mins,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&job).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("Added replication job #{} ({} -> {}:{})", job.id, job.dataset, job.target_host, job.target_dataset);
+            }
+        }
+        "delete" => {
+            let id: u64 = args.get(1).and_then(|s| s.parse().ok()).ok_or("Usage: cero replication delete <id>")?;
+            cero_core::sdn::delete_replication_job(id)?;
+            println!("Deleted replication job #{id}");
+        }
+        "run" => {
+            cero_core::sdn::run_due_replications().await;
+            println!("Triggered due replication jobs");
+        }
+        _ => {
+            let jobs = cero_core::sdn::list_replication_jobs();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&jobs).unwrap_or_else(|_| "[]".into()));
+            } else if jobs.is_empty() {
+                println!("No replication jobs configured");
+            } else {
+                for j in jobs {
+                    println!("#{} {} -> {}:{} ({}m) {}", j.id, j.dataset, j.target_host, j.target_dataset, j.interval_mins, j.last_status);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_smb(args: &[String], as_json: bool) -> Result<(), String> {
+    let st = cero_core::smb::smb_status();
+    if args.first().map(String::as_str) == Some("shares") {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&st.shares).unwrap_or_else(|_| "[]".into()));
+        } else if st.shares.is_empty() {
+            println!("No SMB shares configured");
+        } else {
+            for s in st.shares {
+                println!("{} {} guest={} ro={} legacy_root={} users={}", s.name, s.path, s.guest_ok, s.read_only, s.legacy_force_root, s.valid_users);
+            }
+        }
+    } else if as_json {
+        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into()));
+    } else {
+        println!("SMB installed={} active={} shares={} users={}", st.installed, st.active, st.shares.len(), st.users.len());
+    }
+    Ok(())
+}
+
+async fn handle_cluster_kv(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "get" => {
+            let k = args.get(1).ok_or("Usage: cero cluster kv get <key>")?;
+            let ent = cero_core::cluster::config_store_get(k).ok_or_else(|| format!("Key '{k}' not found"))?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&ent).unwrap_or_else(|_| "{}".into())); }
+            else { println!("{} = {} (ts={} origin={})", ent.key, ent.value, ent.lamport_ts, ent.origin_node); }
+        }
+        "put" => {
+            let k = args.get(1).ok_or("Usage: cero cluster kv put <key> <json_or_str>")?;
+            let raw = args.get(2).ok_or("Missing value")?;
+            let val: serde_json::Value = serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+            let ent = cero_core::cluster::config_store_put(k, val)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&ent).unwrap_or_else(|_| "{}".into())); }
+            else { println!("Set {} (ts={} origin={})", ent.key, ent.lamport_ts, ent.origin_node); }
+        }
+        "delete" => {
+            let k = args.get(1).ok_or("Usage: cero cluster kv delete <key>")?;
+            let ent = cero_core::cluster::config_store_delete(k)?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&ent).unwrap_or_else(|_| "{}".into())); }
+            else { println!("Deleted {} (tombstone ts={})", ent.key, ent.lamport_ts); }
+        }
+        "sync" => {
+            let rep = cero_core::cluster::sync_config_store().await?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())); }
+            else { println!("{rep}"); }
+        }
+        _ => {
+            let list = cero_core::cluster::config_store_list(false);
+            if as_json { println!("{}", serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())); }
+            else if list.is_empty() { println!("Config store is empty"); }
+            else {
+                for e in list { println!("{} = {} (ts={} origin={})", e.key, e.value, e.lamport_ts, e.origin_node); }
             }
         }
     }
@@ -902,15 +1290,19 @@ fn print_help() {
          \x20 cero status [--json]\n\
          \x20 cero vm [list|create --name N ...|start|stop|shutdown|pause|resume|reset|hibernate|move-disk|delete|snapshot|clone|migrate|backup] ...\n\
          \x20 cero ct [list|create --name N ...|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
-         \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
+         \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|luks <status|format|open|close>|zfs-encrypted [list|create|load-key|unload-key]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
          \x20 cero user [list|add <username> <role> <password|-> [comment]|delete <username>] [--json]\n\
-         \x20 cero backup [list|restore <archive>|delete <archive>] [--json]\n\
+         \x20 cero backup [list|restore <archive>|delete <archive>|dedup [list|put|restore|delete|gc]] [--json]\n\
          \x20 cero services [list|start|stop|restart <unit>] [--json]\n\
          \x20 cero waf [status|bans] [--json]\n\
          \x20 cero tasks [limit] [--json]\n\
          \x20 cero audit [limit] [--json]\n\
-         \x20 cero cluster [status|apply-synced] [--json]\n\
-         \x20 cero ha status [--json]\n\
+         \x20 cero cluster [status|apply-synced|kv [list|get|put|delete|sync]] [--json]\n\
+         \x20 cero node [info|disks|updates|repos] [--json]\n\
+         \x20 cero network [list|diff|apply|revert] [--json]\n\
+         \x20 cero replication [list|add <dataset> <target_host> <target_dataset> [interval_mins]|delete <id>|run] [--json]\n\
+         \x20 cero smb [status|shares] [--json]\n\
+         \x20 cero ha [status|enable <vm|ct> <id> [group]|disable <id>|groups|affinity] [--json]\n\
          \x20 cero stonith [list|fence <node> <status|reset|off>] [--json]\n\
          \x20 cero qdevice [status] [--json]\n\
          \x20 cero firewall [status|list|add <in|out> <ACCEPT|DROP|REJECT> <proto> [port] [comment]|delete <id>|apply] [--json]\n\

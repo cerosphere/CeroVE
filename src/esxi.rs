@@ -427,6 +427,110 @@ fn infer_os_type(guest_os: &str) -> &'static str {
     }
 }
 
+pub fn parse_esxi_vm_path(raw: &str) -> Result<(String, String), String> {
+    let t = raw.trim();
+    if t.contains('\0') || t.contains('\n') || t.contains('\r') || t.contains("..") {
+        return Err("Invalid ESXi vmPathName".into());
+    }
+    let Some(rest) = t.strip_prefix('[') else {
+        return Err("Remote vmx_path must use '[datastore] dir/file.vmx' format".into());
+    };
+    let Some((ds, rel)) = rest.split_once(']') else {
+        return Err("Malformed datastore bracket in vmx_path".into());
+    };
+    let ds = ds.trim();
+    let rel = rel.trim().trim_start_matches('/');
+    if ds.is_empty() || rel.is_empty() || ds.contains('/') || rel.contains('\\') {
+        return Err("Invalid datastore or relative path in vmx_path".into());
+    }
+    Ok((ds.to_string(), rel.to_string()))
+}
+
+fn encode_url_component(s: &str, keep_slash: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') || (keep_slash && b == b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn esxi_folder_url(host: &str, port: u16, ds: &str, rel_path: &str) -> Result<String, String> {
+    if rel_path.contains("..") || rel_path.starts_with('/') || rel_path.contains('\0') {
+        return Err("Invalid datastore relative path".into());
+    }
+    Ok(format!(
+        "https://{host}:{port}/folder/{}?dcPath=ha-datacenter&dsName={}",
+        encode_url_component(rel_path, true),
+        encode_url_component(ds, false)
+    ))
+}
+
+pub fn parse_vmdk_extent_file(descriptor: &str) -> Option<String> {
+    for line in descriptor.lines() {
+        let t = line.trim();
+        if (t.starts_with("RW ") || t.starts_with("RDONLY ")) && t.contains(".vmdk") {
+            let mut parts = t.split('"');
+            let _ = parts.next();
+            if let Some(fname) = parts.next() {
+                let f = fname.trim();
+                if !f.is_empty() && !f.contains('/') && !f.contains('\\') && !f.contains("..") && f.to_ascii_lowercase().ends_with(".vmdk") {
+                    return Some(f.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_vmx_firmware_tpm(content: &str) -> (&'static str, bool) {
+    let mut bios = "seabios";
+    let mut tpm2 = false;
+    for line in content.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue; };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().trim_matches('"').to_ascii_lowercase();
+        if key == "firmware" && val == "efi" {
+            bios = "ovmf";
+        } else if key == "vtpm.present" && val == "true" {
+            tpm2 = true;
+        }
+    }
+    (bios, tpm2)
+}
+
+async fn esxi_folder_download(src: &EsxiSource, ds: &str, rel_path: &str, dst: &Path) -> Result<(), String> {
+    let url = esxi_folder_url(&src.host, src.port, ds, rel_path)?;
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "3600", "--config", "-", "-o", &dst.to_string_lossy()]);
+    let ca = src.ca_cert_path.trim();
+    if !ca.is_empty() {
+        if !Path::new(ca).is_file() {
+            return Err(format!("ESXi CA certificate file not found: {ca}"));
+        }
+        cmd.args(["--cacert", ca]);
+    } else if src.insecure_tls {
+        cmd.arg("-k");
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("curl spawn failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Escape quotes/backslashes for curl --config - so credentials never appear in argv/ps.
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let cfg = format!("user = \"{}:{}\"\nurl = \"{}\"\n", esc(&src.username), esc(&src.password), esc(&url));
+        stdin.write_all(cfg.as_bytes()).await.map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("ESXi datastore download failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 pub async fn import_esxi_vm(source_name: &str, req: ImportEsxiVmRequest) -> Result<u32, String> {
     let clean = sanitize_id(source_name)?;
     let src = load_sources().into_iter().find(|s| s.name == clean).ok_or_else(|| format!("ESXi source '{clean}' not found"))?;
@@ -434,7 +538,8 @@ pub async fn import_esxi_vm(source_name: &str, req: ImportEsxiVmRequest) -> Resu
     if vmx_raw.contains("..") || vmx_raw.starts_with('-') {
         return Err("Invalid vmx_path".into());
     }
-    let disk_path = if !src.datastore_path.is_empty() {
+    let mut temp_dir: Option<PathBuf> = None;
+    let (disk_path, vmx_text) = if !src.datastore_path.is_empty() {
         let base = Path::new(&src.datastore_path).canonicalize().map_err(|e| format!("Invalid datastore_path: {e}"))?;
         let explicit = req.disk_path.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let picked = if let Some(dp) = explicit {
@@ -447,22 +552,68 @@ pub async fn import_esxi_vm(source_name: &str, req: ImportEsxiVmRequest) -> Resu
             let content = fs::read_to_string(&vmx_p).map_err(|e| format!("Failed reading VMX: {e}"))?;
             let meta = parse_vmx(&content, vmx_raw);
             let first = meta.disks.first().ok_or_else(|| "No .vmdk disk found in .vmx".to_string())?;
-            let dp = if first.starts_with('/') { PathBuf::from(first) } else { vmx_p.parent().unwrap_or(&base).join(first) };
-            dp
+            if first.starts_with('/') { PathBuf::from(first) } else { vmx_p.parent().unwrap_or(&base).join(first) }
         };
         let canon = picked.canonicalize().map_err(|e| format!("VMDK not found: {e}"))?;
         if !canon.starts_with(&base) {
             return Err("Disk path escapes configured datastore_path".into());
         }
-        canon.to_string_lossy().to_string()
+        let txt = if Path::new(vmx_raw).exists() { fs::read_to_string(vmx_raw).ok() } else { None };
+        (canon.to_string_lossy().to_string(), txt)
     } else {
-        return Err("Remote ESXi streaming import requires mounting the datastore locally (NFS/SMB) or setting datastore_path with local .vmx/.vmdk access".into());
+        if src.username.is_empty() || src.password.is_empty() {
+            return Err("ESXi username and password are required for remote HTTPS streaming".into());
+        }
+        let (ds, rel_vmx) = parse_esxi_vm_path(vmx_raw)?;
+        let rel_dir = rel_vmx.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
+        let stage = PathBuf::from(format!("/var/tmp/cero-esxi-{}", random_hex(8)));
+        fs::create_dir_all(&stage).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o700));
+        }
+        temp_dir = Some(stage.clone());
+        let local_vmx = stage.join("guest.vmx");
+        if let Err(e) = esxi_folder_download(&src, &ds, &rel_vmx, &local_vmx).await {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("Failed streaming VMX from ESXi: {e}"));
+        }
+        let txt = fs::read_to_string(&local_vmx).map_err(|e| { let _ = fs::remove_dir_all(&stage); format!("Failed reading staged VMX: {e}") })?;
+        let parsed = parse_vmx(&txt, &rel_vmx);
+        let first_disk = req.disk_path.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| parsed.disks.first().cloned())
+            .ok_or_else(|| { let _ = fs::remove_dir_all(&stage); "No .vmdk disk found in remote .vmx".to_string() })?;
+        if first_disk.contains("..") || first_disk.contains('/') || first_disk.contains('\\') {
+            let _ = fs::remove_dir_all(&stage);
+            return Err("Remote VMDK filename must be relative within the VM folder".into());
+        }
+        let rel_vmdk = if rel_dir.is_empty() { first_disk.clone() } else { format!("{rel_dir}/{first_disk}") };
+        let local_vmdk = stage.join(&first_disk);
+        if let Err(e) = esxi_folder_download(&src, &ds, &rel_vmdk, &local_vmdk).await {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("Failed streaming VMDK descriptor from ESXi: {e}"));
+        }
+        // Descriptor VMDKs (<64 KiB text) reference a separate -flat.vmdk extent file.
+        if fs::metadata(&local_vmdk).map(|m| m.len() < 65536).unwrap_or(false) {
+            if let Ok(desc) = fs::read_to_string(&local_vmdk) {
+                if let Some(extent) = parse_vmdk_extent_file(&desc) {
+                    if extent != first_disk {
+                        let rel_ext = if rel_dir.is_empty() { extent.clone() } else { format!("{rel_dir}/{extent}") };
+                        let local_ext = stage.join(&extent);
+                        if let Err(e) = esxi_folder_download(&src, &ds, &rel_ext, &local_ext).await {
+                            let _ = fs::remove_dir_all(&stage);
+                            return Err(format!("Failed streaming VMDK extent '{extent}' from ESXi: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+        (local_vmdk.to_string_lossy().to_string(), Some(txt))
     };
-    let meta = if Path::new(vmx_raw).exists() {
-        fs::read_to_string(vmx_raw).ok().map(|c| parse_vmx(&c, vmx_raw))
-    } else {
-        None
-    };
+    let meta = vmx_text.as_deref().map(|c| parse_vmx(c, vmx_raw));
+    let (vmx_bios, vmx_tpm) = vmx_text.as_deref().map(parse_vmx_firmware_tpm).unwrap_or(("seabios", false));
     let existing = list_vms()?;
     let new_id = req.vmid.unwrap_or_else(|| next_vm_id(&existing));
     if let Some(owner) = guest_id_in_use(new_id) {
@@ -509,11 +660,11 @@ pub async fn import_esxi_vm(source_name: &str, req: ImportEsxiVmRequest) -> Resu
         net_mode: None,
         vlan: None,
         net0_rate_mbps: None,
-        bios: Some("seabios".into()),
+        bios: Some(vmx_bios.into()),
         display: None,
         machine: None,
         onboot: Some(false),
-        tpm2: None,
+        tpm2: if vmx_tpm { Some(true) } else { None },
         agent: None,
         disk_cache: None,
         iothread: None,
@@ -557,6 +708,9 @@ pub async fn import_esxi_vm(source_name: &str, req: ImportEsxiVmRequest) -> Resu
         }
         Ok(())
     }.await;
+    if let Some(ref td) = temp_dir {
+        let _ = fs::remove_dir_all(td);
+    }
     if let Err(e) = convert_res {
         let _ = delete_vm(new_id);
         return Err(e);
@@ -615,5 +769,24 @@ scsi0:1.fileName = "../escape.vmdk"
         assert!(validate_host("https://10.0.0.5").is_err());
         assert!(validate_host("--evil").is_err());
         assert!(validate_host("10.0.0.5").is_ok());
+    }
+
+    #[test]
+    fn parses_esxi_remote_paths_vmdk_extent_and_efi_tpm() {
+        assert_eq!(
+            parse_esxi_vm_path("[datastore1] Win 2022/Win2022.vmx").unwrap(),
+            ("datastore1".into(), "Win 2022/Win2022.vmx".into())
+        );
+        assert!(parse_esxi_vm_path("/local/path.vmx").is_err());
+        assert!(parse_esxi_vm_path("[ds] ../escape.vmx").is_err());
+        let url = esxi_folder_url("10.0.0.9", 443, "ds 1", "My VM/disk.vmdk").unwrap();
+        assert_eq!(url, "https://10.0.0.9:443/folder/My%20VM/disk.vmdk?dcPath=ha-datacenter&dsName=ds%201");
+        assert_eq!(
+            parse_vmdk_extent_file("# Extent description\nRW 41943040 VMFS \"app-flat.vmdk\"\n"),
+            Some("app-flat.vmdk".into())
+        );
+        assert_eq!(parse_vmdk_extent_file("RW 100 VMFS \"../evil.vmdk\""), None);
+        assert_eq!(parse_vmx_firmware_tpm("firmware = \"efi\"\nvtpm.present = \"TRUE\"\n"), ("ovmf", true));
+        assert_eq!(parse_vmx_firmware_tpm("numvcpus = \"2\"\n"), ("seabios", false));
     }
 }

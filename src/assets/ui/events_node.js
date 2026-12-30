@@ -4,6 +4,22 @@ import { renderContextNav } from "./tree.js";
 
 export async function handleNodeClick(e, ctx) {
   const { refreshAll, renderMain, renderAll, openTaskViewer, openCreateVmModal, openCreateCtModal, renderTplCatalog } = ctx;
+  const vfioBtn = e.target.closest("[data-pci-vfio]");
+  if (vfioBtn) {
+    const bdf = vfioBtn.dataset.pciVfio;
+    const bind = vfioBtn.dataset.pciBind === "1";
+    const ok = await uiConfirm(
+      bind ? "Bind PCI to VFIO" : "Unbind PCI from VFIO",
+      `${bind ? "Bind" : "Unbind"} ${bdf} ${bind ? "to" : "from"} vfio-pci? Binding detaches the host driver (do not bind the active boot disk or sole NIC).`
+    );
+    if (!ok) return true;
+    try {
+      const r = await api(`/node/pci/${encodeURIComponent(bdf)}/vfio`, "POST", { bind });
+      flash(r.message || `Updated VFIO state on ${bdf}.`);
+      await refreshAll();
+    } catch (err) { state.error = err.message; renderMain(); }
+    return true;
+  }
   const aptPre = e.target.closest("[data-apt-preset]");
     if (aptPre) {
       try {

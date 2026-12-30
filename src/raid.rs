@@ -698,6 +698,97 @@ pub fn init_gpt_disk(device: &str) -> Result<String, String> {
     Ok(format!("Initialized GPT partition table on {dev}"))
 }
 
+pub fn validate_luks_mapper(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    let ok = !t.is_empty()
+        && t.len() <= 48
+        && t.as_bytes()[0].is_ascii_alphanumeric()
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !ok {
+        return Err(format!("Invalid LUKS mapper name '{t}' (use [A-Za-z0-9][A-Za-z0-9_-]{{0,47}})"));
+    }
+    Ok(t.to_string())
+}
+
+pub fn validate_encryption_passphrase(pass: &str, min_len: usize) -> Result<(), String> {
+    if pass.contains('\0') || pass.contains('\n') || pass.contains('\r') {
+        return Err("Passphrase must not contain NUL or newline characters".into());
+    }
+    if pass.len() < min_len {
+        return Err(format!("Passphrase must be at least {min_len} characters"));
+    }
+    Ok(())
+}
+
+pub fn luks_status(mapper: &str) -> Result<String, String> {
+    let clean = validate_luks_mapper(mapper)?;
+    let out = Command::new("cryptsetup")
+        .args(["status", &clean])
+        .output()
+        .map_err(|e| format!("cryptsetup status failed: {e}"))?;
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if !err.is_empty() { err } else { format!("LUKS mapper '{clean}' is not active") });
+    }
+    Ok(txt)
+}
+
+pub fn luks_format(device: &str, passphrase: &str) -> Result<String, String> {
+    let dev = ensure_disk_safe_to_wipe(device)?;
+    validate_encryption_passphrase(passphrase, 8)?;
+    use std::io::Write;
+    let mut child = Command::new("cryptsetup")
+        .args(["luksFormat", "--type", "luks2", "--batch-mode", "--key-file", "-", &dev])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cryptsetup luksFormat failed: {e}"))?;
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(passphrase.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("cryptsetup wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Formatted {dev} with LUKS2 encryption"))
+}
+
+pub fn luks_open(device: &str, mapper: &str, passphrase: &str) -> Result<String, String> {
+    let dev = validate_dev_path(device)?;
+    let clean = validate_luks_mapper(mapper)?;
+    validate_encryption_passphrase(passphrase, 1)?;
+    use std::io::Write;
+    let mut child = Command::new("cryptsetup")
+        .args(["open", "--type", "luks", "--key-file", "-", &dev, &clean])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cryptsetup open failed: {e}"))?;
+    if let Some(mut sin) = child.stdin.take() {
+        sin.write_all(passphrase.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("cryptsetup wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Opened LUKS device {dev} at /dev/mapper/{clean}"))
+}
+
+pub fn luks_close(mapper: &str) -> Result<String, String> {
+    let clean = validate_luks_mapper(mapper)?;
+    let out = Command::new("cryptsetup")
+        .args(["close", &clean])
+        .output()
+        .map_err(|e| format!("cryptsetup close failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Closed LUKS mapper /dev/mapper/{clean}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +815,16 @@ mod tests {
         assert!(is_lsblk_output_safe_to_wipe("/dev/nvme0n1 disk\n/dev/nvme0n1p2 part  zfs_member\n").is_err());
         assert!(is_lsblk_output_safe_to_wipe("/dev/sdc disk  linux_raid_member\n").is_err());
         assert!(is_lsblk_output_safe_to_wipe("/dev/sdb1 part\n").is_err());
+    }
+
+    #[test]
+    fn validates_luks_mapper_and_passphrase_guards() {
+        assert_eq!(validate_luks_mapper("crypt_data-0").unwrap(), "crypt_data-0");
+        assert!(validate_luks_mapper("../bad").is_err());
+        assert!(validate_luks_mapper("-flag").is_err());
+        assert!(validate_luks_mapper("").is_err());
+        assert!(validate_encryption_passphrase("short", 8).is_err());
+        assert!(validate_encryption_passphrase("validpass\n", 8).is_err());
+        assert!(validate_encryption_passphrase("strong-pass-123", 8).is_ok());
     }
 }

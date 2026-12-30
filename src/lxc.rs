@@ -2165,14 +2165,13 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
             }
         }
     }
-    // Append device passthrough (e.g. /dev/dri for Intel/AMD iGPU Jellyfin/Plex)
+    // Append device passthrough (/dev/dri for iGPU, /dev/nvidia for NVIDIA GPU, or single /dev/* node).
     if let Some(dev) = req.add_device.as_deref().map(str::trim).filter(|s| s.starts_with("/dev/") && !s.contains('\n') && !s.contains("..")) {
-        let rel = dev.trim_start_matches('/');
-        if dev == "/dev/dri" {
-            lines.push("lxc.cgroup2.devices.allow = c 226:* rwm".into());
-            lines.push("lxc.mount.entry = /dev/dri dev/dri none bind,optional,create=dir".into());
-        } else {
-            lines.push(format!("lxc.mount.entry = {dev} {rel} none bind,optional,create=file"));
+        let proc_devices = fs::read_to_string("/proc/devices").unwrap_or_default();
+        for l in render_lxc_device_lines(dev, &proc_devices) {
+            if !lines.iter().any(|existing| existing.trim() == l.trim()) {
+                lines.push(l);
+            }
         }
     }
     if let Some(ref nic) = req.add_nic {
@@ -2481,6 +2480,7 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
     if let Some(rm_dev) = req.remove_device_idx {
         let mut cur_dev = 0usize;
         let mut removed_dri = false;
+        let mut removed_nvidia = false;
         lines.retain(|l| {
             if l.trim().starts_with("lxc.mount.entry") {
                 if let Some((_, val)) = l.split_once('=') {
@@ -2489,6 +2489,9 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
                         let keep = cur_dev != rm_dev;
                         if !keep && v.starts_with("/dev/dri") {
                             removed_dri = true;
+                        }
+                        if !keep && v.starts_with("/dev/nvidia") {
+                            removed_nvidia = true;
                         }
                         cur_dev += 1;
                         return keep;
@@ -2499,6 +2502,14 @@ pub fn update_container(name: &str, req: UpdateContainerRequest) -> Result<(), S
         });
         if removed_dri && !lines.iter().any(|l| l.contains("/dev/dri")) {
             lines.retain(|l| l.trim() != "lxc.cgroup2.devices.allow = c 226:* rwm");
+        }
+        if removed_nvidia && !lines.iter().any(|l| l.contains("/dev/nvidia")) {
+            let proc_devices = fs::read_to_string("/proc/devices").unwrap_or_default();
+            let mut drop_rules: Vec<String> = vec!["lxc.cgroup2.devices.allow = c 195:* rwm".into()];
+            for maj in parse_proc_device_majors(&proc_devices, &["nvidia-uvm", "nvidia-caps", "nvidia-modeset"]) {
+                drop_rules.push(format!("lxc.cgroup2.devices.allow = c {maj}:* rwm"));
+            }
+            lines.retain(|l| !drop_rules.iter().any(|r| l.trim() == r));
         }
     }
     if let Some(ref hs) = req.hookscript {
@@ -5348,6 +5359,81 @@ pub fn rollback_ct_snapshot(name: &str, snap_id: &str) -> Result<String, String>
     Ok(format!("Rolled back CT '{clean}' to snapshot '{sid}'"))
 }
 
+pub fn parse_proc_device_majors(proc_devices: &str, names: &[&str]) -> Vec<u32> {
+    let mut majors = Vec::new();
+    let mut in_char = false;
+    for line in proc_devices.lines() {
+        let t = line.trim();
+        if t.starts_with("Character devices:") {
+            in_char = true;
+            continue;
+        }
+        if t.starts_with("Block devices:") {
+            break;
+        }
+        if !in_char {
+            continue;
+        }
+        let mut parts = t.split_whitespace();
+        if let (Some(num_s), Some(name)) = (parts.next(), parts.next()) {
+            if names.contains(&name) {
+                if let Ok(maj) = num_s.parse::<u32>() {
+                    if !majors.contains(&maj) {
+                        majors.push(maj);
+                    }
+                }
+            }
+        }
+    }
+    majors
+}
+
+pub fn render_lxc_device_lines(dev: &str, proc_devices: &str) -> Vec<String> {
+    let d = dev.trim();
+    if d == "/dev/dri" {
+        return vec![
+            "lxc.cgroup2.devices.allow = c 226:* rwm".into(),
+            "lxc.mount.entry = /dev/dri dev/dri none bind,optional,create=dir".into(),
+        ];
+    }
+    if d == "/dev/nvidia" || d == "/dev/nvidia*" {
+        let mut out = vec!["lxc.cgroup2.devices.allow = c 195:* rwm".into()];
+        for maj in parse_proc_device_majors(proc_devices, &["nvidia-uvm", "nvidia-caps", "nvidia-modeset"]) {
+            if maj != 195 {
+                out.push(format!("lxc.cgroup2.devices.allow = c {maj}:* rwm"));
+            }
+        }
+        let mut gpu_nodes: Vec<String> = fs::read_dir("/dev")
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| n.starts_with("nvidia") && n[6..].chars().all(|c| c.is_ascii_digit()) && n.len() > 6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        gpu_nodes.sort();
+        if gpu_nodes.is_empty() {
+            gpu_nodes.push("nvidia0".into());
+        }
+        for n in gpu_nodes {
+            out.push(format!("lxc.mount.entry = /dev/{n} dev/{n} none bind,optional,create=file"));
+        }
+        for node in ["nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"] {
+            out.push(format!("lxc.mount.entry = /dev/{node} dev/{node} none bind,optional,create=file"));
+        }
+        out.push("lxc.mount.entry = /dev/nvidia-caps dev/nvidia-caps none bind,optional,create=dir".into());
+        return out;
+    }
+    let rel = d.trim_start_matches('/');
+    let mut out = Vec::new();
+    if rel.starts_with("dev/nvidia") {
+        out.push("lxc.cgroup2.devices.allow = c 195:* rwm".into());
+    }
+    out.push(format!("lxc.mount.entry = {d} {rel} none bind,optional,create=file"));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5593,5 +5679,21 @@ ubuntu;noble;amd64;cloud;20261201_07:42;/images/ubuntu/noble/amd64/cloud/2026120
         let stat = "anon 589467648\nfile 578408448\nshmem 27451392\nslab_reclaimable 55054600\n";
         assert_eq!(calc_cgroup2_mem_used(1_251_979_264, stat), 645_967_608);
         assert_eq!(calc_cgroup2_mem_used(100, "file 500\n"), 0);
+    }
+
+    #[test]
+    fn renders_lxc_dri_and_nvidia_passthrough_lines() {
+        let proc_devs = "Character devices:\n195 nvidia-frontend\n236 nvidia-uvm\n238 nvidia-caps\nBlock devices:\n8 sd\n";
+        let dri = render_lxc_device_lines("/dev/dri", proc_devs);
+        assert_eq!(dri.len(), 2);
+        let nv = render_lxc_device_lines("/dev/nvidia", proc_devs);
+        assert!(nv.contains(&"lxc.cgroup2.devices.allow = c 195:* rwm".to_string()));
+        assert!(nv.contains(&"lxc.cgroup2.devices.allow = c 236:* rwm".to_string()));
+        assert!(nv.contains(&"lxc.cgroup2.devices.allow = c 238:* rwm".to_string()));
+        assert!(nv.iter().any(|l| l.contains("/dev/nvidiactl dev/nvidiactl")));
+        assert!(nv.iter().any(|l| l.contains("/dev/nvidia-caps dev/nvidia-caps")));
+        let single = render_lxc_device_lines("/dev/nvidia0", proc_devs);
+        assert_eq!(single.len(), 2);
+        assert!(single[0].contains("c 195:* rwm"));
     }
 }
