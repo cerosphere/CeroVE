@@ -719,6 +719,44 @@ async fn handle_backup(args: &[String], as_json: bool) -> Result<(), String> {
             println!("Deleted backup '{archive}'");
             Ok(())
         }
+        Some("dedup") => {
+            let root = std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT);
+            match args.get(1).map(String::as_str).unwrap_or("list") {
+                "put" => {
+                    let sid = args.get(2).ok_or("Usage: cero backup dedup put <snap_id> <src_file>")?;
+                    let src = args.get(3).ok_or("Missing <src_file>")?;
+                    let m = cero_core::backup::dedup_put_file(root, sid, std::path::Path::new(src), cero_core::backup::DEDUP_CHUNK_SIZE)?;
+                    if as_json { println!("{}", serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?); }
+                    else { println!("Stored '{}' total={} new={} dedup={:.1}% chunks={}", m.id, m.total_bytes, m.unique_new_bytes, m.dedup_ratio_pct, m.chunks.len()); }
+                }
+                "restore" => {
+                    let sid = args.get(2).ok_or("Usage: cero backup dedup restore <snap_id> <dst_file>")?;
+                    let dst = args.get(3).ok_or("Missing <dst_file>")?;
+                    let bytes = cero_core::backup::dedup_restore_file(root, sid, std::path::Path::new(dst))?;
+                    if as_json { println!("{}", serde_json::json!({"ok": true, "bytes": bytes})); }
+                    else { println!("Restored '{}' ({bytes} bytes) -> {dst}", sid); }
+                }
+                "delete" => {
+                    let sid = args.get(2).ok_or("Usage: cero backup dedup delete <snap_id>")?;
+                    cero_core::backup::dedup_delete_manifest(root, sid)?;
+                    println!("Deleted dedup manifest '{sid}'");
+                }
+                "gc" => {
+                    let rep = cero_core::backup::dedup_gc(root)?;
+                    if as_json { println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?); }
+                    else { println!("GC manifests={} kept={} removed={} reclaimed={}B", rep.manifests, rep.kept_chunks, rep.removed_chunks, rep.reclaimed_bytes); }
+                }
+                _ => {
+                    let list = cero_core::backup::dedup_list_manifests(root);
+                    if as_json { println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?); }
+                    else if list.is_empty() { println!("No dedup snapshots"); }
+                    else {
+                        for m in list { println!("{} total={} new={} dedup={:.1}% chunks={}", m.id, m.total_bytes, m.unique_new_bytes, m.dedup_ratio_pct, m.chunks.len()); }
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => {
             let list = list_backups()?;
             if as_json {
@@ -1210,7 +1248,7 @@ fn print_help() {
          \x20 cero ct [list|create --name N ...|start|stop|reboot|enter|resize|clone|snapshot|migrate|backup|delete] ...\n\
          \x20 cero storage [list|disks|sync-mounts|orphans [--purge <uri>...]|luks <status|format|open|close>|zfs-encrypted [list|create|load-key|unload-key]|add <id> <kind> <target> [content]|delete <id>] [--json]\n\
          \x20 cero user [list|add <username> <role> <password|-> [comment]|delete <username>] [--json]\n\
-         \x20 cero backup [list|restore <archive>|delete <archive>] [--json]\n\
+         \x20 cero backup [list|restore <archive>|delete <archive>|dedup [list|put|restore|delete|gc]] [--json]\n\
          \x20 cero services [list|start|stop|restart <unit>] [--json]\n\
          \x20 cero waf [status|bans] [--json]\n\
          \x20 cero tasks [limit] [--json]\n\

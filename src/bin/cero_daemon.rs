@@ -835,6 +835,10 @@ async fn main() {
         .route("/api/v1/backups/remote-config", get(api_get_remote_backup).put(api_save_remote_backup))
         .route("/api/v1/backups/verify", post(api_verify_backup))
         .route("/api/v1/backups/prune", post(api_prune_backups))
+        .route("/api/v1/backups/dedup", get(api_list_dedup).post(api_put_dedup))
+        .route("/api/v1/backups/dedup/gc", post(api_gc_dedup))
+        .route("/api/v1/backups/dedup/{snap_id}", delete(api_del_dedup))
+        .route("/api/v1/backups/dedup/{snap_id}/restore", post(api_restore_dedup))
         .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
         .route("/api/v1/backups/s3-objects", get(api_s3_objects))
         .route("/api/v1/backups/s3-pull", post(api_s3_pull))
@@ -7272,6 +7276,104 @@ async fn api_verify_backup(
     state.tasks.record_instant("backup-verify", &req.name, &res.as_ref().map(|_| ()).map_err(|e| e.clone())).await;
     match res {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DedupPutRequest { snap_id: String, source_file: String }
+#[derive(Deserialize)]
+struct DedupRestoreRequest { dest_file: String }
+
+fn dedup_allowed_src(raw: &str) -> Result<std::path::PathBuf, String> {
+    let p = std::path::Path::new(raw.trim()).canonicalize().map_err(|e| format!("Invalid source_file: {e}"))?;
+    if !p.starts_with("/var/lib/cero-ve/backups") && !p.starts_with("/var/lib/cero-ve/images") {
+        return Err("source_file must reside under /var/lib/cero-ve/backups or /var/lib/cero-ve/images".into());
+    }
+    Ok(p)
+}
+
+fn dedup_allowed_dst(raw: &str) -> Result<std::path::PathBuf, String> {
+    let t = raw.trim();
+    if t.contains("..") || t.contains('\0') {
+        return Err("Invalid dest_file".into());
+    }
+    let p = std::path::PathBuf::from(t);
+    let parent = p.parent().ok_or("Missing dest_file parent")?.canonicalize().map_err(|e| format!("Invalid dest_file parent: {e}"))?;
+    if !parent.starts_with("/var/lib/cero-ve/backups") {
+        return Err("dest_file must reside under /var/lib/cero-ve/backups".into());
+    }
+    let fname = p.file_name().ok_or("Missing dest_file filename")?;
+    Ok(parent.join(fname))
+}
+
+async fn api_list_dedup(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    let list = cero_core::backup::dedup_list_manifests(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT));
+    Json(json!({ "data": list })).into_response()
+}
+
+async fn api_put_dedup(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DedupPutRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let src = match dedup_allowed_src(&req.source_file) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let sid = req.snap_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        cero_core::backup::dedup_put_file(
+            std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT),
+            &req.snap_id,
+            &src,
+            cero_core::backup::DEDUP_CHUNK_SIZE,
+        )
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "backup-dedup-put", &sid, res.is_ok(), "");
+    match res {
+        Ok(m) => (StatusCode::CREATED, Json(json!({ "data": m }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_restore_dedup(State(state): State<AppState>, headers: HeaderMap, Path(snap_id): Path<String>, Json(req): Json<DedupRestoreRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let dst = match dedup_allowed_dst(&req.dest_file) {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+    let sid = snap_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        cero_core::backup::dedup_restore_file(
+            std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT),
+            &snap_id,
+            &dst,
+        )
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "backup-dedup-restore", &sid, res.is_ok(), "");
+    match res {
+        Ok(bytes) => Json(json!({ "ok": true, "bytes": bytes })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_del_dedup(State(state): State<AppState>, headers: HeaderMap, Path(snap_id): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::backup::dedup_delete_manifest(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT), &snap_id);
+    record_audit(&info.username, "backup-dedup-delete", &snap_id, res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_gc_dedup(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = tokio::task::spawn_blocking(|| {
+        cero_core::backup::dedup_gc(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT))
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "backup-dedup-gc", "dedup-store", res.is_ok(), "");
+    match res {
+        Ok(rep) => Json(json!({ "data": rep })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }

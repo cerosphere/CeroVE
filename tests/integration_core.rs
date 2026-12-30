@@ -1,3 +1,4 @@
+use cero_core::backup::{dedup_delete_manifest, dedup_gc, dedup_put_file, dedup_restore_file};
 use cero_core::cluster::{
     cluster_ssh_kh_for, cluster_ssh_strict_for, peer_curl_tls_args, validate_tls_pin,
 };
@@ -177,4 +178,30 @@ fn sdn_evpn_l3vni_vrf_bfd_ebgp_renders() {
     assert!(cfg.contains("neighbor 10.0.0.2 bfd"));
     assert!(cfg.contains("neighbor 192.0.2.1 remote-as 65100"));
     assert!(cfg.contains("advertise ipv4 unicast"));
+}
+
+#[test]
+fn backup_chunked_dedup_and_gc_integration() {
+    let base = std::env::temp_dir().join(format!("cero-int-dedup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let f1 = base.join("v1.bin");
+    let f2 = base.join("v2.bin");
+    let a = vec![1u8; 65_536];
+    let mut b1 = a.clone(); b1.extend_from_slice(&vec![2u8; 65_536]);
+    let mut b2 = a; b2.extend_from_slice(&vec![3u8; 65_536]);
+    std::fs::write(&f1, &b1).unwrap();
+    std::fs::write(&f2, &b2).unwrap();
+    let store = base.join("store");
+    let _ = dedup_put_file(&store, "s1", &f1, 65_536).unwrap();
+    let m2 = dedup_put_file(&store, "s2", &f2, 65_536).unwrap();
+    assert_eq!(m2.dedup_ratio_pct, 50.0);
+    let out = base.join("out.bin");
+    assert_eq!(dedup_restore_file(&store, "s2", &out).unwrap(), 131_072);
+    assert_eq!(std::fs::read(&out).unwrap(), b2);
+    dedup_delete_manifest(&store, "s1").unwrap();
+    let gc = dedup_gc(&store).unwrap();
+    assert_eq!(gc.removed_chunks, 1);
+    assert_eq!(gc.kept_chunks, 2);
+    let _ = std::fs::remove_dir_all(&base);
 }
