@@ -347,12 +347,15 @@ export function getContextTabs() {
         children: [
           { key: "network", label: "Network" },
           { key: "certificates", label: "Certificates" },
+          { key: "options", label: "Options" },
+          { key: "accesslog", label: "Access Log" },
           { key: "syslog", label: "System Log" },
         ],
       },
       { key: "updates", label: "Updates" },
       { key: "firewall", label: "Firewall" },
       { key: "disks", label: "Disks" },
+      { key: "smb", label: "SMB / NAS" },
       { key: "pci", label: "PCIe / GPU" },
       { key: "ceph", label: "Ceph" },
       { key: "replication", label: "Replication" },
@@ -367,6 +370,7 @@ export function getContextTabs() {
       ["options", "Options"],
       ["tasks", "Task History"],
       ["snapshots", "Snapshots"],
+      ["replication", "Replication"],
       ["backup", "Backup"],
       ["firewall", "Firewall"],
     ]);
@@ -379,6 +383,7 @@ export function getContextTabs() {
       ["options", "Options"],
       ["tasks", "Task History"],
       ["snapshots", "Snapshots"],
+      ["replication", "Replication"],
       ["backup", "Backup"],
       ["firewall", "Firewall"],
     ]);

@@ -112,6 +112,8 @@ async fn main() -> ExitCode {
         "ha" => handle_ha(&args[1..], as_json),
         "node" => handle_node(&args[1..], as_json),
         "network" => handle_network(&args[1..], as_json),
+        "replication" => handle_replication(&args[1..], as_json).await,
+        "smb" => handle_smb(&args[1..], as_json),
         "stonith" => {
             match args.get(1).map(String::as_str).unwrap_or("list") {
                 "fence" => match args.get(2) {
@@ -1000,6 +1002,70 @@ fn handle_network(args: &[String], as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn handle_replication(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "add" => {
+            let dataset = args.get(1).ok_or("Usage: cero replication add <dataset> <target_host> <target_dataset> [interval_mins]")?;
+            let target_host = args.get(2).ok_or("Missing <target_host>")?;
+            let target_dataset = args.get(3).ok_or("Missing <target_dataset>")?;
+            let interval_mins: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(15);
+            let job = cero_core::sdn::add_replication_job(cero_core::sdn::AddReplicationRequest {
+                dataset: dataset.clone(),
+                target_host: target_host.clone(),
+                target_dataset: target_dataset.clone(),
+                interval_mins,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&job).unwrap_or_else(|_| "{}".into()));
+            } else {
+                println!("Added replication job #{} ({} -> {}:{})", job.id, job.dataset, job.target_host, job.target_dataset);
+            }
+        }
+        "delete" => {
+            let id: u64 = args.get(1).and_then(|s| s.parse().ok()).ok_or("Usage: cero replication delete <id>")?;
+            cero_core::sdn::delete_replication_job(id)?;
+            println!("Deleted replication job #{id}");
+        }
+        "run" => {
+            cero_core::sdn::run_due_replications().await;
+            println!("Triggered due replication jobs");
+        }
+        _ => {
+            let jobs = cero_core::sdn::list_replication_jobs();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&jobs).unwrap_or_else(|_| "[]".into()));
+            } else if jobs.is_empty() {
+                println!("No replication jobs configured");
+            } else {
+                for j in jobs {
+                    println!("#{} {} -> {}:{} ({}m) {}", j.id, j.dataset, j.target_host, j.target_dataset, j.interval_mins, j.last_status);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_smb(args: &[String], as_json: bool) -> Result<(), String> {
+    let st = cero_core::smb::smb_status();
+    if args.first().map(String::as_str) == Some("shares") {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&st.shares).unwrap_or_else(|_| "[]".into()));
+        } else if st.shares.is_empty() {
+            println!("No SMB shares configured");
+        } else {
+            for s in st.shares {
+                println!("{} {} guest={} ro={} legacy_root={} users={}", s.name, s.path, s.guest_ok, s.read_only, s.legacy_force_root, s.valid_users);
+            }
+        }
+    } else if as_json {
+        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_else(|_| "{}".into()));
+    } else {
+        println!("SMB installed={} active={} shares={} users={}", st.installed, st.active, st.shares.len(), st.users.len());
+    }
+    Ok(())
+}
+
 fn handle_tasks(args: &[String], as_json: bool) -> Result<(), String> {
     let limit: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(20).min(200);
     let raw = std::fs::read_to_string("/var/log/cero-ve/tasks/index.json").unwrap_or_else(|_| "[]".into());
@@ -1071,6 +1137,8 @@ fn print_help() {
          \x20 cero cluster [status|apply-synced] [--json]\n\
          \x20 cero node [info|disks|updates|repos] [--json]\n\
          \x20 cero network [list|diff|apply|revert] [--json]\n\
+         \x20 cero replication [list|add <dataset> <target_host> <target_dataset> [interval_mins]|delete <id>|run] [--json]\n\
+         \x20 cero smb [status|shares] [--json]\n\
          \x20 cero ha [status|enable <vm|ct> <id> [group]|disable <id>|groups|affinity] [--json]\n\
          \x20 cero stonith [list|fence <node> <status|reset|off>] [--json]\n\
          \x20 cero qdevice [status] [--json]\n\

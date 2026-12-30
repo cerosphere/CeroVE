@@ -399,6 +399,9 @@ function collectLazyFetches(sc, tb) {
         tasks: "/api/v1/tasks",
         syslog: "/api/v1/node/syslog",
         certificates: "/api/v1/node/certificates",
+        options: "/api/v1/node/system-info",
+        accesslog: "/api/v1/audit",
+        smb: "/api/v1/smb",
         ceph: "/api/v1/ceph/status",
         firewall: "/api/v1/firewall",
         replication: "/api/v1/replication",
@@ -410,7 +413,7 @@ function collectLazyFetches(sc, tb) {
         lazy.push(api("/cluster/proxy", "POST", { node: state.scopeId, method: "GET", path: peerMap[tb] })
           .then((r) => {
             if (tb === "updates") state.peerDetail = r;
-            else if (tb === "certificates" || tb === "ceph") state.peerDetail = r.data !== undefined ? r.data : r;
+            else if (tb === "certificates" || tb === "ceph" || tb === "options" || tb === "smb") state.peerDetail = r.data !== undefined ? r.data : r;
             else state.peerDetail = r.data || [];
             state.peerDetailStatus = "ready";
           }).catch((err) => { state.peerDetail = null; state.peerDetailStatus = "error"; state.peerDetailError = err?.message || "Peer request failed"; }));
@@ -442,7 +445,7 @@ function collectLazyFetches(sc, tb) {
           }).catch((err) => { state.peerDetail = null; state.peerDetailStatus = "error"; state.peerDetailError = err?.message || "Peer storage proxy failed"; }));
       }
     }
-    if ((sc === "peervm" || sc === "peerct") && (tb === "snapshots" || tb === "backup" || tb === "tasks" || tb === "firewall")) {
+    if ((sc === "peervm" || sc === "peerct") && (tb === "snapshots" || tb === "backup" || tb === "tasks" || tb === "firewall" || tb === "replication")) {
       const [pNode, pId] = String(state.scopeId).split("::");
       const rPath = tb === "backup"
         ? "/api/v1/backups"
@@ -450,7 +453,9 @@ function collectLazyFetches(sc, tb) {
           ? "/api/v1/tasks"
           : tb === "firewall"
             ? "/api/v1/firewall"
-            : (sc === "peervm" ? `/api/v1/vms/${pId}/snapshots` : `/api/v1/containers/${encodeURIComponent(pId)}/snapshots`);
+            : tb === "replication"
+              ? "/api/v1/replication"
+              : (sc === "peervm" ? `/api/v1/vms/${pId}/snapshots` : `/api/v1/containers/${encodeURIComponent(pId)}/snapshots`);
       state.peerDetailStatus = "loading";
       state.peerDetailError = "";
       lazy.push(api("/cluster/proxy", "POST", { node: pNode, method: "GET", path: rPath })

@@ -346,6 +346,31 @@ export function renderVmView(t, host, toolbar) {
           <div class="table-wrap"><table><thead><tr><th>On</th><th>Order</th><th>#</th><th>Dir</th><th>Action</th><th>Source / Port</th><th>Dest / Alias / IPSet</th><th>Macro / Group / Proto</th><th>Dest Port</th><th>Log</th><th>Comment</th><th>Actions</th></tr></thead>
           <tbody>${renderFwRuleRows(vmRules, "No VM-specific firewall rules yet.")}</tbody></table></div></section>`;
       } else if (state.tab === "snapshots") {
+        // Build parent-child DAG rows (cycle-safe) from SnapshotInfo.parent.
+        const snaps = state.snapshots || [];
+        const byTag = new Set(snaps.map((s) => s.tag));
+        const children = new Map();
+        const roots = [];
+        for (const s of snaps) {
+          const p = (s.parent && s.parent !== s.tag && byTag.has(s.parent)) ? s.parent : "";
+          if (!p) roots.push(s);
+          else {
+            if (!children.has(p)) children.set(p, []);
+            children.get(p).push(s);
+          }
+        }
+        const treeRows = [];
+        const seen = new Set();
+        const walk = (node, depth, isLast) => {
+          if (seen.has(node.tag)) return;
+          seen.add(node.tag);
+          treeRows.push({ s: node, depth, isLast });
+          const kids = children.get(node.tag) || [];
+          kids.forEach((k, i) => walk(k, depth + 1, i === kids.length - 1));
+        };
+        roots.forEach((r, i) => walk(r, 0, i === roots.length - 1));
+        snaps.forEach((s) => { if (!seen.has(s.tag)) walk(s, 0, true); });
+        const nowDepth = treeRows.length ? treeRows[treeRows.length - 1].depth + 1 : 0;
         html = `<section class="panel"><div class="panel-head"><h2>Snapshot Hierarchy Tree</h2>
           <form id="snap-form" class="action-row">
             <input name="name" required placeholder="Snapshot name" style="min-height:30px;padding:0 8px;width:auto;" />
@@ -353,10 +378,10 @@ export function renderVmView(t, host, toolbar) {
             <label class="check-row"><input type="checkbox" name="include_ram" value="1" checked /> Include RAM</label>
             <button type="submit" class="btn-primary btn-sm">Take Snapshot</button>
           </form></div>
-          <div class="table-wrap"><table><thead><tr><th>Snapshot Tree</th><th>RAM</th><th>Date</th><th>Description</th><th>Actions</th></tr></thead>
+          <div class="table-wrap"><table><thead><tr><th>Snapshot Tree</th><th>Parent</th><th>RAM</th><th>Date</th><th>Description</th><th>Actions</th></tr></thead>
           <tbody>
-            ${state.snapshots.map((s, idx) => `<tr><td style="padding-left:${12 + idx * 18}px;">${idx > 0 ? "|- " : ""}<strong>${esc(s.tag)}</strong></td><td>${s.include_ram ? "Yes" : "Disk only"}</td><td>${esc(s.date)}</td><td>${esc(s.description || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-snap-rb="${esc(s.tag)}">Rollback</button><button type="button" class="btn-danger btn-xs" data-snap-del="${esc(s.tag)}">Remove</button></div></td></tr>`).join("")}
-            <tr><td style="padding-left:${12 + state.snapshots.length * 18}px;">${state.snapshots.length ? "|- " : ""}<span class="status-tag status-running">NOW (You are here!)</span></td><td>-</td><td>current</td><td>Running/current state</td><td>-</td></tr>
+            ${treeRows.map(({ s, depth, isLast }) => `<tr><td style="padding-left:${12 + depth * 18}px;">${depth > 0 ? `<span class="muted">${isLast ? "└─ " : "├─ "}</span>` : ""}<strong>${esc(s.tag)}</strong></td><td><code>${esc(s.parent || "-")}</code></td><td>${s.include_ram ? "Yes" : "Disk only"}</td><td>${esc(s.date)}</td><td>${esc(s.description || "-")}</td><td><div class="action-row"><button type="button" class="btn-secondary btn-xs" data-snap-rb="${esc(s.tag)}">Rollback</button><button type="button" class="btn-danger btn-xs" data-snap-del="${esc(s.tag)}">Remove</button></div></td></tr>`).join("")}
+            <tr><td style="padding-left:${12 + nowDepth * 18}px;">${treeRows.length ? `<span class="muted">└─ </span>` : ""}<span class="status-tag status-running">NOW (You are here!)</span></td><td><code>${esc(treeRows.length ? treeRows[treeRows.length - 1].s.tag : "-")}</code></td><td>-</td><td>current</td><td>Running/current state</td><td>-</td></tr>
           </tbody></table></div></section>`;
       } else if (state.tab === "replication") {
         const guestReps = (state.replications || []).filter((r) => String(r.dataset || "").includes(String(vm.id)));
