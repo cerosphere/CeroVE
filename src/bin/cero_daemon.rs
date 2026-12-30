@@ -7538,7 +7538,7 @@ async fn api_cluster_proxy_upload(
     }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    while let Ok(Some(field)) = multipart.next_field().await {
+    if let Ok(Some(field)) = multipart.next_field().await {
         let fname = field.file_name().unwrap_or("upload.bin").to_string();
         let Ok(bytes) = field.bytes().await else {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Failed reading uploaded file bytes" }))).into_response();
