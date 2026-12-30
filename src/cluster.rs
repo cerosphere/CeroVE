@@ -415,11 +415,15 @@ fn now_secs() -> u64 {
 
 pub fn load_cluster() -> Option<ClusterState> {
     let raw = fs::read_to_string(cluster_path()).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut state: ClusterState = serde_json::from_str(&raw).ok()?;
+    state.join_token = crate::auth::unseal_secret_or_empty(&state.join_token, "cluster.join_token");
+    Some(state)
 }
 
 fn save_cluster(state: &ClusterState) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    let mut disk = state.clone();
+    disk.join_token = crate::auth::seal_secret(&disk.join_token)?;
+    let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
     crate::auth::write_secret_file(&cluster_path(), &json)
 }
 

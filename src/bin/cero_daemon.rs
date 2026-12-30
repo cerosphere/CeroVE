@@ -149,7 +149,7 @@ use cero_core::system::{
 };
 use cero_core::tasks::TaskStore;
 use cero_core::telemetry::{
-    collect_telemetry, load_history_range, read_guest_rrd, NodeTelemetry, TELEMETRY_CACHE_PATH,
+    collect_telemetry, load_history_range, read_guest_rrd_range, NodeTelemetry, TELEMETRY_CACHE_PATH,
 };
 
 #[derive(Clone)]
@@ -6196,15 +6196,16 @@ async fn api_save_dc_options(
     }
 }
 
-async fn api_vm_rrd(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>) -> impl IntoResponse {
+async fn api_vm_rrd(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<u32>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     if !can_access_object(&info, &format!("/vms/{id}"), false) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /vms/{id}") }))).into_response();
     }
-    Json(json!({ "data": read_guest_rrd(&format!("vm:{id}")) })).into_response()
+    let range = q.range.as_deref().unwrap_or("hour");
+    Json(json!({ "data": read_guest_rrd_range(&format!("vm:{id}"), range) })).into_response()
 }
 
-async fn api_ct_rrd(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
+async fn api_ct_rrd(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>, Query(q): Query<HistoryQuery>) -> impl IntoResponse {
     let info = match require_auth(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
     let clean = match sanitize_tag(&name) {
         Ok(c) => c,
@@ -6213,7 +6214,8 @@ async fn api_ct_rrd(State(state): State<AppState>, headers: HeaderMap, Path(name
     if !can_access_object(&info, &format!("/cts/{clean}"), false) {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": format!("ACL denied for /cts/{clean}") }))).into_response();
     }
-    Json(json!({ "data": read_guest_rrd(&format!("ct:{clean}")) })).into_response()
+    let range = q.range.as_deref().unwrap_or("hour");
+    Json(json!({ "data": read_guest_rrd_range(&format!("ct:{clean}"), range) })).into_response()
 }
 
 async fn api_download_backup_file(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<BackupFileQuery>, Path(name): Path<String>) -> impl IntoResponse {

@@ -108,7 +108,9 @@ export function renderVmView(t, host, toolbar) {
           </section>
           ${renderNotesPanel()}
         </div>
-        <section class="panel"><div class="panel-head"><h2>Performance Graphs</h2><span class="helper-text" style="margin:0;">Real-time per-VM telemetry (/proc/${vm.pid || "-"} &amp; tap${vm.id}i*)</span></div>
+        <section class="panel"><div class="panel-head"><h2>Performance Graphs (${esc((state.guestHistRange || "hour").toUpperCase())})</h2>
+            <div class="action-row">${[["hour","Hour"],["day","Day"],["week","Week"],["month","Month"],["year","Year"]].map(([k,lbl]) => `<button type="button" class="${(state.guestHistRange || "hour") === k ? "btn-primary" : "btn-secondary"} btn-xs" data-guest-hist-range="${k}">${lbl}</button>`).join("")}</div>
+          </div>
           <div class="spec-grid">
             ${renderSvgChart("CPU usage (%)", vh.cpu.length > 1 ? vh.cpu : [cpuPct, cpuPct], 100, "#0193F8", "%")}
             ${renderSvgChart("Memory usage (%)", vh.mem.length > 1 ? vh.mem : [memPct, memPct], 100, "#304FF9", "%")}

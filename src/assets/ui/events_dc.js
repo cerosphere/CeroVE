@@ -470,7 +470,7 @@ export async function handleDcClick(e, ctx) {
     if (e.target.id === "s3-list-btn") {
       state.s3Loading = true; renderMain();
       try {
-        const r = await api("/backups/s3-objects");
+        const r = await api("/backups/remote-objects");
         state.s3Objects = r.data || { installed: false, configured: false, objects: [] };
       } catch (err) { state.error = err.message; }
       state.s3Loading = false; renderMain();
@@ -485,7 +485,7 @@ export async function handleDcClick(e, ctx) {
       try {
         const r = await api("/backups/s3-prune", "POST", { keep_last: keepLast });
         flash(`S3 prune done: deleted ${(r.deleted || []).length}, kept ${(r.kept || []).length}.`);
-        const lr = await api("/backups/s3-objects");
+        const lr = await api("/backups/remote-objects");
         state.s3Objects = lr.data || state.s3Objects;
       } catch (err) { state.error = err.message; }
       state.s3Loading = false; renderMain();
@@ -495,7 +495,7 @@ export async function handleDcClick(e, ctx) {
     if (s3Pull) {
       const name = s3Pull.dataset.s3Pull;
       try {
-        const r = await api("/backups/s3-pull", "POST", { name });
+        const r = await api("/backups/remote-pull", "POST", { name });
         flash(r.message || `Pulled ${name} to local backup storage.`);
         await refreshAll();
       } catch (err) { state.error = err.message; renderMain(); }
@@ -504,11 +504,11 @@ export async function handleDcClick(e, ctx) {
     const s3Del = e.target.closest("[data-s3-del]");
     if (s3Del) {
       const name = s3Del.dataset.s3Del;
-      if (!(await uiConfirm("Delete S3 Object", `Delete '${name}' from S3 bucket?`))) return true;
+      if (!(await uiConfirm("Delete Remote Object", `Delete '${name}' from remote backup target?`))) return true;
       try {
-        const r = await api(`/backups/s3-objects/${encodeURIComponent(name)}`, "DELETE");
+        const r = await api(`/backups/remote-objects/${encodeURIComponent(name)}`, "DELETE");
         flash(r.message || `Deleted ${name}.`);
-        const lr = await api("/backups/s3-objects");
+        const lr = await api("/backups/remote-objects");
         state.s3Objects = lr.data || state.s3Objects;
         renderMain();
       } catch (err) { state.error = err.message; renderMain(); }

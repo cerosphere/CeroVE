@@ -117,6 +117,7 @@ export const state = {
   editingNet: null,
   editingPool: null,
   historyRange: "hour",
+  guestHistRange: "hour",
   lxcTemplates: [],
   localTemplates: [],
   tplSearch: "",
@@ -1312,6 +1313,8 @@ const I18N_ID = {
   "Top Target URIs": "URI Target Teratas",
   "Action": "Aksi",
   "S3 Object Browser & Prune": "Browser Objek S3 & Prune",
+  "Remote Backup Browser": "Browser Backup Remote",
+  "Load Objects": "Muat Objek",
   "Keep last": "Simpan terakhir",
   "Prune S3": "Prune S3",
   "Load S3 Objects": "Muat Objek S3",
@@ -1604,8 +1607,16 @@ export const FW_MACROS = [
   ["SMTP", "SMTP (25,465,587)"],
 ];
 
-export function hydrateGuestRrd(targetHist, rows, cores) {
-  if (!Array.isArray(rows) || rows.length < 2 || targetHist.cpu.length >= 4) return;
+export function hydrateGuestRrd(targetHist, rows, cores, force = false) {
+  if (!Array.isArray(rows) || (!force && (rows.length < 2 || targetHist.cpu.length >= 4))) return;
+  if (rows.length < 2) {
+    targetHist.cpu = [];
+    targetHist.mem = [];
+    targetHist.net = [];
+    targetHist.io = [];
+    targetHist.cpuPct = 0;
+    return;
+  }
   const cpu = [], mem = [], net = [], io = [];
   const c = Math.max(1, cores || 1);
   for (let i = 1; i < rows.length; i += 1) {
@@ -1619,10 +1630,11 @@ export function hydrateGuestRrd(targetHist, rows, cores) {
     net.push(Number(((dNet / dt) / 1024).toFixed(1)));
     io.push(Number(((dIo / dt) / 1024).toFixed(1)));
   }
-  targetHist.cpu = cpu.slice(-40);
-  targetHist.mem = mem.slice(-40);
-  targetHist.net = net.slice(-40);
-  targetHist.io = io.slice(-40);
+  const cap = force ? 120 : 40;
+  targetHist.cpu = cpu.slice(-cap);
+  targetHist.mem = mem.slice(-cap);
+  targetHist.net = net.slice(-cap);
+  targetHist.io = io.slice(-cap);
   targetHist.cpuPct = targetHist.cpu[targetHist.cpu.length - 1] || 0;
 }
 
