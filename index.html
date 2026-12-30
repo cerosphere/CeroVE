@@ -3,7 +3,8 @@
 <title>Cero VE Official APT Repository</title>
 <body style="font-family:monospace;padding:32px;background:#090d16;color:#f5f7fa;">
   <h1>Cero VE Native APT Repository (Debian 13 Trixie)</h1>
-  <p>Signature status: <strong>unsigned (configure APT_GPG_PRIVATE_KEY secret)</strong></p>
-  <pre>echo "deb [trusted=yes] https://cerosphere.github.io/CeroVE/apt ./" | sudo tee /etc/apt/sources.list.d/cero-ve.list
+  <p>Signature status: <strong>GPG-signed</strong></p>
+  <pre>curl -fsSL https://cerosphere.github.io/CeroVE/apt/cero-ve.gpg | sudo tee /usr/share/keyrings/cero-ve.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/cero-ve.gpg] https://cerosphere.github.io/CeroVE/apt ./" | sudo tee /etc/apt/sources.list.d/cero-ve.list
 sudo apt-get update &amp;&amp; sudo apt-get upgrade -y</pre>
 </body>
