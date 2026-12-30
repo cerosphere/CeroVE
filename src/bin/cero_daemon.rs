@@ -637,6 +637,7 @@ async fn main() {
         .route("/api/v1/ceph/status", get(api_ceph_status))
         .route("/api/v1/ceph/diagnostics", get(api_ceph_diagnostics))
         .route("/api/v1/ceph/rgw", get(api_ceph_rgw))
+        .route("/api/v1/ceph/mirror/{pool}", get(api_ceph_mirror_status).post(api_ceph_mirror_set))
         .route("/api/v1/ceph/scrub", post(api_ceph_scrub))
         .route("/api/v1/node/sriov", get(api_list_sriov).post(api_set_sriov))
         .route("/api/v1/ceph/install", post(api_ceph_install))
@@ -7124,6 +7125,29 @@ struct CephScrubRequest {
 async fn api_ceph_rgw(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": ceph_rgw_status() })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CephMirrorRequest { mode: String }
+
+async fn api_ceph_mirror_status(State(state): State<AppState>, headers: HeaderMap, Path(pool): Path<String>) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    match tokio::task::spawn_blocking(move || cero_core::enterprise::ceph_rbd_mirror_status(&pool)).await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(data) => Json(json!({ "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_ceph_mirror_set(State(state): State<AppState>, headers: HeaderMap, Path(pool): Path<String>, Json(req): Json<CephMirrorRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let p_audit = pool.clone();
+    let m_audit = req.mode.clone();
+    let res = tokio::task::spawn_blocking(move || cero_core::enterprise::ceph_rbd_mirror_enable(&pool, &req.mode)).await.unwrap_or_else(|e| Err(e.to_string()));
+    record_audit(&info.username, "ceph-mirror", &format!("{p_audit}:{m_audit}"), res.is_ok(), res.as_deref().unwrap_or("failed"));
+    match res {
+        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
 }
 
 async fn api_ceph_scrub(

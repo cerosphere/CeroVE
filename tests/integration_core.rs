@@ -1,6 +1,8 @@
 use cero_core::cluster::{
     cluster_ssh_kh_for, cluster_ssh_strict_for, peer_curl_tls_args, validate_tls_pin,
 };
+use cero_core::enterprise::validate_rbd_mirror_pool_mode;
+use cero_core::esxi::{esxi_folder_url, parse_esxi_vm_path, parse_vmdk_extent_file, parse_vmx_firmware_tpm};
 use cero_core::kvm::{parse_sysfs_iommu_group, qemu_mem_arg, validate_vfio_bind};
 use cero_core::lxc::{parse_proc_device_majors, render_lxc_device_lines};
 use cero_core::raid::{validate_encryption_passphrase, validate_luks_mapper};
@@ -135,4 +137,16 @@ fn storage_encryption_validators_and_parser() {
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].name, "labpool/sec");
     assert_eq!(parsed[0].encryption, "aes-256-gcm");
+}
+
+#[test]
+fn esxi_streaming_and_rbd_mirror_validators() {
+    let (ds, rel) = parse_esxi_vm_path("[ds1] App VM/app.vmx").unwrap();
+    assert_eq!(ds, "ds1");
+    assert_eq!(rel, "App VM/app.vmx");
+    assert!(esxi_folder_url("10.0.0.5", 443, &ds, &rel).unwrap().contains("App%20VM/app.vmx"));
+    assert_eq!(parse_vmdk_extent_file("RW 2048 VMFS \"app-flat.vmdk\""), Some("app-flat.vmdk".into()));
+    assert_eq!(parse_vmx_firmware_tpm("firmware = \"efi\"\nvtpm.present = \"true\""), ("ovmf", true));
+    assert_eq!(validate_rbd_mirror_pool_mode("image").unwrap(), "image");
+    assert!(validate_rbd_mirror_pool_mode("bogus").is_err());
 }

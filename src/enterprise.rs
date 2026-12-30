@@ -1009,6 +1009,42 @@ pub fn ceph_rgw_status() -> serde_json::Value {
     })
 }
 
+pub fn validate_rbd_mirror_pool_mode(mode: &str) -> Result<&'static str, String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "disabled" => Ok("disabled"),
+        "image" => Ok("image"),
+        "pool" => Ok("pool"),
+        other => Err(format!("Unsupported RBD mirror mode '{other}' (use disabled, image, or pool)")),
+    }
+}
+
+pub fn ceph_rbd_mirror_status(pool: &str) -> Result<serde_json::Value, String> {
+    let clean = crate::kvm::sanitize_tag(pool)?;
+    let out = Command::new("timeout")
+        .args(["-k", "2", "10", "rbd", "mirror", "pool", "status", &clean, "--format", "json"])
+        .output()
+        .map_err(|e| format!("rbd mirror pool status failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid rbd mirror JSON: {e}"))
+}
+
+pub fn ceph_rbd_mirror_enable(pool: &str, mode: &str) -> Result<String, String> {
+    let clean = crate::kvm::sanitize_tag(pool)?;
+    let m = validate_rbd_mirror_pool_mode(mode)?;
+    let out = if m == "disabled" {
+        Command::new("timeout").args(["-k", "2", "15", "rbd", "mirror", "pool", "disable", &clean]).output()
+    } else {
+        Command::new("timeout").args(["-k", "2", "15", "rbd", "mirror", "pool", "enable", &clean, m]).output()
+    }
+    .map_err(|e| format!("rbd mirror command failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("Set RBD mirror mode on pool '{clean}' to '{m}'"))
+}
+
 // --- External Auth Realms (LDAP / AD / OIDC) ---
 
 pub fn list_realms() -> Vec<AuthRealm> {
