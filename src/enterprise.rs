@@ -22,6 +22,8 @@ pub struct AuthRealm {
     pub tls_verify: bool,
     #[serde(default)]
     pub ca_cert_path: String,
+    #[serde(default)]
+    pub group_role_map: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -34,6 +36,7 @@ pub struct AddRealmRequest {
     pub default_role: Option<String>,
     pub tls_verify: Option<bool>,
     pub ca_cert_path: Option<String>,
+    pub group_role_map: Option<std::collections::BTreeMap<String, String>>,
 }
 
 fn default_acme_challenge() -> String {
@@ -1088,6 +1091,7 @@ pub fn add_realm(req: AddRealmRequest) -> Result<AuthRealm, String> {
         default_role: req.default_role.unwrap_or_else(|| "PVEAuditor".into()),
         tls_verify: req.tls_verify.unwrap_or(true),
         ca_cert_path,
+        group_role_map: req.group_role_map.unwrap_or_default(),
     };
     list.push(item.clone());
     save_realms(&list)?;

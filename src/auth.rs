@@ -27,10 +27,39 @@ const AUDIT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const AUDIT_KEEP_FILES: usize = 5;
 const SIEM_CONFIG_FILE: &str = "/etc/cero-ve/siem.conf";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_session_ttl() -> u64 {
+    43200
+}
+
+fn default_max_login_failures() -> u32 {
+    10
+}
+
+fn default_lockout_secs() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityPolicy {
     #[serde(default)]
     pub enforce_2fa: bool,
+    #[serde(default = "default_session_ttl")]
+    pub session_ttl_secs: u64,
+    #[serde(default = "default_max_login_failures")]
+    pub max_login_failures: u32,
+    #[serde(default = "default_lockout_secs")]
+    pub lockout_secs: u64,
+}
+
+impl Default for SecurityPolicy {
+    fn default() -> Self {
+        Self {
+            enforce_2fa: false,
+            session_ttl_secs: default_session_ttl(),
+            max_login_failures: default_max_login_failures(),
+            lockout_secs: default_lockout_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +79,12 @@ pub fn get_security_policy() -> SecurityPolicy {
         .unwrap_or_default()
 }
 
-pub fn save_security_policy(p: SecurityPolicy) -> Result<SecurityPolicy, String> {
+pub fn save_security_policy(mut p: SecurityPolicy) -> Result<SecurityPolicy, String> {
+    p.session_ttl_secs = p.session_ttl_secs.clamp(300, 604800);
+    if p.max_login_failures > 0 {
+        p.max_login_failures = p.max_login_failures.clamp(1, 100);
+    }
+    p.lockout_secs = p.lockout_secs.clamp(15, 3600);
     let _ = fs::create_dir_all("/etc/cero-ve");
     fs::write(SECURITY_FILE, serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -365,10 +399,84 @@ fn parse_hex_32(raw: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+pub fn master_key_cred_path(path: &Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}.cred", path.display()))
+}
+
+pub fn master_key_seal_status() -> serde_json::Value {
+    let plain = Path::new(MASTER_KEY_FILE).is_file();
+    let cred = master_key_cred_path(Path::new(MASTER_KEY_FILE)).is_file();
+    let tpm = Path::new("/dev/tpmrm0").exists();
+    let has_tool = std::process::Command::new("which")
+        .arg("systemd-creds")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    serde_json::json!({
+        "plain_key_exists": plain,
+        "sealed_cred_exists": cred,
+        "tpm_available": tpm,
+        "systemd_creds_available": has_tool,
+    })
+}
+
+pub fn seal_master_key_with_systemd_creds(remove_plain: bool) -> Result<serde_json::Value, String> {
+    let plain = Path::new(MASTER_KEY_FILE);
+    let cred = master_key_cred_path(plain);
+    if !plain.is_file() {
+        return Err("Master key file does not exist".into());
+    }
+    let tmp = std::path::PathBuf::from(format!("{}.tmp", cred.display()));
+    let out = std::process::Command::new("systemd-creds")
+        .args([
+            "encrypt",
+            "--name=cero-master-key",
+            &plain.to_string_lossy(),
+            &tmp.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("systemd-creds not available: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("systemd-creds encrypt failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    // Verify round-trip decrypt before replacing cred or removing plaintext key.
+    let chk = std::process::Command::new("systemd-creds")
+        .args(["decrypt", "--name=cero-master-key", &tmp.to_string_lossy(), "-"])
+        .output()
+        .map_err(|e| format!("systemd-creds decrypt verify failed: {e}"))?;
+    if !chk.status.success() {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("systemd-creds verify failed: {}", String::from_utf8_lossy(&chk.stderr).trim()));
+    }
+    let _ = parse_hex_32(&String::from_utf8_lossy(&chk.stdout))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &cred).map_err(|e| e.to_string())?;
+    if remove_plain {
+        let _ = fs::remove_file(plain);
+    }
+    Ok(master_key_seal_status())
+}
+
 fn load_or_create_master_key_at(path: &Path) -> Result<[u8; 32], String> {
     if path.is_file() {
         let raw = fs::read_to_string(path).map_err(|e| format!("Failed reading master key: {e}"))?;
         return parse_hex_32(&raw);
+    }
+    let cred = master_key_cred_path(path);
+    if cred.is_file() {
+        let out = std::process::Command::new("systemd-creds")
+            .args(["decrypt", "--name=cero-master-key", &cred.to_string_lossy(), "-"])
+            .output()
+            .map_err(|e| format!("Failed invoking systemd-creds decrypt: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("Failed unsealing master key: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        return parse_hex_32(&String::from_utf8_lossy(&out.stdout));
     }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -721,6 +829,34 @@ pub fn parse_ldif_entries(ldif: &str) -> (Vec<String>, std::collections::BTreeMa
     (users_set.into_iter().collect(), group_map)
 }
 
+pub fn resolve_role_for_groups(
+    default_role: &str,
+    groups: &[String],
+    group_role_map: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let base = if default_role.is_empty() {
+        "PVEAuditor".to_string()
+    } else {
+        normalize_role(default_role).unwrap_or_else(|_| "PVEAuditor".to_string())
+    };
+    let mut best = base.clone();
+    let mut best_rank = role_rank(&base);
+    for g in groups {
+        for (mk, mv) in group_role_map {
+            if mk.eq_ignore_ascii_case(g.trim()) {
+                if let Ok(norm) = normalize_role(mv) {
+                    let r = role_rank(&norm);
+                    if r > best_rank {
+                        best = norm;
+                        best_rank = r;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Synchronize users and `memberOf` groups from a configured LDAP/AD realm via `ldapsearch`.
 pub fn sync_realm(
     name: &str,
@@ -792,22 +928,40 @@ pub fn sync_realm(
     let mut groups_updated = 0usize;
     if !dry_run {
         let mut existing = load_users();
+        let mut user_groups: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        for (gname, members) in &group_map {
+            for m in members {
+                user_groups.entry(m.clone()).or_default().push(gname.clone());
+            }
+        }
+        let mut users_dirty = false;
         for u in &users_found {
-            if !existing.iter().any(|x| x.username == *u) {
+            let mapped_role = resolve_role_for_groups(
+                &role,
+                user_groups.get(u).map(Vec::as_slice).unwrap_or(&[]),
+                &realm.group_role_map,
+            );
+            if let Some(rec) = existing.iter_mut().find(|x| x.username == *u) {
+                if !realm.group_role_map.is_empty() && rec.comment.contains(&realm.name) && role_rank(&mapped_role) > role_rank(&rec.role) {
+                    rec.role = mapped_role;
+                    users_dirty = true;
+                }
+            } else {
                 let locked_hash = hash_password(&random_hex(24))?;
                 existing.push(UserRecord {
                     username: u.clone(),
                     password: locked_hash,
-                    role: role.clone(),
+                    role: mapped_role,
                     enabled: true,
                     comment: format!("Synced from realm '{}'", realm.name),
                     totp_secret: None,
                     recovery_codes: Vec::new(),
                 });
                 users_added += 1;
+                users_dirty = true;
             }
         }
-        if users_added > 0 {
+        if users_dirty {
             save_users(&existing)?;
         }
         let existing_groups = list_groups();
@@ -991,7 +1145,7 @@ fn acl_matches_path(a: &AclEntry, object_path: &str) -> bool {
     a.path == "/" || object_path == a.path || object_path.starts_with(&format!("{}/", a.path))
 }
 
-fn role_rank(role: &str) -> u8 {
+pub fn role_rank(role: &str) -> u8 {
     match role {
         "Administrator" => 4,
         "PVEAdmin" => 3,
@@ -1769,7 +1923,12 @@ impl AuthStore {
             .and_then(|v| v.as_str())
             .unwrap_or("oidc-user")
             .to_string();
-        let role = if realm.default_role.is_empty() { "PVEAuditor".into() } else { realm.default_role };
+        let oidc_groups: Vec<String> = ui
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let role = resolve_role_for_groups(&realm.default_role, &oidc_groups, &realm.group_role_map);
         let session = self.create_session_with_realm(&username, &role, &realm_name, true).await;
         record_audit(&username, "oidc-login", &realm_name, true, &format!("role={role}"));
         Ok((session, username, role))
@@ -1788,12 +1947,13 @@ impl AuthStore {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let mut guard = self.sessions.write().await;
         guard.retain(|_, v| v.expires_at == 0 || v.expires_at > now);
+        let ttl = get_security_policy().session_ttl_secs.clamp(300, 604800);
         guard.insert(
             token.clone(),
             SessionInfo {
                 username: username.to_string(),
                 role: role.to_string(),
-                expires_at: now.saturating_add(43200),
+                expires_at: now.saturating_add(ttl),
                 external,
                 token_id: None,
                 realm: realm.to_string(),
@@ -3325,4 +3485,25 @@ pub fn delete_webauthn_cred(id: &str, owner_filter: Option<&str>) -> Result<(), 
         return Err("Security key not found".into());
     }
     save_webauthn_creds(&list)
+}
+
+#[cfg(test)]
+mod t6b_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_highest_group_role_and_legacy_security_policy() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("ops".into(), "PVEAdmin".into());
+        map.insert("superadmins".into(), "Administrator".into());
+        assert_eq!(resolve_role_for_groups("PVEAuditor", &["guests".into()], &map), "PVEAuditor");
+        assert_eq!(resolve_role_for_groups("PVEAuditor", &["OPS".into()], &map), "PVEAdmin");
+        assert_eq!(resolve_role_for_groups("PVEAuditor", &["ops".into(), "superadmins".into()], &map), "Administrator");
+
+        let legacy: SecurityPolicy = serde_json::from_str(r#"{"enforce_2fa":true}"#).unwrap();
+        assert!(legacy.enforce_2fa);
+        assert_eq!(legacy.session_ttl_secs, 43200);
+        assert_eq!(legacy.max_login_failures, 10);
+        assert_eq!(legacy.lockout_secs, 60);
+    }
 }

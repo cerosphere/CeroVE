@@ -98,6 +98,11 @@ async fn main() -> ExitCode {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
                 };
+            } else if args.get(1).map(String::as_str) == Some("ca") {
+                return match handle_cluster_ca(&args[2..], as_json) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(e) => { eprintln!("error: {e}"); ExitCode::FAILURE }
+                };
             } else if args.get(1).map(String::as_str) == Some("repin-ssh") {
                 let Some(peer) = args.get(2) else {
                     eprintln!("error: Usage: cero cluster repin-ssh <peer>");
@@ -1106,6 +1111,16 @@ fn handle_node(args: &[String], as_json: bool) -> Result<(), String> {
                 }
             }
         }
+        "seal-key" => {
+            let act = args.get(1).map(String::as_str).unwrap_or("status");
+            let out = if act == "seal" {
+                let rm = args.iter().any(|a| a == "--remove-plain");
+                cero_core::auth::seal_master_key_with_systemd_creds(rm)?
+            } else {
+                cero_core::auth::master_key_seal_status()
+            };
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()));
+        }
         _ => {
             let t = collect_telemetry();
             if as_json {
@@ -1227,6 +1242,46 @@ fn handle_smb(args: &[String], as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn handle_cluster_ca(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str).unwrap_or("status") {
+        "init" => {
+            let out = cero_core::cluster::init_cluster_ca()?;
+            if as_json { println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())); }
+            else { println!("Cluster CA ready: cn={} serial={}", out["client_cn"], out["client_serial"]); }
+        }
+        "issue" => {
+            let node = args.get(1).ok_or("Usage: cero cluster ca issue <node> [--rotate]")?;
+            let rotate = args.iter().any(|a| a == "--rotate");
+            let out = cero_core::cluster::issue_cluster_client_cert(node, rotate)?;
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()));
+        }
+        "revoke" => {
+            let target = args.get(1).ok_or("Usage: cero cluster ca revoke <node_or_serial>")?;
+            let msg = if let Some(ser) = cero_core::cluster::revoke_cluster_node_cert(target)? {
+                format!("Revoked node '{target}' serial={ser}")
+            } else {
+                let list = cero_core::cluster::revoke_cluster_serial(target)?;
+                format!("Revoked serial '{target}' (total={})", list.len())
+            };
+            if as_json { println!("{}", serde_json::json!({"ok": true, "message": msg})); } else { println!("{msg}"); }
+        }
+        "mode" => {
+            let v = match args.get(1).map(String::as_str) {
+                Some("on" | "true" | "mtls") => true,
+                Some("off" | "false" | "hybrid") => false,
+                _ => return Err("Usage: cero cluster ca mode <on|off>".into()),
+            };
+            let res = cero_core::cluster::set_cluster_require_mtls(v)?;
+            if as_json { println!("{}", serde_json::json!({"require_mtls": res})); } else { println!("require_mtls={res}"); }
+        }
+        _ => {
+            let out = cero_core::cluster::cluster_ca_status();
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into()));
+        }
+    }
+    Ok(())
+}
+
 async fn handle_cluster_kv(args: &[String], as_json: bool) -> Result<(), String> {
     match args.first().map(String::as_str).unwrap_or("list") {
         "get" => {
@@ -1278,8 +1333,8 @@ fn completion_script(shell: &str) -> Result<String, String> {
         ("waf", "status bans"),
         ("tasks", ""),
         ("audit", ""),
-        ("cluster", "status apply-synced kv repin-ssh"),
-        ("node", "info disks updates repos"),
+        ("cluster", "status apply-synced kv repin-ssh ca"),
+        ("node", "info disks updates repos seal-key"),
         ("network", "list diff apply revert"),
         ("replication", "list add delete run"),
         ("smb", "status shares"),
@@ -1393,8 +1448,8 @@ fn print_help() {
          \x20 cero waf [status|bans] [--json]\n\
          \x20 cero tasks [limit] [--json]\n\
          \x20 cero audit [limit] [--json]\n\
-         \x20 cero cluster [status|apply-synced|kv [list|get|put|delete|sync]] [--json]\n\
-         \x20 cero node [info|disks|updates|repos] [--json]\n\
+         \x20 cero cluster [status|apply-synced|kv [list|get|put|delete|sync]|ca [status|init|issue <node>|revoke <target>|mode <on|off>]|repin-ssh <peer>] [--json]\n\
+         \x20 cero node [info|disks|updates|repos|seal-key [status|seal]] [--json]\n\
          \x20 cero network [list|diff|apply|revert] [--json]\n\
          \x20 cero replication [list|add <dataset> <target_host> <target_dataset> [interval_mins]|delete <id>|run] [--json]\n\
          \x20 cero smb [status|shares] [--json]\n\

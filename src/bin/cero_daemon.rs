@@ -686,6 +686,12 @@ async fn main() {
         .route("/api/v1/cluster/resources", get(api_cluster_resources))
         .route("/api/v1/cluster/peers", get(api_cluster_peers))
         .route("/api/v1/cluster/peers/{name}/repin-ssh", post(api_cluster_repin_ssh))
+        .route("/api/v1/cluster/ca", get(api_cluster_ca_status))
+        .route("/api/v1/cluster/ca/init", post(api_cluster_ca_init))
+        .route("/api/v1/cluster/ca/issue", post(api_cluster_ca_issue))
+        .route("/api/v1/cluster/ca/revoke", post(api_cluster_ca_revoke))
+        .route("/api/v1/cluster/ca/mode", post(api_cluster_ca_mode))
+        .route("/api/v1/node/security/seal-key", get(api_node_seal_key_status).post(api_node_seal_key))
         .route("/api/v1/cluster/bulk", post(api_cluster_bulk))
         .route("/api/v1/cluster/tasks", get(api_cluster_tasks))
         .route("/api/v1/cluster/proxy", post(api_cluster_proxy))
@@ -926,9 +932,28 @@ async fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
+    if let (Some(cn), Some(ser)) = (
+        headers.get("x-cero-mtls-cn").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()),
+        headers.get("x-cero-mtls-serial").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if !cero_core::cluster::is_cert_serial_revoked(ser) {
+            if let Some(cl) = load_cluster() {
+                if cl.nodes.iter().any(|n| n.name == cn) {
+                    return Ok(SessionInfo {
+                        username: format!("@mtls:{cn}"),
+                        role: "Administrator".into(),
+                        expires_at: 0,
+                        external: false,
+                        token_id: None,
+                        realm: String::new(),
+                    });
+                }
+            }
+        }
+    }
     if let Some(ctok) = headers.get("x-cero-cluster-token").and_then(|v| v.to_str().ok()) {
         if let Some(cl) = load_cluster() {
-            if !cl.join_token.is_empty() && constant_time_eq(ctok.trim(), &cl.join_token) {
+            if !cl.require_mtls && !cl.join_token.is_empty() && constant_time_eq(ctok.trim(), &cl.join_token) {
                 return Ok(SessionInfo {
                     username: "@cluster".into(),
                     role: "Administrator".into(),
@@ -1078,20 +1103,23 @@ async fn api_login(State(state): State<AppState>, in_headers: HeaderMap, Json(re
         .to_string();
     let rl_key = format!("{client_ip}:{}", req.username);
     {
+        let pol = get_security_policy();
+        let max_fail = pol.max_login_failures as usize;
+        let lockout = pol.lockout_secs.clamp(15, 3600);
         let mut guard = state.login_failures.lock().await;
         if guard.len() > 4096 {
             guard.retain(|_, v| {
-                v.retain(|ts| now.saturating_sub(*ts) < 60);
+                v.retain(|ts| now.saturating_sub(*ts) < lockout);
                 !v.is_empty()
             });
             if guard.len() >= 4096 {
-                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed login attempts; retry in 60s" })));
+                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": format!("Too many failed login attempts; retry in {lockout}s") })));
             }
         }
         if let Some(entry) = guard.get_mut(&rl_key) {
-            entry.retain(|ts| now.saturating_sub(*ts) < 60);
-            if entry.len() >= 10 {
-                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed login attempts; retry in 60s" })));
+            entry.retain(|ts| now.saturating_sub(*ts) < lockout);
+            if max_fail > 0 && entry.len() >= max_fail {
+                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": format!("Too many failed login attempts; retry in {lockout}s") })));
             }
         }
     }
@@ -1353,11 +1381,14 @@ async fn api_tfa_finish(
         .to_string();
     let rl_key = format!("{client_ip}:{}", pending.username);
     {
+        let pol = get_security_policy();
+        let max_fail = pol.max_login_failures as usize;
+        let lockout = pol.lockout_secs.clamp(15, 3600);
         let mut guard = state.login_failures.lock().await;
         if let Some(entry) = guard.get_mut(&rl_key) {
-            entry.retain(|ts| now.saturating_sub(*ts) < 60);
-            if entry.len() >= 10 {
-                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed verification attempts; retry in 60s" })));
+            entry.retain(|ts| now.saturating_sub(*ts) < lockout);
+            if max_fail > 0 && entry.len() >= max_fail {
+                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": format!("Too many failed verification attempts; retry in {lockout}s") })));
             }
         }
     }
@@ -3163,6 +3194,99 @@ struct KvPutRequest { value: serde_json::Value }
 #[derive(Deserialize)]
 struct KvMergeRequest { entries: Vec<cero_core::cluster::ConfigEntry> }
 
+#[derive(Deserialize)]
+struct CaIssueRequest {
+    node: String,
+    #[serde(default)]
+    rotate: bool,
+}
+
+#[derive(Deserialize)]
+struct CaRevokeRequest {
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    serial: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CaModeRequest {
+    require_mtls: bool,
+}
+
+#[derive(Deserialize)]
+struct SealKeyRequest {
+    #[serde(default)]
+    remove_plain: bool,
+}
+
+async fn api_cluster_ca_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::cluster::cluster_ca_status() })).into_response()
+}
+
+async fn api_cluster_ca_init(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::init_cluster_ca();
+    record_audit(&info.username, "cluster-ca-init", "cluster", res.is_ok(), "");
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "message": "Cluster CA ready; restart cero-proxy to activate mTLS verification", "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_ca_issue(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CaIssueRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::issue_cluster_client_cert(&req.node, req.rotate);
+    record_audit(&info.username, "cluster-ca-issue", &req.node, res.is_ok(), if req.rotate { "rotate=true" } else { "rotate=false" });
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_ca_revoke(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CaRevokeRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let out = if let Some(serial) = req.serial.as_deref().filter(|s| !s.trim().is_empty()) {
+        cero_core::cluster::revoke_cluster_serial(serial).map(|v| json!({ "revoked": v }))
+    } else if let Some(node) = req.node.as_deref().filter(|s| !s.trim().is_empty()) {
+        cero_core::cluster::revoke_cluster_node_cert(node).map(|s| json!({ "revoked_serial": s }))
+    } else {
+        Err("Provide node or serial".into())
+    };
+    record_audit(&info.username, "cluster-ca-revoke", req.node.as_deref().or(req.serial.as_deref()).unwrap_or("-"), out.is_ok(), "");
+    match out {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_ca_mode(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CaModeRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::set_cluster_require_mtls(req.require_mtls);
+    record_audit(&info.username, "cluster-ca-mode", "cluster", res.is_ok(), &format!("require_mtls={}", req.require_mtls));
+    match res {
+        Ok(val) => Json(json!({ "ok": true, "require_mtls": val })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_node_seal_key_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::auth::master_key_seal_status() })).into_response()
+}
+
+async fn api_node_seal_key(State(state): State<AppState>, headers: HeaderMap, body: Option<Json<SealKeyRequest>>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let remove_plain = body.map(|b| b.remove_plain).unwrap_or(false);
+    let res = cero_core::auth::seal_master_key_with_systemd_creds(remove_plain);
+    record_audit(&info.username, "security-seal-key", "master.key", res.is_ok(), &format!("remove_plain={remove_plain}"));
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_cluster_repin_ssh(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
     let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
     let target = name.clone();
@@ -4711,7 +4835,8 @@ async fn csrf_guard_mw(req: Request<Body>, next: Next) -> Response {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|c| c.contains("CeroSession="));
         let has_api_token = headers.get(header::AUTHORIZATION).is_some()
-            || headers.get("x-cero-cluster-token").is_some();
+            || headers.get("x-cero-cluster-token").is_some()
+            || headers.get("x-cero-mtls-cn").is_some();
         if has_cookie && !has_api_token {
             let sfs = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("");
             if sfs.eq_ignore_ascii_case("cross-site") {

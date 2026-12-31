@@ -24,6 +24,8 @@ pub struct ClusterState {
     pub cluster_name: String,
     pub join_token: String,
     pub nodes: Vec<ClusterNode>,
+    #[serde(default)]
+    pub require_mtls: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,8 +512,301 @@ pub fn local_tls_spki_pin() -> Option<String> {
     tls_spki_pin_from_file("/etc/cero-ve/tls/cert.pem")
 }
 
-/// Builds curl TLS flags: self-signed LAN peers enforce SPKI pinning via --pinnedpubkey when pinned.
-pub fn peer_curl_tls_args(endpoint: &str, tls_pin: Option<&str>, base_flags: &str) -> Vec<String> {
+pub const CLUSTER_CA_CERT: &str = "/etc/cero-ve/tls/cluster-ca.pem";
+pub const CLUSTER_CA_KEY: &str = "/etc/cero-ve/tls/cluster-ca.key";
+pub const CLUSTER_CLIENT_CERT: &str = "/etc/cero-ve/tls/cluster-client.pem";
+pub const CLUSTER_CLIENT_KEY: &str = "/etc/cero-ve/tls/cluster-client.key";
+pub const CLUSTER_REVOKED_SERIALS: &str = "/etc/cero-ve/tls/revoked-serials.json";
+pub const CLUSTER_NODE_SERIALS: &str = "/etc/cero-ve/tls/node-serials.json";
+
+fn normalize_serial(s: &str) -> String {
+    let hex: String = s.trim().chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_ascii_lowercase();
+    let trimmed = hex.trim_start_matches('0');
+    if trimmed.is_empty() { "0".into() } else { trimmed.to_string() }
+}
+
+fn der_read_tlv(data: &[u8], off: usize) -> Option<(u8, usize, usize, usize)> {
+    let tag = *data.get(off)?;
+    let len0 = *data.get(off + 1)?;
+    let (hdr_end, len) = if len0 < 0x80 {
+        (off + 2, len0 as usize)
+    } else {
+        let n = (len0 & 0x7f) as usize;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut l = 0usize;
+        for i in 0..n {
+            l = (l << 8) | (*data.get(off + 2 + i)? as usize);
+        }
+        (off + 2 + n, l)
+    };
+    let end = hdr_end.checked_add(len)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((tag, hdr_end, end, end))
+}
+
+/// Extracts (Subject CN, lowercase hex serialNumber) from an X.509 DER certificate without spawning openssl.
+pub fn extract_cert_cn_and_serial(der: &[u8]) -> Option<(String, String)> {
+    let (t0, s0, e0, _) = der_read_tlv(der, 0)?;
+    if t0 != 0x30 { return None; }
+    let (t1, mut pos, tbs_end, _) = der_read_tlv(der, s0)?;
+    if t1 != 0x30 || tbs_end > e0 { return None; }
+    // Optional [0] version tag.
+    if let Some((0xa0, _, _, next)) = der_read_tlv(der, pos) {
+        pos = next;
+    }
+    let (st, ss, se, next) = der_read_tlv(der, pos)?;
+    if st != 0x02 || se > tbs_end { return None; }
+    let serial_hex = der[ss..se].iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let serial = normalize_serial(&serial_hex);
+    // Skip signature, issuer, validity SEQUENCEs -> reach subject SEQUENCE.
+    pos = next;
+    for _ in 0..3 {
+        let (tag, _, _, nxt) = der_read_tlv(der, pos)?;
+        if tag != 0x30 || nxt > tbs_end { return None; }
+        pos = nxt;
+    }
+    let (subj_t, mut spos, subj_end, _) = der_read_tlv(der, pos)?;
+    if subj_t != 0x30 || subj_end > tbs_end { return None; }
+    let mut cn = None;
+    while spos < subj_end {
+        let (set_t, mut rpos, set_end, set_next) = der_read_tlv(der, spos)?;
+        if set_t == 0x31 && set_end <= subj_end {
+            while rpos < set_end {
+                let (seq_t, apos, seq_end, seq_next) = der_read_tlv(der, rpos)?;
+                if seq_t == 0x30 && seq_end <= set_end {
+                    if let Some((0x06, os, oe, after_oid)) = der_read_tlv(der, apos) {
+                        if &der[os..oe] == [0x55, 0x04, 0x03] {
+                            if let Some((vt, vs, ve, _)) = der_read_tlv(der, after_oid) {
+                                if matches!(vt, 0x0c | 0x13 | 0x16) && ve <= seq_end {
+                                    cn = std::str::from_utf8(&der[vs..ve]).ok().map(|x| x.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                rpos = seq_next;
+            }
+        }
+        spos = set_next;
+    }
+    cn.filter(|s| !s.is_empty()).map(|c| (c, serial))
+}
+
+fn read_pem_cert_cn_serial(cert_path: &str) -> Option<(String, String)> {
+    let f = fs::File::open(cert_path).ok()?;
+    let mut r = std::io::BufReader::new(f);
+    let cert = rustls_pemfile::certs(&mut r).next()?.ok()?;
+    extract_cert_cn_and_serial(cert.as_ref())
+}
+
+pub fn list_revoked_serials() -> Vec<String> {
+    fs::read_to_string(CLUSTER_REVOKED_SERIALS)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn is_cert_serial_revoked(serial: &str) -> bool {
+    let norm = normalize_serial(serial);
+    list_revoked_serials().iter().any(|s| normalize_serial(s) == norm)
+}
+
+pub fn revoke_cluster_serial(serial: &str) -> Result<Vec<String>, String> {
+    let norm = normalize_serial(serial);
+    if norm == "0" {
+        return Err("Invalid certificate serial".into());
+    }
+    let mut list = list_revoked_serials();
+    if !list.iter().any(|s| normalize_serial(s) == norm) {
+        list.push(norm);
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve/tls");
+    let raw = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+    fs::write(CLUSTER_REVOKED_SERIALS, raw).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(CLUSTER_REVOKED_SERIALS, fs::Permissions::from_mode(0o644));
+    }
+    Ok(list)
+}
+
+fn load_node_serials() -> std::collections::BTreeMap<String, String> {
+    fs::read_to_string(CLUSTER_NODE_SERIALS)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_node_serials(map: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    let _ = fs::create_dir_all("/etc/cero-ve/tls");
+    let raw = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    fs::write(CLUSTER_NODE_SERIALS, raw).map_err(|e| e.to_string())
+}
+
+pub fn revoke_cluster_node_cert(node: &str) -> Result<Option<String>, String> {
+    let mut map = load_node_serials();
+    if let Some(ser) = map.remove(node) {
+        let _ = revoke_cluster_serial(&ser)?;
+        let _ = save_node_serials(&map);
+        return Ok(Some(ser));
+    }
+    Ok(None)
+}
+
+pub fn init_cluster_ca() -> Result<serde_json::Value, String> {
+    let _ = fs::create_dir_all("/etc/cero-ve/tls");
+    if !Path::new(CLUSTER_CA_CERT).is_file() || !Path::new(CLUSTER_CA_KEY).is_file() {
+        let out = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-days", "3650",
+                "-subj", "/CN=cero-cluster-ca",
+                "-keyout", CLUSTER_CA_KEY,
+                "-out", CLUSTER_CA_CERT,
+            ])
+            .output()
+            .map_err(|e| format!("openssl CA generation failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("openssl CA failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(CLUSTER_CA_KEY, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(CLUSTER_CA_CERT, fs::Permissions::from_mode(0o644));
+        }
+    }
+    if !Path::new(CLUSTER_CLIENT_CERT).is_file() || !Path::new(CLUSTER_CLIENT_KEY).is_file() {
+        let _ = issue_cluster_client_cert(&local_node_name(), false)?;
+    }
+    Ok(cluster_ca_status())
+}
+
+pub fn issue_cluster_client_cert(node_name: &str, rotate: bool) -> Result<serde_json::Value, String> {
+    let clean = sanitize_tag(node_name)?;
+    if !Path::new(CLUSTER_CA_CERT).is_file() || !Path::new(CLUSTER_CA_KEY).is_file() {
+        return Err("Cluster CA is not initialized (run 'cero cluster ca init' first)".into());
+    }
+    if rotate {
+        let _ = revoke_cluster_node_cert(&clean);
+    }
+    let tmp = PathBuf::from(format!("/run/cero-ve/ca-issue-{}-{}", std::process::id(), crate::auth::random_hex(4)));
+    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let key_p = tmp.join("client.key");
+    let csr_p = tmp.join("client.csr");
+    let crt_p = tmp.join("client.pem");
+    let ext_p = tmp.join("ext.cnf");
+    let cleanup = || { let _ = fs::remove_dir_all(&tmp); };
+    let res = (|| -> Result<serde_json::Value, String> {
+        fs::write(&ext_p, "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n")
+            .map_err(|e| e.to_string())?;
+        let r1 = std::process::Command::new("openssl")
+            .args([
+                "req", "-new", "-newkey", "ec",
+                "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-nodes", "-subj", &format!("/CN={clean}"),
+                "-keyout", &key_p.to_string_lossy(),
+                "-out", &csr_p.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("openssl CSR failed: {e}"))?;
+        if !r1.status.success() {
+            return Err(format!("openssl CSR failed: {}", String::from_utf8_lossy(&r1.stderr).trim()));
+        }
+        let r2 = std::process::Command::new("openssl")
+            .args([
+                "x509", "-req", "-in", &csr_p.to_string_lossy(),
+                "-CA", CLUSTER_CA_CERT, "-CAkey", CLUSTER_CA_KEY, "-CAcreateserial",
+                "-out", &crt_p.to_string_lossy(), "-days", "365",
+                "-extfile", &ext_p.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("openssl sign failed: {e}"))?;
+        if !r2.status.success() {
+            return Err(format!("openssl sign failed: {}", String::from_utf8_lossy(&r2.stderr).trim()));
+        }
+        let ca_pem = fs::read_to_string(CLUSTER_CA_CERT).map_err(|e| e.to_string())?;
+        let cert_pem = fs::read_to_string(&crt_p).map_err(|e| e.to_string())?;
+        let key_pem = fs::read_to_string(&key_p).map_err(|e| e.to_string())?;
+        let (_, serial) = read_pem_cert_cn_serial(&crt_p.to_string_lossy())
+            .ok_or_else(|| "Failed reading serial from issued certificate".to_string())?;
+        let mut map = load_node_serials();
+        map.insert(clean.clone(), serial.clone());
+        let _ = save_node_serials(&map);
+        if clean == local_node_name() {
+            install_cluster_client_bundle(&ca_pem, &cert_pem, &key_pem)?;
+        }
+        Ok(serde_json::json!({
+            "node": clean,
+            "serial": serial,
+            "ca_pem": ca_pem,
+            "cert_pem": cert_pem,
+            "key_pem": key_pem,
+        }))
+    })();
+    cleanup();
+    res
+}
+
+pub fn install_cluster_client_bundle(ca_pem: &str, cert_pem: &str, key_pem: &str) -> Result<(), String> {
+    if ca_pem.trim().is_empty() || cert_pem.trim().is_empty() || key_pem.trim().is_empty() {
+        return Err("ca_pem, cert_pem, and key_pem are required".into());
+    }
+    let _ = fs::create_dir_all("/etc/cero-ve/tls");
+    fs::write(CLUSTER_CA_CERT, ca_pem).map_err(|e| e.to_string())?;
+    fs::write(CLUSTER_CLIENT_CERT, cert_pem).map_err(|e| e.to_string())?;
+    fs::write(CLUSTER_CLIENT_KEY, key_pem).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(CLUSTER_CA_CERT, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(CLUSTER_CLIENT_CERT, fs::Permissions::from_mode(0o644));
+        let _ = fs::set_permissions(CLUSTER_CLIENT_KEY, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn cluster_ca_status() -> serde_json::Value {
+    let client_meta = read_pem_cert_cn_serial(CLUSTER_CLIENT_CERT);
+    let require_mtls = load_cluster().map(|c| c.require_mtls).unwrap_or(false);
+    serde_json::json!({
+        "ca_exists": Path::new(CLUSTER_CA_CERT).is_file(),
+        "ca_key_exists": Path::new(CLUSTER_CA_KEY).is_file(),
+        "ca_pin": tls_spki_pin_from_file(CLUSTER_CA_CERT).unwrap_or_default(),
+        "client_cert_exists": client_meta.is_some() && Path::new(CLUSTER_CLIENT_KEY).is_file(),
+        "client_cn": client_meta.as_ref().map(|x| x.0.clone()).unwrap_or_default(),
+        "client_serial": client_meta.as_ref().map(|x| x.1.clone()).unwrap_or_default(),
+        "revoked_count": list_revoked_serials().len(),
+        "require_mtls": require_mtls,
+        "node_serials": load_node_serials(),
+    })
+}
+
+pub fn set_cluster_require_mtls(require: bool) -> Result<bool, String> {
+    let mut cl = load_cluster().ok_or_else(|| "No cluster configured".to_string())?;
+    if require && (!Path::new(CLUSTER_CA_CERT).is_file() || !Path::new(CLUSTER_CLIENT_CERT).is_file()) {
+        return Err("Initialize and enroll Cluster CA mTLS certs before enforcing require_mtls".into());
+    }
+    cl.require_mtls = require;
+    save_cluster(&cl)?;
+    Ok(require)
+}
+
+/// Builds curl TLS flags: self-signed LAN peers enforce SPKI pinning via --pinnedpubkey when pinned,
+/// and present the node's mTLS client cert automatically when enrolled.
+pub fn peer_curl_tls_args_with_client(
+    endpoint: &str,
+    tls_pin: Option<&str>,
+    base_flags: &str,
+    client_cert: Option<&str>,
+    client_key: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![base_flags.to_string()];
     if endpoint.trim_start().starts_with("https://") {
         // -k skips CA/SAN checks for self-signed LAN certs; --pinnedpubkey still strictly enforces exact pubkey match.
@@ -520,8 +815,23 @@ pub fn peer_curl_tls_args(endpoint: &str, tls_pin: Option<&str>, base_flags: &st
             args.push("--pinnedpubkey".to_string());
             args.push(pin.to_string());
         }
+        if let (Some(c), Some(k)) = (client_cert, client_key) {
+            args.push("--cert".to_string());
+            args.push(c.to_string());
+            args.push("--key".to_string());
+            args.push(k.to_string());
+        }
     }
     args
+}
+
+pub fn peer_curl_tls_args(endpoint: &str, tls_pin: Option<&str>, base_flags: &str) -> Vec<String> {
+    let (cc, ck) = if Path::new(CLUSTER_CLIENT_CERT).is_file() && Path::new(CLUSTER_CLIENT_KEY).is_file() {
+        (Some(CLUSTER_CLIENT_CERT), Some(CLUSTER_CLIENT_KEY))
+    } else {
+        (None, None)
+    };
+    peer_curl_tls_args_with_client(endpoint, tls_pin, base_flags, cc, ck)
 }
 
 fn host_in_cluster_known_hosts(host: &str) -> bool {
@@ -1078,8 +1388,10 @@ pub fn create_cluster(req: CreateClusterRequest) -> Result<ClusterState, String>
             added_at: now,
             tls_pin: local_tls_spki_pin().unwrap_or_default(),
         }],
+        require_mtls: false,
     };
     save_cluster(&state)?;
+    let _ = init_cluster_ca();
     Ok(state)
 }
 
@@ -1119,6 +1431,7 @@ pub fn remove_cluster_node(name: &str) -> Result<ClusterState, String> {
     let mut state = load_cluster().ok_or_else(|| "No cluster configured".to_string())?;
     state.nodes.retain(|n| n.name != name || n.role == "primary");
     save_cluster(&state)?;
+    let _ = revoke_cluster_node_cert(name);
     Ok(state)
 }
 
@@ -4230,17 +4543,41 @@ mod tests {
         assert!(!validate_tls_pin("md5//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
         assert!(!validate_tls_pin("sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
 
-        let pinned = peer_curl_tls_args("https://192.168.56.22:8006", Some(good), "-sf");
+        let pinned = peer_curl_tls_args_with_client("https://192.168.56.22:8006", Some(good), "-sf", None, None);
         assert_eq!(pinned, vec!["-sf", "-k", "--pinnedpubkey", good]);
 
-        let unpinned = peer_curl_tls_args("https://192.168.56.22:8006", None, "-s");
+        let mtls = peer_curl_tls_args_with_client("https://192.168.56.22:8006", Some(good), "-sf", Some("/tmp/c.pem"), Some("/tmp/c.key"));
+        assert_eq!(mtls, vec!["-sf", "-k", "--pinnedpubkey", good, "--cert", "/tmp/c.pem", "--key", "/tmp/c.key"]);
+
+        let unpinned = peer_curl_tls_args_with_client("https://192.168.56.22:8006", None, "-s", None, None);
         assert_eq!(unpinned, vec!["-s", "-k"]);
 
-        let bad_pin = peer_curl_tls_args("https://192.168.56.22:8006", Some("--insecure"), "-s");
+        let bad_pin = peer_curl_tls_args_with_client("https://192.168.56.22:8006", Some("--insecure"), "-s", None, None);
         assert_eq!(bad_pin, vec!["-s", "-k"]);
 
-        let http = peer_curl_tls_args("http://192.168.56.22:8006", Some(good), "-sf");
+        let http = peer_curl_tls_args_with_client("http://192.168.56.22:8006", Some(good), "-sf", Some("/tmp/c.pem"), Some("/tmp/c.key"));
         assert_eq!(http, vec!["-sf"]);
+
+        assert_eq!(normalize_serial("00:AB:CD:01"), "abcd01");
+        assert_eq!(normalize_serial("0000"), "0");
+
+        if std::process::Command::new("openssl").arg("version").output().map(|o| o.status.success()).unwrap_or(false) {
+            let td = std::env::temp_dir().join(format!("cero-der-test-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&td);
+            let kp = td.join("k.pem");
+            let cp = td.join("c.pem");
+            let ok = std::process::Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=cero-lab9", "-keyout", &kp.to_string_lossy(), "-out", &cp.to_string_lossy()])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if ok {
+                let parsed = read_pem_cert_cn_serial(&cp.to_string_lossy()).expect("DER parser must parse openssl cert");
+                assert_eq!(parsed.0, "cero-lab9");
+                assert!(!parsed.1.is_empty() && parsed.1 != "0");
+            }
+            let _ = std::fs::remove_dir_all(&td);
+        }
 
         let legacy: ClusterNode = serde_json::from_str(
             r#"{"name":"n1","endpoint":"https://192.168.56.21:8006","role":"member","status":"online","added_at":1}"#
@@ -4278,6 +4615,7 @@ mod tests {
                 ClusterNode { name: "n1".into(), endpoint: "https://192.168.56.21:8006".into(), role: "primary".into(), status: "online".into(), added_at: 1, tls_pin: String::new() },
                 ClusterNode { name: "n2".into(), endpoint: "https://192.168.56.22:8006".into(), role: "member".into(), status: "online".into(), added_at: 2, tls_pin: String::new() },
             ],
+            require_mtls: false,
         };
         let qd = crate::enterprise::QDeviceConfig { host: "192.168.56.99".into(), port: 5403, algorithm: "ffsplit".into() };
         let with_qd = crate::enterprise::render_corosync_conf_with_qdevice(&cl, Some(&qd));
