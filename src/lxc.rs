@@ -1437,7 +1437,7 @@ pub fn create_container(req: CreateContainerRequest) -> Result<(), String> {
         cid
     } else {
         let vms = crate::kvm::list_vms().unwrap_or_default();
-        crate::kvm::next_vm_id(&vms)
+        crate::kvm::next_ct_id(&vms)
     };
 
     // Validate target storage pool compatibility before downloading/extracting template
@@ -3428,7 +3428,7 @@ pub fn clone_container_full_opts(
         }
         cid
     } else {
-        crate::kvm::next_vm_id(&crate::kvm::list_vms().unwrap_or_default())
+        crate::kvm::next_ct_id(&crate::kvm::list_vms().unwrap_or_default())
     };
     let is_running = find_ct_pid(&s).is_some();
     let (_, _, _, _, _, _, _, _, _, src_mounts, _, _, _, src_rootfs) = read_ct_config_meta(&s);

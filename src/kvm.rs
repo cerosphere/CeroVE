@@ -2206,31 +2206,44 @@ pub fn guest_id_in_use(id: u32) -> Option<String> {
     None
 }
 
-pub fn next_vm_id(existing: &[VmView]) -> u32 {
-    let opts = crate::system::get_datacenter_options();
+pub fn lowest_free_id(used: &std::collections::HashSet<u32>, start: u32, max: u32) -> u32 {
+    let lo = start.max(100);
+    let hi = max.max(lo);
+    (lo..=hi)
+        .find(|cand| !used.contains(cand))
+        .unwrap_or_else(|| used.iter().copied().max().unwrap_or(lo - 1).saturating_add(1))
+}
+
+fn collect_used_guest_ids(existing: &[VmView]) -> std::collections::HashSet<u32> {
     let mut used = std::collections::HashSet::new();
-    let mut max_id = 99u32;
     for v in existing {
         used.insert(v.config.id);
-        max_id = max_id.max(v.config.id);
     }
     if let Ok(cts) = crate::lxc::list_containers() {
         for c in cts {
             used.insert(c.ctid);
-            max_id = max_id.max(c.ctid);
         }
     }
     if let Ok(raw) = fs::read_to_string(Path::new(DATA_ROOT).join("cluster-guests.json")) {
         if let Ok(ids) = serde_json::from_str::<Vec<u32>>(&raw) {
             for cid in ids {
                 used.insert(cid);
-                max_id = max_id.max(cid);
             }
         }
     }
-    (opts.next_id_min.max(100)..=opts.next_id_max.max(100))
-        .find(|cand| !used.contains(cand))
-        .unwrap_or_else(|| max_id.max(99) + 1)
+    used
+}
+
+pub fn next_vm_id(existing: &[VmView]) -> u32 {
+    let opts = crate::system::get_datacenter_options();
+    let used = collect_used_guest_ids(existing);
+    lowest_free_id(&used, opts.vm_next_id_min, opts.next_id_max)
+}
+
+pub fn next_ct_id(existing: &[VmView]) -> u32 {
+    let opts = crate::system::get_datacenter_options();
+    let used = collect_used_guest_ids(existing);
+    lowest_free_id(&used, opts.next_id_min, opts.next_id_max)
 }
 
 pub(crate) fn allocate_vnc_port(id: u32) -> u16 {
@@ -5063,5 +5076,15 @@ mod cpuset_tests {
         let tdx = super::build_mem_security_args(2048, false, "", "tdx", true);
         assert!(!tdx.iter().any(|a| a.contains("mem0")));
         assert!(tdx.iter().any(|a| a.contains("tdx-guest,id=tdx0")));
+    }
+
+    #[test]
+    fn reuses_lowest_free_id_per_type_range() {
+        let used: std::collections::HashSet<u32> = [100, 101, 103, 105, 200, 202].into_iter().collect();
+        assert_eq!(super::lowest_free_id(&used, 100, 999_999), 102);
+        assert_eq!(super::lowest_free_id(&used, 200, 999_999), 201);
+        let empty = std::collections::HashSet::new();
+        assert_eq!(super::lowest_free_id(&empty, 100, 999_999), 100);
+        assert_eq!(super::lowest_free_id(&empty, 200, 999_999), 200);
     }
 }

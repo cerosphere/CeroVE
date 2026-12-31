@@ -7,7 +7,7 @@ export function renderDatacenterView(t, host, toolbar) {
   let html = "";
     heading = `Datacenter - ${formatTabTitle(state.tab)}`;
     if (state.tab === "options") {
-      const o = state.dcOptions || { keyboard: "en-us", language: "en", console: "novnc", migration_type: "secure", migration_network: "", mac_prefix: "52:54:00", max_workers: 4, next_id_min: 100, next_id_max: 999999 };
+      const o = state.dcOptions || { keyboard: "en-us", language: "en", console: "novnc", migration_type: "secure", migration_network: "", mac_prefix: "52:54:00", max_workers: 4, next_id_min: 100, vm_next_id_min: 200, next_id_max: 999999 };
       html = `<section class="panel"><div class="panel-head"><h2>Datacenter Options</h2></div>
         <form id="dc-options-form" class="field-row" style="align-items:end;">
           <div class="field-group" style="margin:0;"><label>Keyboard Layout</label><select name="keyboard">${["en-us","de","fr","es","it","ja","pt-br"].map((k) => `<option value="${k}" ${o.keyboard === k ? "selected" : ""}>${k}</option>`).join("")}</select></div>
@@ -17,7 +17,8 @@ export function renderDatacenterView(t, host, toolbar) {
           <div class="field-group" style="margin:0;"><label>Migration Network (CIDR)</label><input name="migration_network" value="${esc(o.migration_network || "")}" placeholder="10.10.0.0/24" /></div>
           <div class="field-group" style="margin:0;"><label>MAC Prefix (3 octets)</label><input name="mac_prefix" value="${esc(o.mac_prefix || "52:54:00")}" placeholder="52:54:00" /></div>
           <div class="field-group" style="margin:0;"><label>Max Workers</label><input class="in-num" name="max_workers" type="number" min="1" max="32" value="${o.max_workers || 4}" /></div>
-          <div class="field-group" style="margin:0;"><label>Next-ID Min</label><input class="in-num" name="next_id_min" type="number" min="100" max="999999" value="${o.next_id_min || 100}" /></div>
+          <div class="field-group" style="margin:0;"><label>CT ID Start</label><input class="in-num" name="next_id_min" type="number" min="100" max="999999" value="${o.next_id_min || 100}" /></div>
+          <div class="field-group" style="margin:0;"><label>VM ID Start</label><input class="in-num" name="vm_next_id_min" type="number" min="100" max="999999" value="${o.vm_next_id_min || 200}" /></div>
           <div class="field-group" style="margin:0;"><label>Next-ID Max</label><input class="in-num" name="next_id_max" type="number" min="100" max="999999" value="${o.next_id_max || 999999}" /></div>
           <button type="submit" class="btn-primary">Save Options</button>
         </form>
@@ -25,7 +26,7 @@ export function renderDatacenterView(t, host, toolbar) {
           <tr><td>Console / Keyboard / Language</td><td><code>${esc(o.console)}</code> · <code>${esc(o.keyboard)}</code> · <code>${esc(o.language)}</code></td></tr>
           <tr><td>Migration</td><td><code>${esc(o.migration_type)}</code>${o.migration_network ? ` via <code>${esc(o.migration_network)}</code>` : " (default cluster network)"}</td></tr>
           <tr><td>Generated MAC Prefix</td><td><code>${esc(o.mac_prefix)}:XX:XX:XX</code></td></tr>
-          <tr><td>Next Guest ID Range</td><td><code>${o.next_id_min} .. ${o.next_id_max}</code> · Max Workers: <code>${o.max_workers}</code></td></tr>
+          <tr><td>Next Guest ID Range</td><td>CT: <code>${o.next_id_min || 100}..${o.next_id_max || 999999}</code> · VM: <code>${o.vm_next_id_min || 200}..${o.next_id_max || 999999}</code> · Max Workers: <code>${o.max_workers}</code></td></tr>
         </tbody></table></div></section>`;
     } else if (state.tab === "summary") {
       const onlinePeers = (state.clusterPeers || []).filter((p) => p.online && p.telemetry);

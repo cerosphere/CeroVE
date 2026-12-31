@@ -1252,6 +1252,8 @@ pub struct DatacenterOptions {
     pub max_workers: u32,
     #[serde(default = "default_dc_id_min")]
     pub next_id_min: u32,
+    #[serde(default = "default_dc_vm_id_min")]
+    pub vm_next_id_min: u32,
     #[serde(default = "default_dc_id_max")]
     pub next_id_max: u32,
 }
@@ -1263,6 +1265,7 @@ fn default_dc_mig_type() -> String { "secure".into() }
 fn default_dc_mac_prefix() -> String { "52:54:00".into() }
 fn default_dc_workers() -> u32 { 4 }
 fn default_dc_id_min() -> u32 { 100 }
+fn default_dc_vm_id_min() -> u32 { 200 }
 fn default_dc_id_max() -> u32 { 999999 }
 
 impl Default for DatacenterOptions {
@@ -1276,6 +1279,7 @@ impl Default for DatacenterOptions {
             mac_prefix: default_dc_mac_prefix(),
             max_workers: default_dc_workers(),
             next_id_min: default_dc_id_min(),
+            vm_next_id_min: default_dc_vm_id_min(),
             next_id_max: default_dc_id_max(),
         }
     }
@@ -1339,7 +1343,8 @@ pub fn validate_datacenter_options(mut opts: DatacenterOptions) -> Result<Datace
     opts.mac_prefix = normalize_mac_prefix(&opts.mac_prefix)?;
     opts.max_workers = opts.max_workers.clamp(1, 32);
     opts.next_id_min = opts.next_id_min.clamp(100, 999_999);
-    opts.next_id_max = opts.next_id_max.clamp(opts.next_id_min, 999_999);
+    opts.vm_next_id_min = opts.vm_next_id_min.clamp(100, 999_999);
+    opts.next_id_max = opts.next_id_max.clamp(opts.next_id_min.max(opts.vm_next_id_min), 999_999);
     Ok(opts)
 }
 
@@ -1595,8 +1600,11 @@ mod tests {
         opts.migration_network = "10.10.20.0/24".into();
         let validated = validate_datacenter_options(opts).unwrap();
         assert_eq!(validated.next_id_min, 200);
+        assert_eq!(validated.vm_next_id_min, 200);
         assert_eq!(validated.next_id_max, 200);
         assert_eq!(validated.mac_prefix, "52:54:00");
+        let legacy: DatacenterOptions = serde_json::from_str(r#"{"next_id_min":100}"#).unwrap();
+        assert_eq!(legacy.vm_next_id_min, 200);
     }
 
     #[test]

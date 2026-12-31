@@ -87,7 +87,7 @@ export function renderTree() {
     }
     for (const tg of [...tagMap.keys()].sort()) {
       items.push(`<div class="tree-item tree-indent-1">${ico("options", "ico-indigo")}<span>${esc(tg)} (${tagMap.get(tg).length})</span></div>`);
-      for (const g of tagMap.get(tg).sort((a, b) => a.numId - b.numId)) {
+      for (const g of tagMap.get(tg).sort((a, b) => (a.kind.endsWith("ct") ? 0 : 1) - (b.kind.endsWith("ct") ? 0 : 1) || a.numId - b.numId)) {
         const iconName = g.tpl ? "template" : (g.kind.endsWith("vm") ? "vm" : "ct");
         const iconCls = g.status === "running" ? "ico-ok" : "ico-muted";
         const stateTag = (g.status === "paused" || g.status === "hibernated") ? ` <span class="badge warn">${esc(g.status)}</span>` : "";
@@ -96,7 +96,7 @@ export function renderTree() {
     }
     if (untagged.length) {
       items.push(`<div class="tree-item tree-indent-1">${ico("options", "ico-muted")}<span>No Tag (${untagged.length})</span></div>`);
-      for (const g of untagged.sort((a, b) => a.numId - b.numId)) {
+      for (const g of untagged.sort((a, b) => (a.kind.endsWith("ct") ? 0 : 1) - (b.kind.endsWith("ct") ? 0 : 1) || a.numId - b.numId)) {
         const iconName = g.tpl ? "template" : (g.kind.endsWith("vm") ? "vm" : "ct");
         items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive(g.kind, g.scopeId) ? "active" : ""}" data-scope="${g.kind}" data-id="${esc(g.scopeId)}">${ico(iconName, g.status === "running" ? "ico-ok" : "ico-muted")}<span>${g.numId} (${esc(g.name)})</span></button>`);
       }
@@ -141,15 +141,6 @@ export function renderTree() {
     const peerCts = (state.clusterPeers || []).flatMap((p) => (p.containers || []).map((c) => ({ ...c, peerNode: p.name })));
     for (const rp of state.rpools) {
       items.push(`<div class="tree-item tree-indent-1">${ico("storage", "ico-indigo")}<span>Pool: ${esc(rp.id)}</span></div>`);
-      for (const vid of (rp.vms || [])) {
-        const v = vms.find((x) => x.id === vid);
-        if (v) {
-          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("vm", v.id) ? "active" : ""}" data-scope="vm" data-id="${v.id}">${ico("vm", v.status === "running" ? "ico-ok" : "ico-muted")}<span>${v.id} (${esc(v.name)})${renderTagPills(v.tags)}</span></button>`);
-        } else {
-          const pv = peerVms.find((x) => x.id === vid && matchGuest(x.id, x.name, x.tags));
-          if (pv) items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("peervm", `${pv.peerNode}::${pv.id}`) ? "active" : ""}" data-scope="peervm" data-id="${esc(`${pv.peerNode}::${pv.id}`)}">${ico("vm", pv.status === "running" ? "ico-ok" : "ico-muted")}<span>${pv.id} (${esc(pv.name)} @ ${esc(pv.peerNode)})${renderTagPills(pv.tags)}</span></button>`);
-        }
-      }
       for (const cname of (rp.cts || [])) {
         const c = cts.find((x) => x.name === cname);
         if (c) {
@@ -157,6 +148,15 @@ export function renderTree() {
         } else {
           const pc = peerCts.find((x) => x.name === cname && matchGuest(x.ctid || "", x.name, x.tags));
           if (pc) items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("peerct", `${pc.peerNode}::${pc.name}`) ? "active" : ""}" data-scope="peerct" data-id="${esc(`${pc.peerNode}::${pc.name}`)}">${ico("ct", pc.state === "running" ? "ico-ok" : "ico-muted")}<span>${pc.ctid || 100} (${esc(pc.name)} @ ${esc(pc.peerNode)})${renderTagPills(pc.tags)}</span></button>`);
+        }
+      }
+      for (const vid of (rp.vms || [])) {
+        const v = vms.find((x) => x.id === vid);
+        if (v) {
+          items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("vm", v.id) ? "active" : ""}" data-scope="vm" data-id="${v.id}">${ico("vm", v.status === "running" ? "ico-ok" : "ico-muted")}<span>${v.id} (${esc(v.name)})${renderTagPills(v.tags)}</span></button>`);
+        } else {
+          const pv = peerVms.find((x) => x.id === vid && matchGuest(x.id, x.name, x.tags));
+          if (pv) items.push(`<button type="button" class="tree-item tree-indent-2 ${isActive("peervm", `${pv.peerNode}::${pv.id}`) ? "active" : ""}" data-scope="peervm" data-id="${esc(`${pv.peerNode}::${pv.id}`)}">${ico("vm", pv.status === "running" ? "ico-ok" : "ico-muted")}<span>${pv.id} (${esc(pv.name)} @ ${esc(pv.peerNode)})${renderTagPills(pv.tags)}</span></button>`);
         }
       }
     }
@@ -174,9 +174,9 @@ export function renderTree() {
         const nVms = (nd.vms || []).filter((v) => matchGuest(v.id, v.name, v.tags));
         const nCts = (nd.containers || []).filter((c) => matchGuest(c.ctid || "", c.name, c.tags));
         const guests = [
-          ...nVms.map((v) => ({ kind: nd.isLocal ? "vm" : "peervm", numId: v.id, scopeId: nd.isLocal ? v.id : `${nd.name}::${v.id}`, name: v.name, status: v.status, tpl: v.is_template, tags: v.tags })),
           ...nCts.map((c) => ({ kind: nd.isLocal ? "ct" : "peerct", numId: c.ctid || 100, scopeId: nd.isLocal ? c.name : `${nd.name}::${c.name}`, name: c.name, status: c.state, tpl: c.is_template, tags: c.tags })),
-        ].sort((a, b) => a.numId - b.numId);
+          ...nVms.map((v) => ({ kind: nd.isLocal ? "vm" : "peervm", numId: v.id, scopeId: nd.isLocal ? v.id : `${nd.name}::${v.id}`, name: v.name, status: v.status, tpl: v.is_template, tags: v.tags })),
+        ].sort((a, b) => (a.kind.endsWith("ct") ? 0 : 1) - (b.kind.endsWith("ct") ? 0 : 1) || a.numId - b.numId);
         for (const g of guests) {
           const iconName = g.tpl ? "template" : (g.kind.endsWith("vm") ? "vm" : "ct");
           const iconCls = g.status === "running" ? "ico-ok" : "ico-muted";

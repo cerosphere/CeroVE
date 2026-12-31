@@ -259,12 +259,34 @@ export function bindWizards(ctx) {
     renderCtTemplateSelect();
   }
 
+  function computeNextGuestId(kind) {
+    const used = new Set();
+    for (const v of state.vms || []) used.add(Number(v.id));
+    for (const c of state.containers || []) used.add(Number(c.ctid || 0));
+    for (const p of state.clusterPeers || []) {
+      for (const v of p.vms || []) used.add(Number(v.id));
+      for (const c of p.containers || []) used.add(Number(c.ctid || 0));
+    }
+    const opts = state.dcOptions || {};
+    const start = Math.max(100, Number(kind === "ct" ? (opts.next_id_min || 100) : (opts.vm_next_id_min || 200)));
+    const max = Math.max(start, Number(opts.next_id_max || 999999));
+    for (let id = start; id <= max; id += 1) {
+      if (!used.has(id)) return id;
+    }
+    return start;
+  }
+
   $("#open-vm-modal-btn").addEventListener("click", openCreateVmModal);
   async function openCreateVmModal(overrideNode = "") {
+    if (!state.dcOptions) {
+      const optRes = await api("/datacenter/options").catch(() => null);
+      if (optRes?.data) state.dcOptions = optRes.data;
+    }
     if (!state.rpools.length) {
       const rp = await api("/resource-pools").catch(() => ({ data: [] }));
       state.rpools = rp.data || [];
     }
+    if ($("#vm-id")) $("#vm-id").value = String(computeNextGuestId("vm"));
     if ($("#vm-node")) $("#vm-node").innerHTML = clusterNodeOptions(overrideNode);
     const selNode = $("#vm-node")?.value || state.telemetry?.hostname || "cerove";
     await loadVmWizardNodeResources(selNode);
@@ -300,10 +322,15 @@ export function bindWizards(ctx) {
 
   $("#open-ct-modal-btn").addEventListener("click", openCreateCtModal);
   async function openCreateCtModal(overrideNode = "") {
+    if (!state.dcOptions) {
+      const optRes = await api("/datacenter/options").catch(() => null);
+      if (optRes?.data) state.dcOptions = optRes.data;
+    }
     if (!state.rpools.length) {
       const rp = await api("/resource-pools").catch(() => ({ data: [] }));
       state.rpools = rp.data || [];
     }
+    if ($("#ct-id")) $("#ct-id").value = String(computeNextGuestId("ct"));
     if ($("#ct-node")) $("#ct-node").innerHTML = clusterNodeOptions(overrideNode);
     const selNode = $("#ct-node")?.value || state.telemetry?.hostname || "cerove";
     await loadCtWizardNodeResources(selNode);
