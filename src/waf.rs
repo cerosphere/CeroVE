@@ -14,6 +14,7 @@ use tokio_rustls::TlsAcceptor;
 
 const WAF_CONFIG_FILE: &str = "/etc/cero-ve/waf-config.json";
 const WAF_EVENTS_FILE: &str = "/var/lib/cero-ve/waf-events.jsonl";
+const WAF_THREAT_IPS_FILE: &str = "/var/lib/cero-ve/waf-threat-ips.txt";
 const WAF_STATS_FILE: &str = "/var/lib/cero-ve/waf-stats.json";
 const WAF_TEMP_BANS_FILE: &str = "/var/lib/cero-ve/waf-temp-bans.json";
 const WAF_STATUS_FILE: &str = "/run/cero-waf/status.json";
@@ -66,6 +67,12 @@ impl Default for WafRuleToggles {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PathRateLimit {
+    pub path_prefix: String,
+    pub rpm: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WafSite {
     pub id: String,
@@ -86,6 +93,12 @@ pub struct WafSite {
     pub allow_paths: Vec<String>,
     #[serde(default)]
     pub blocked_countries: Vec<String>,
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    #[serde(default)]
+    pub path_rate_limits: Vec<PathRateLimit>,
+    #[serde(default)]
+    pub csp: String,
     #[serde(default)]
     pub comment: String,
 }
@@ -225,6 +238,14 @@ pub struct WafConfig {
     pub trusted_proxies: Vec<String>,
     #[serde(default)]
     pub geoip_csv_path: String,
+    #[serde(default = "default_true")]
+    pub security_headers_enabled: bool,
+    #[serde(default = "default_true")]
+    pub strip_server_headers: bool,
+    #[serde(default)]
+    pub anomaly_threshold: u32,
+    #[serde(default)]
+    pub threat_feed_urls: Vec<String>,
     #[serde(default)]
     pub rules: WafRuleToggles,
     #[serde(default)]
@@ -261,6 +282,10 @@ impl Default for WafConfig {
             tls_key_path: String::new(),
             trusted_proxies: default_trusted_proxies(),
             geoip_csv_path: String::new(),
+            security_headers_enabled: true,
+            strip_server_headers: true,
+            anomaly_threshold: 0,
+            threat_feed_urls: Vec::new(),
             rules: WafRuleToggles::default(),
             custom_rules: Vec::new(),
             lists: WafLists::default(),
@@ -405,6 +430,7 @@ struct WafShared {
     temp_bans: Mutex<HashMap<String, WafTempBan>>,
     alert_ts: Mutex<HashMap<String, u64>>,
     geoip: RwLock<WafGeoIndex>,
+    threat_ips: RwLock<Vec<String>>,
     runtime: Mutex<WafRuntimeStatus>,
     events_lock: Mutex<()>,
     notify: Notify,
@@ -442,6 +468,7 @@ fn shared() -> Arc<WafShared> {
                 temp_bans: Mutex::new(HashMap::new()),
                 alert_ts: Mutex::new(HashMap::new()),
                 geoip: RwLock::new(geoip),
+                threat_ips: RwLock::new(load_threat_ips_disk()),
                 runtime: Mutex::new(WafRuntimeStatus {
                     running: false,
                     listen_addr: cfg.listen_addr,
@@ -662,6 +689,10 @@ pub struct WafSettingsUpdate {
     pub tls_key_path: Option<String>,
     pub trusted_proxies: Option<Vec<String>>,
     pub geoip_csv_path: Option<String>,
+    pub security_headers_enabled: Option<bool>,
+    pub strip_server_headers: Option<bool>,
+    pub anomaly_threshold: Option<u32>,
+    pub threat_feed_urls: Option<Vec<String>>,
 }
 
 pub fn update_settings(req: WafSettingsUpdate) -> Result<WafConfig, String> {
@@ -724,6 +755,23 @@ pub fn update_settings(req: WafSettingsUpdate) -> Result<WafConfig, String> {
     }
     if let Some(v) = req.challenge_on_cc {
         cfg.challenge_on_cc = v;
+    }
+    if let Some(v) = req.security_headers_enabled {
+        cfg.security_headers_enabled = v;
+    }
+    if let Some(v) = req.strip_server_headers {
+        cfg.strip_server_headers = v;
+    }
+    if let Some(v) = req.anomaly_threshold {
+        cfg.anomaly_threshold = v.min(100);
+    }
+    if let Some(urls) = req.threat_feed_urls {
+        cfg.threat_feed_urls = urls
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| u.starts_with("https://") && u.len() <= 512)
+            .take(16)
+            .collect();
     }
     if let Some(v) = req.tls_enabled {
         cfg.tls_enabled = v;
@@ -809,6 +857,9 @@ pub struct WafSiteRequest {
     pub disabled_rules: Option<Vec<String>>,
     pub allow_paths: Option<Vec<String>>,
     pub blocked_countries: Option<Vec<String>>,
+    pub allowed_methods: Option<Vec<String>>,
+    pub path_rate_limits: Option<Vec<PathRateLimit>>,
+    pub csp: Option<String>,
     pub comment: Option<String>,
 }
 
@@ -843,6 +894,18 @@ pub fn upsert_site(req: WafSiteRequest) -> Result<WafConfig, String> {
         disabled_rules: req.disabled_rules.map(|v| normalize_string_list(&v)).unwrap_or_default(),
         allow_paths: req.allow_paths.map(|v| normalize_string_list(&v)).unwrap_or_default(),
         blocked_countries: req.blocked_countries.map(|v| normalize_country_codes(&v)).unwrap_or_default(),
+        allowed_methods: req
+            .allowed_methods
+            .map(|v| v.into_iter().map(|m| m.trim().to_ascii_uppercase()).filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_uppercase())).collect())
+            .unwrap_or_default(),
+        path_rate_limits: req
+            .path_rate_limits
+            .map(|v| v.into_iter().filter_map(|p| {
+                let pf = p.path_prefix.trim().to_string();
+                if pf.starts_with('/') && p.rpm > 0 { Some(PathRateLimit { path_prefix: pf, rpm: p.rpm.clamp(1, 100_000) }) } else { None }
+            }).collect())
+            .unwrap_or_default(),
+        csp: req.csp.unwrap_or_default().chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect::<String>().trim().into(),
         comment: req.comment.unwrap_or_default().trim().into(),
     };
     if let Some(pos) = cfg.sites.iter().position(|s| s.id == id) {
@@ -1857,6 +1920,153 @@ pub fn extract_inspectable_body(headers: &[(String, String)], raw: &[u8]) -> (St
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn match_path_rate_limit<'a>(site: &'a WafSite, path: &str) -> Option<&'a PathRateLimit> {
+    let p_lc = path.to_ascii_lowercase();
+    site.path_rate_limits
+        .iter()
+        .filter(|r| r.rpm > 0 && p_lc.starts_with(&r.path_prefix.to_ascii_lowercase()))
+        .max_by_key(|r| r.path_prefix.len())
+}
+
+fn rule_weight(risk: &str) -> u32 {
+    match risk {
+        "rce" | "sqli" | "jndi" | "xxe" | "deser" | "lfi" | "ssrf" | "ssti" => 5,
+        "xss" | "nosqli" | "proto" | "crlf" | "scanner" | "method" => 3,
+        _ => 2,
+    }
+}
+
+pub fn harden_response_headers(
+    rbuf: &[u8],
+    head_end: usize,
+    is_https: bool,
+    add_security: bool,
+    strip_server: bool,
+    custom_csp: &str,
+) -> Vec<u8> {
+    let head = String::from_utf8_lossy(&rbuf[..head_end]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("HTTP/1.1 200 OK");
+    let mut kept: Vec<String> = Vec::new();
+    let mut present: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for ln in lines {
+        if let Some((k, _)) = ln.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if strip_server && matches!(kl.as_str(), "server" | "x-powered-by") {
+                continue;
+            }
+            present.insert(kl);
+        }
+        kept.push(ln.to_string());
+    }
+    if add_security {
+        let mut defaults: Vec<(&str, &str)> = vec![
+            ("x-content-type-options", "X-Content-Type-Options: nosniff"),
+            ("x-frame-options", "X-Frame-Options: SAMEORIGIN"),
+            ("referrer-policy", "Referrer-Policy: strict-origin-when-cross-origin"),
+            ("permissions-policy", "Permissions-Policy: geolocation=(), microphone=(), camera=()"),
+        ];
+        if is_https {
+            defaults.push(("strict-transport-security", "Strict-Transport-Security: max-age=31536000; includeSubDomains"));
+        }
+        for (k, line) in defaults {
+            if !present.contains(k) {
+                kept.push(line.to_string());
+            }
+        }
+        let csp = custom_csp.trim();
+        if !csp.is_empty() && !present.contains("content-security-policy") {
+            let safe_csp: String = csp.chars().filter(|c| !matches!(c, '\r' | '\n' | '\0')).collect();
+            kept.push(format!("Content-Security-Policy: {safe_csp}"));
+        }
+    }
+    let body = &rbuf[head_end + 4..];
+    let mut out = Vec::with_capacity(status_line.len() + kept.iter().map(|s| s.len() + 2).sum::<usize>() + 4 + body.len());
+    out.extend_from_slice(status_line.as_bytes());
+    for ln in kept {
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(ln.as_bytes());
+    }
+    out.extend_from_slice(b"\r\n\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn parse_threat_feed_lines(raw: &str, max_entries: usize) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for ln in raw.lines() {
+        let t = ln.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        let tok = t.split_whitespace().next().unwrap_or("");
+        let valid = if let Some((ip_s, p_s)) = tok.split_once('/') {
+            match (ip_s.parse::<IpAddr>(), p_s.parse::<u8>()) {
+                (Ok(IpAddr::V4(_)), Ok(p)) => p <= 32,
+                (Ok(IpAddr::V6(_)), Ok(p)) => p <= 128,
+                _ => false,
+            }
+        } else {
+            tok.parse::<IpAddr>().is_ok()
+        };
+        if valid && seen.insert(tok.to_string()) {
+            out.push(tok.to_string());
+            if out.len() >= max_entries {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn load_threat_ips_disk() -> Vec<String> {
+    fs::read_to_string(WAF_THREAT_IPS_FILE)
+        .map(|s| parse_threat_feed_lines(&s, 5000))
+        .unwrap_or_default()
+}
+
+pub async fn sync_threat_intel_feeds() -> Result<serde_json::Value, String> {
+    let urls = get_config().threat_feed_urls;
+    if urls.is_empty() {
+        return Err("No threat_feed_urls configured".into());
+    }
+    let mut combined = String::new();
+    let mut synced_feeds = 0usize;
+    let mut errors = Vec::new();
+    for u in urls {
+        if !u.starts_with("https://") {
+            errors.push(format!("Skipped non-HTTPS feed: {u}"));
+            continue;
+        }
+        let out = tokio::process::Command::new("curl")
+            .args(["-sf", "--max-time", "15", "--max-filesize", "2097152", &u])
+            .output()
+            .await;
+        match out {
+            Ok(o) if o.status.success() => {
+                combined.push_str(&String::from_utf8_lossy(&o.stdout));
+                combined.push('\n');
+                synced_feeds += 1;
+            }
+            Ok(o) => errors.push(format!("{u}: curl rc={:?}", o.status.code())),
+            Err(e) => errors.push(format!("{u}: {e}")),
+        }
+    }
+    let entries = parse_threat_feed_lines(&combined, 5000);
+    if entries.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    if let Some(p) = Path::new(WAF_THREAT_IPS_FILE).parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    write_atomic_file(WAF_THREAT_IPS_FILE, &format!("{}\n", entries.join("\n")))?;
+    if let Ok(mut g) = shared().threat_ips.write() {
+        *g = entries.clone();
+    }
+    Ok(serde_json::json!({ "feeds": synced_feeds, "entries": entries.len(), "errors": errors }))
+}
+
 pub fn evaluate_request(
     cfg: &WafConfig,
     site: &WafSite,
@@ -1955,86 +2165,128 @@ pub fn evaluate_request(
         }
     }
 
-    // 8: Built-in high-signal L7 signatures (respecting per-site disabled_rules)
+    // 8: Built-in high-signal L7 signatures (respecting per-site disabled_rules & optional anomaly_threshold)
+    let mut anomaly_score = 0u32;
+    let mut hits_names: Vec<String> = Vec::new();
+    let mut first_risk = String::new();
+    let mut first_id = String::new();
+    let mut first_name = String::new();
+    let mut first_status = cfg.block_status;
+    macro_rules! l7_hit {
+        ($risk:expr, $id:expr, $name:expr, $status:expr) => {{
+            let risk_s: String = $risk.into();
+            let id_s: String = $id.into();
+            let name_s: String = $name.into();
+            if cfg.anomaly_threshold == 0 {
+                return WafDecision { action: eff_action.clone(), risk_type: risk_s, rule_id: id_s, rule_name: name_s, status_code: $status };
+            }
+            anomaly_score = anomaly_score.saturating_add(rule_weight(&risk_s));
+            hits_names.push(risk_s.clone());
+            if first_risk.is_empty() {
+                first_risk = risk_s;
+                first_id = id_s;
+                first_name = name_s;
+                first_status = $status;
+            }
+        }};
+    }
+
+    if !site.allowed_methods.is_empty() {
+        let m_up = method.to_ascii_uppercase();
+        if !site.allowed_methods.iter().any(|x| x.eq_ignore_ascii_case(&m_up)) {
+            return WafDecision { action: eff_action, risk_type: "method".into(), rule_id: "site-method".into(), rule_name: format!("Disallowed HTTP method {m_up}"), status_code: 405 };
+        }
+    }
+
     let combined = format!("{uri_norm}\n{body_norm}");
     if cfg.rules.bad_methods && !site_rule_disabled(site, "method") && matches!(method.to_ascii_uppercase().as_str(), "TRACE" | "TRACK" | "DEBUG") {
-        return WafDecision { action: eff_action, risk_type: "method".into(), rule_id: "builtin-method".into(), rule_name: format!("Blocked HTTP method {method}"), status_code: 405 };
+        l7_hit!("method", "builtin-method", format!("Blocked HTTP method {method}"), 405);
     }
     if cfg.rules.scanner_ua && !site_rule_disabled(site, "scanner") && !ua_norm.is_empty() {
         const SCANNERS: &[&str] = &["sqlmap", "nikto", "acunetix", "nessus", "masscan", "zgrab", "nuclei", "wpscan", "dirbuster", "gobuster"];
         if let Some(s) = SCANNERS.iter().find(|s| ua_norm.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "scanner".into(), rule_id: "builtin-scanner".into(), rule_name: format!("Scanner User-Agent ({s})"), status_code: cfg.block_status };
+            l7_hit!("scanner", "builtin-scanner", format!("Scanner User-Agent ({s})"), cfg.block_status);
         }
     }
     if !site_rule_disabled(site, "xxe") {
         const XXE: &[&str] = &["<!entity", "system \"file://", "system 'file://", "system \"http://"];
         if let Some(s) = XXE.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "xxe".into(), rule_id: "builtin-xxe".into(), rule_name: format!("XML external entity ({s})"), status_code: cfg.block_status };
+            l7_hit!("xxe", "builtin-xxe", format!("XML external entity ({s})"), cfg.block_status);
         }
     }
     if cfg.rules.lfi && !site_rule_disabled(site, "lfi") {
         const LFI: &[&str] = &["../", "..\\", "\0", "%00", "/etc/passwd", "/etc/shadow", "/proc/self/environ", "php://filter", "php://input", "expect://", "data://text/html", "file:///", ".htaccess", "/.env"];
         if let Some(s) = LFI.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "lfi".into(), rule_id: "builtin-lfi".into(), rule_name: format!("Path traversal / LFI ({s})"), status_code: cfg.block_status };
+            l7_hit!("lfi", "builtin-lfi", format!("Path traversal / LFI ({s})"), cfg.block_status);
         }
     }
     if cfg.rules.sqli && !site_rule_disabled(site, "sqli") {
         const SQLI: &[&str] = &["union select", "union all select", " or 1=1", "' or '", "1' or '1'='1", "having 1=1", "group_concat(", "sleep(", "benchmark(", "waitfor delay", "information_schema", "load_file(", "into outfile", "xp_cmdshell", "drop table ", "alter table "];
         if let Some(s) = SQLI.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "sqli".into(), rule_id: "builtin-sqli".into(), rule_name: format!("SQL injection pattern ({s})"), status_code: cfg.block_status };
+            l7_hit!("sqli", "builtin-sqli", format!("SQL injection pattern ({s})"), cfg.block_status);
         }
     }
     if cfg.rules.xss && !site_rule_disabled(site, "xss") {
         const XSS: &[&str] = &["<script", "javascript:", "vbscript:", "data:text/html", "onerror=", "onload=", "onclick=", "onmouseover=", "onfocus=", "ontoggle=", "onanimationstart=", "srcdoc=", "document.cookie", "<iframe", "<object", "<embed", "<svg/onload", "<svg onload"];
         if let Some(s) = XSS.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "xss".into(), rule_id: "builtin-xss".into(), rule_name: format!("XSS pattern ({s})"), status_code: cfg.block_status };
+            l7_hit!("xss", "builtin-xss", format!("XSS pattern ({s})"), cfg.block_status);
         }
     }
     if cfg.rules.rce && !site_rule_disabled(site, "rce") {
         const RCE: &[&str] = &["; cat /etc", ";cat /etc", "| cat /etc", "|cat /etc", "; id", "| id", "&& whoami", "&&whoami", "; whoami", ";whoami", "; uname", ";uname", "| bash", "|bash", "/bin/sh -c", "/bin/bash -c", "nc -e ", "mkfifo ", "socat tcp", "curl http", "wget http", "chmod +x", "python -c", "perl -e", "powershell -enc", "shell_exec(", "passthru(", "base64_decode("];
         if let Some(s) = RCE.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "rce".into(), rule_id: "builtin-rce".into(), rule_name: format!("Command injection ({s})"), status_code: cfg.block_status };
+            l7_hit!("rce", "builtin-rce", format!("Command injection ({s})"), cfg.block_status);
         }
     }
     if !site_rule_disabled(site, "deser") {
         const DESER: &[&str] = &["phar://", "expect://", "gopher://", "dict://", "php://input", "php://filter", "o:8:\"stdclass\"", "aced0005", "ro0abx"];
         if let Some(s) = DESER.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "deser".into(), rule_id: "builtin-deser".into(), rule_name: format!("Deserialization or stream wrapper ({s})"), status_code: cfg.block_status };
+            l7_hit!("deser", "builtin-deser", format!("Deserialization or stream wrapper ({s})"), cfg.block_status);
         }
     }
     if !site_rule_disabled(site, "crlf") {
         let raw_lc = format!("{}\n{}", uri.to_ascii_lowercase(), body_preview.to_ascii_lowercase());
         const CRLF: &[&str] = &["\r\nset-cookie:", "\r\nlocation:", "%0d%0aset-cookie:", "%0d%0alocation:", "%0d%0a%0d%0a"];
         if let Some(s) = CRLF.iter().find(|s| combined.contains(*s) || raw_lc.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "crlf".into(), rule_id: "builtin-crlf".into(), rule_name: format!("CRLF header injection ({s})"), status_code: cfg.block_status };
+            l7_hit!("crlf", "builtin-crlf", format!("CRLF header injection ({s})"), cfg.block_status);
         }
     }
     if !site_rule_disabled(site, "jndi") && combined.contains("${jndi:") {
-        return WafDecision { action: eff_action, risk_type: "jndi".into(), rule_id: "builtin-jndi".into(), rule_name: "Log4Shell JNDI lookup".into(), status_code: cfg.block_status };
+        l7_hit!("jndi", "builtin-jndi", "Log4Shell JNDI lookup", cfg.block_status);
     }
     if !site_rule_disabled(site, "ssti") {
         const SSTI: &[&str] = &["{{7*7}}", "${7*7}", "#{7*7}", "<%=", "{{config", "{{self.__", "{{request."];
         if let Some(s) = SSTI.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "ssti".into(), rule_id: "builtin-ssti".into(), rule_name: format!("Template injection ({s})"), status_code: cfg.block_status };
+            l7_hit!("ssti", "builtin-ssti", format!("Template injection ({s})"), cfg.block_status);
         }
     }
     if !site_rule_disabled(site, "nosqli") {
         const NOSQLI: &[&str] = &["\"$ne\"", "\"$gt\"", "\"$lt\"", "\"$where\"", "\"$regex\""];
         if let Some(s) = NOSQLI.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "nosqli".into(), rule_id: "builtin-nosqli".into(), rule_name: format!("NoSQL injection operator ({s})"), status_code: cfg.block_status };
+            l7_hit!("nosqli", "builtin-nosqli", format!("NoSQL injection operator ({s})"), cfg.block_status);
         }
     }
     if !site_rule_disabled(site, "proto") {
         const PROTO: &[&str] = &["__proto__", "constructor.prototype", "constructor[\"prototype\"]"];
         if let Some(s) = PROTO.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "proto".into(), rule_id: "builtin-proto".into(), rule_name: format!("Prototype pollution ({s})"), status_code: cfg.block_status };
+            l7_hit!("proto", "builtin-proto", format!("Prototype pollution ({s})"), cfg.block_status);
         }
     }
     if cfg.rules.ssrf && !site_rule_disabled(site, "ssrf") {
         const SSRF: &[&str] = &["169.254.169.254", "169.254.170.2", "metadata.google.internal", "metadata.azure", "100.100.100.200", "fd00:ec2::254", "0xa9fea9fe", "2852039166"];
         if let Some(s) = SSRF.iter().find(|s| combined.contains(*s)) {
-            return WafDecision { action: eff_action, risk_type: "ssrf".into(), rule_id: "builtin-ssrf".into(), rule_name: format!("SSRF metadata target ({s})"), status_code: cfg.block_status };
+            l7_hit!("ssrf", "builtin-ssrf", format!("SSRF metadata target ({s})"), cfg.block_status);
         }
+    }
+    if anomaly_score > 0 {
+        let act = if anomaly_score >= cfg.anomaly_threshold { eff_action.clone() } else { "log".into() };
+        return WafDecision {
+            action: act,
+            risk_type: first_risk,
+            rule_id: first_id,
+            rule_name: format!("Anomaly score {anomaly_score}/{} ({}) [{}]", cfg.anomaly_threshold, hits_names.join("+"), first_name),
+            status_code: first_status,
+        };
     }
     if cfg.rules.cc_limit && !site_rule_disabled(site, "cc") && rate_exceeded {
         return WafDecision { action: eff_action, risk_type: "cc".into(), rule_id: "builtin-cc".into(), rule_name: format!("Rate limit exceeded ({}/min)", site.rate_limit_rpm), status_code: 429 };
@@ -2752,6 +3004,13 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
     let client_cc = geo_hit.as_ref().map(|g| g.country_code.as_str()).or(cf_cc.as_deref());
 
     let mut rate_hits: u32 = 0;
+    let threat_hit = if is_whitelisted_ip {
+        false
+    } else if let Ok(ip) = client_ip.parse::<IpAddr>().map(normalize_ip) {
+        st.threat_ips.read().ok().is_some_and(|list| list.iter().any(|c| ip_in_cidr(ip, c)))
+    } else {
+        false
+    };
     let mut decision = if let Some(tb) = active_temp_ban {
         WafDecision {
             action: mode_action(&site.mode),
@@ -2760,11 +3019,29 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
             rule_name: format!("Temporary auto-ban ({} hits)", tb.hits),
             status_code: cfg.block_status,
         }
+    } else if threat_hit && site.mode != "off" {
+        WafDecision {
+            action: mode_action(&site.mode),
+            risk_type: "threat_intel".into(),
+            rule_id: "builtin-threat-feed".into(),
+            rule_name: format!("Threat intel feed IP ({client_ip})"),
+            status_code: cfg.block_status,
+        }
     } else {
+        let req_path = uri.split_once('?').map(|(p, _)| p).unwrap_or(uri);
         let (rate_exceeded, hits) = st
             .rates
             .lock()
-            .map(|mut r| check_rate_limit_count(&mut r, &site.id, &client_ip, site.rate_limit_rpm, now))
+            .map(|mut r| {
+                let (over_site, h_site) = check_rate_limit_count(&mut r, &site.id, &client_ip, site.rate_limit_rpm, now);
+                if let Some(pr) = match_path_rate_limit(&site, req_path) {
+                    let key = format!("{}:{}", site.id, pr.path_prefix);
+                    let (over_p, h_p) = check_rate_limit_count(&mut r, &key, &client_ip, pr.rpm, now);
+                    (over_site || over_p, h_site.max(h_p))
+                } else {
+                    (over_site, h_site)
+                }
+            })
             .unwrap_or((false, 0));
         rate_hits = hits;
         evaluate_request(&cfg, &site, &client_ip, method, uri, &headers, &body_preview, rate_exceeded, client_cc)
@@ -3110,6 +3387,11 @@ async fn handle_waf_conn<S: AsyncRead + AsyncWrite + Unpin>(mut client: S, peer:
                     }
                 }
             }
+            if !is_ws && site.mode != "off" && (cfg.security_headers_enabled || cfg.strip_server_headers || !site.csp.is_empty()) {
+                let is_https = cfg.tls_enabled
+                    || headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-forwarded-proto") && v.eq_ignore_ascii_case("https"));
+                rbuf = harden_response_headers(&rbuf, pos, is_https, cfg.security_headers_enabled, cfg.strip_server_headers, &site.csp);
+            }
         }
         if !rbuf.is_empty() && client.write_all(&rbuf).await.is_err() {
             return;
@@ -3359,6 +3641,9 @@ mod tests {
             disabled_rules: Vec::new(),
             allow_paths: Vec::new(),
             blocked_countries: Vec::new(),
+            allowed_methods: Vec::new(),
+            path_rate_limits: Vec::new(),
+            csp: String::new(),
             comment: String::new(),
         }
     }
@@ -3702,5 +3987,43 @@ mod tests {
         let h16 = parse_ws_frame_header(&f16).expect("16-bit masked frame");
         assert_eq!(h16.payload_len, 300);
         assert_eq!(h16.header_len, 8);
+    }
+
+    #[test]
+    fn hardens_headers_method_allowlist_path_rl_anomaly_and_threat_feed() {
+        let raw = b"HTTP/1.1 200 OK\r\nServer: Apache/2.4\r\nX-Powered-By: PHP/8.2\r\nContent-Security-Policy: default-src 'self'\r\n\r\nhello";
+        let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let out = harden_response_headers(raw, end, true, true, true, "default-src 'none'");
+        let out_s = String::from_utf8(out).unwrap();
+        assert!(!out_s.contains("Apache/2.4") && !out_s.contains("PHP/8.2"));
+        assert!(out_s.contains("X-Content-Type-Options: nosniff"));
+        assert!(out_s.contains("X-Frame-Options: SAMEORIGIN"));
+        assert!(out_s.contains("Strict-Transport-Security: max-age=31536000"));
+        assert!(out_s.contains("Content-Security-Policy: default-src 'self'")); // never overwrite backend CSP
+        assert!(out_s.ends_with("\r\n\r\nhello"));
+
+        let mut s = test_site("block");
+        s.allowed_methods = vec!["GET".into(), "POST".into()];
+        let dm = evaluate_request(&WafConfig::default(), &s, "203.0.113.1", "DELETE", "/x", &[], "", false, None);
+        assert_eq!(dm.action, "block");
+        assert_eq!(dm.status_code, 405);
+
+        s.path_rate_limits = vec![
+            PathRateLimit { path_prefix: "/api".into(), rpm: 60 },
+            PathRateLimit { path_prefix: "/api/login".into(), rpm: 10 },
+        ];
+        assert_eq!(match_path_rate_limit(&s, "/api/login/check").unwrap().rpm, 10);
+        assert_eq!(match_path_rate_limit(&s, "/api/items").unwrap().rpm, 60);
+        assert!(match_path_rate_limit(&s, "/static/a.css").is_none());
+
+        let mut cfg = WafConfig::default();
+        cfg.anomaly_threshold = 6;
+        let d_low = evaluate_request(&cfg, &test_site("block"), "203.0.113.1", "GET", "/?x=1%20union%20select%201", &[], "", false, None);
+        assert_eq!(d_low.action, "log"); // weight 5 < threshold 6
+        let d_high = evaluate_request(&cfg, &test_site("block"), "203.0.113.1", "GET", "/?x=1%20union%20select%201&y=<script>", &[], "", false, None);
+        assert_eq!(d_high.action, "block"); // weight 5+3=8 >= 6
+
+        let feed = "# comment\n203.0.113.0/24 ; bad\n198.51.100.7\nnot-an-ip\n999.1.1.1\n198.51.100.7\n";
+        assert_eq!(parse_threat_feed_lines(feed, 10), vec!["203.0.113.0/24", "198.51.100.7"]);
     }
 }

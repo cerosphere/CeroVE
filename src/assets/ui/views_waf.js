@@ -217,6 +217,9 @@ function renderSitesTab(cfg) {
         <div class="field-group" style="margin:0;"><label>Disabled Rules (comma)</label><input name="disabled_rules" placeholder="sqli,xss" value="${esc((ed?.disabled_rules || []).join(","))}" /></div>
         <div class="field-group" style="margin:0;"><label>Allow Paths (comma wildcard)</label><input name="allow_paths" placeholder="/admin/editor*" value="${esc((ed?.allow_paths || []).join(","))}" /></div>
         <div class="field-group" style="margin:0;"><label>Blocked Countries (ISO-2)</label><input name="blocked_countries" placeholder="CN,RU" value="${esc((ed?.blocked_countries || []).join(","))}" /></div>
+        <div class="field-group" style="margin:0;"><label>Allowed Methods (comma)</label><input name="allowed_methods" placeholder="GET,POST,HEAD" value="${esc((ed?.allowed_methods || []).join(","))}" /></div>
+        <div class="field-group" style="margin:0;"><label>Path Rate Limits (/path=rpm)</label><input name="path_rate_limits" placeholder="/login=10,/api=60" value="${esc((ed?.path_rate_limits || []).map((r) => `${r.path_prefix}=${r.rpm}`).join(","))}" /></div>
+        <div class="field-group" style="margin:0;"><label>CSP Header (opt.)</label><input name="csp" placeholder="default-src 'self'" value="${esc(ed?.csp || "")}" /></div>
         <div class="field-group" style="margin:0;"><label>Comment</label><input name="comment" placeholder="Optional note" value="${esc(ed?.comment || "")}" /></div>
         <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="enabled" value="1" ${ed ? (ed.enabled ? "checked" : "") : "checked"} /> Enabled</label>
         <button type="submit" class="btn-primary">${ed ? "Update Site" : "Add Site"}</button>
@@ -375,6 +378,10 @@ function renderSettingsTab(cfg, status) {
       <div class="field-group"><label>Blocked Countries (ISO-2, comma)</label><input name="blocked_countries" value="${esc((cfg?.blocked_countries || []).join(","))}" placeholder="e.g. CN,RU" /></div>
       <div class="field-group"><label>Alert Cooldown (sec)</label><input type="number" name="alert_cooldown_secs" min="10" max="3600" value="${Number(cfg?.alert_cooldown_secs || 60)}" /></div>
       <div class="field-group"><label>Brute-Force 401/403 (hits/min)</label><input type="number" name="bruteforce_threshold" min="1" max="1000" value="${Number(cfg?.bruteforce_threshold ?? 10)}" /></div>
+      <div class="field-group"><label>Anomaly Score Threshold (0=instant)</label><input type="number" name="anomaly_threshold" min="0" max="100" value="${Number(cfg?.anomaly_threshold ?? 0)}" /></div>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="security_headers_enabled" value="1" ${cfg?.security_headers_enabled !== false ? "checked" : ""} /> Auto-Inject Security Response Headers (HSTS, nosniff, X-Frame-Options, Referrer &amp; Permissions Policy)</label>
+      <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="strip_server_headers" value="1" ${cfg?.strip_server_headers !== false ? "checked" : ""} /> Strip Backend Fingerprint Headers (<code>Server</code>, <code>X-Powered-By</code>)</label>
+      <div class="field-group" style="grid-column:1 / -1;"><label>Threat Intel IP Feed URLs (HTTPS, one per line)</label><textarea name="threat_feed_urls" rows="3" placeholder="https://www.spamhaus.org/drop/drop.txt">${esc((cfg?.threat_feed_urls || []).join("\n"))}</textarea></div>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="bruteforce_enabled" value="1" ${cfg?.bruteforce_enabled !== false ? "checked" : ""} /> Detect POST Login Brute-Force (upstream 401/403 auto-ban)</label>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="auto_ban_sync_nft" value="1" ${cfg?.auto_ban_sync_nft ? "checked" : ""} /> Sync Temporary Auto-Bans to nftables +waf_ban</label>
       <label class="check-row" style="grid-column:1 / -1;"><input type="checkbox" name="challenge_on_cc" value="1" ${cfg?.challenge_on_cc ? "checked" : ""} /> Send JS Proof-of-Visit Challenge to Browsers on CC Rate Limit</label>
@@ -570,6 +577,12 @@ export async function handleWafSubmit(e, formId, ctx) {
         disabled_rules: String(fd.get("disabled_rules") || "").split(",").map((s) => s.trim()).filter(Boolean),
         allow_paths: String(fd.get("allow_paths") || "").split(",").map((s) => s.trim()).filter(Boolean),
         blocked_countries: String(fd.get("blocked_countries") || "").split(",").map((s) => s.trim()).filter(Boolean),
+        allowed_methods: String(fd.get("allowed_methods") || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
+        path_rate_limits: String(fd.get("path_rate_limits") || "").split(",").map((s) => s.trim()).filter(Boolean).map((pair) => {
+          const [path_prefix, rpm] = pair.split("=");
+          return { path_prefix: (path_prefix || "").trim(), rpm: Number(rpm || 0) };
+        }).filter((p) => p.path_prefix.startsWith("/") && p.rpm > 0),
+        csp: String(fd.get("csp") || "").trim(),
         comment: String(fd.get("comment") || "").trim(),
         enabled: fd.get("enabled") === "1",
       });
@@ -670,6 +683,10 @@ export async function handleWafSubmit(e, formId, ctx) {
         tls_cert_path: String(fd.get("tls_cert_path") || "").trim(),
         tls_key_path: String(fd.get("tls_key_path") || "").trim(),
         geoip_csv_path: String(fd.get("geoip_csv_path") || "").trim(),
+        security_headers_enabled: fd.get("security_headers_enabled") === "1",
+        strip_server_headers: fd.get("strip_server_headers") === "1",
+        anomaly_threshold: Number(fd.get("anomaly_threshold") || 0),
+        threat_feed_urls: String(fd.get("threat_feed_urls") || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
         trusted_proxies: trusted,
       });
       flash("WAF settings saved.");

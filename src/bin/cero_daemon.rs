@@ -734,6 +734,7 @@ async fn main() {
         .route("/api/v1/waf/lists/{kind}/{id}", delete(api_waf_delete_list))
         .route("/api/v1/waf/events", get(api_waf_events).delete(api_waf_clear_events))
         .route("/api/v1/waf/ban", post(api_waf_ban))
+        .route("/api/v1/waf/threat-feed/sync", post(api_waf_threat_feed_sync))
         .route("/api/v1/waf/temp-bans/{ip}", delete(api_waf_delete_temp_ban))
         .route("/api/v1/sdn", get(api_list_sdn).post(api_add_sdn))
         .route("/api/v1/sdn/ipam", get(api_sdn_ipam))
@@ -6947,6 +6948,16 @@ async fn api_waf_settings(
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
     match cero_core::waf::update_settings(req) {
         Ok(cfg) => Json(json!({ "ok": true, "data": cfg, "status": cero_core::waf::get_runtime_status() })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_waf_threat_feed_sync(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::waf::sync_threat_intel_feeds().await;
+    record_audit(&info.username, "waf-threat-feed-sync", "waf", res.is_ok(), "");
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
