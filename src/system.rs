@@ -491,6 +491,30 @@ pub fn render_notify_template(tpl: &str, title: &str, message: &str) -> String {
     tpl.replace("{title}", title).replace("{message}", message)
 }
 
+pub fn render_notify_subject(tpl: &str, title: &str, message: &str) -> String {
+    if tpl.trim().is_empty() {
+        return format!("[Cero VE] {title}");
+    }
+    let rendered = render_notify_template(tpl, title, message);
+    if tpl.contains("{title}") || tpl.contains("{message}") {
+        rendered
+    } else {
+        format!("{rendered} - {title}")
+    }
+}
+
+pub fn render_notify_body(tpl: &str, title: &str, message: &str) -> String {
+    if tpl.trim().is_empty() {
+        return message.to_string();
+    }
+    let rendered = render_notify_template(tpl, title, message);
+    if tpl.contains("{message}") {
+        rendered
+    } else {
+        format!("{message}\n\n{rendered}")
+    }
+}
+
 fn targets_for_matcher(target: &str) -> Vec<&'static str> {
     match target.trim().to_lowercase().as_str() {
         "webhook" => vec!["webhook"],
@@ -535,14 +559,8 @@ pub async fn dispatch_notification_filtered(
 ) -> Result<Vec<String>, String> {
     let cfg = get_notification_config();
     let targets = resolve_notification_targets(&cfg, title, message, target_filter, matcher_name)?;
-    let rendered_subject = {
-        let s = render_notify_template(&cfg.subject_template, title, message);
-        if s.is_empty() { format!("[Cero VE] {title}") } else { s }
-    };
-    let rendered_body = {
-        let b = render_notify_template(&cfg.body_template, title, message);
-        if b.is_empty() { message.to_string() } else { b }
-    };
+    let rendered_subject = render_notify_subject(&cfg.subject_template, title, message);
+    let rendered_body = render_notify_body(&cfg.body_template, title, message);
     let mut delivered = Vec::new();
     let mut errors = Vec::new();
 
@@ -1586,6 +1604,10 @@ mod tests {
         assert_eq!(allowed_notification_targets(&cfg, "Backup failed", "error"), vec!["smtp"]);
         assert!(allowed_notification_targets(&cfg, "HA failover", "node2").is_empty());
         assert_eq!(render_notify_template("[Alert] {title}", "Disk", "Full"), "[Alert] Disk");
+        assert_eq!(render_notify_subject("Notifications", "Cero VE Health Alert", "RAID"), "Notifications - Cero VE Health Alert");
+        assert_eq!(render_notify_subject("[Alert] {title}", "Disk", "Full"), "[Alert] Disk");
+        assert_eq!(render_notify_body("--- No reply", "Health", "md127 degraded"), "md127 degraded\n\n--- No reply");
+        assert_eq!(render_notify_body("Event: {message}", "Health", "md127 degraded"), "Event: md127 degraded");
         assert_eq!(resolve_notification_targets(&cfg, "any", "any", Some("webhook"), None).unwrap(), vec!["webhook"]);
         assert_eq!(resolve_notification_targets(&cfg, "any", "any", None, Some("backup-only")).unwrap(), vec!["smtp"]);
         assert!(resolve_notification_targets(&cfg, "any", "any", None, Some("missing")).is_err());
