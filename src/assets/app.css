@@ -360,6 +360,8 @@ input[aria-invalid="true"], select[aria-invalid="true"], .login-row input[aria-i
 .btn-menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; }
 .btn-split > .btn-menu > summary { border-left: 1px solid rgba(255,255,255,0.28); border-radius: 0 5px 5px 0; padding: 0 7px; }
 .btn-split > .btn-menu > summary.btn-secondary { border-left-color: var(--border-control); margin-left: -1px; }
+.btn-split > .btn-menu > summary.btn-danger { border-left-color: color-mix(in srgb, var(--danger) 38%, transparent); margin-left: -1px; }
+.btn-split > .btn-menu > summary.btn-primary { border-left-color: rgba(255,255,255,0.32); margin-left: -1px; }
 .btn-menu > summary::-webkit-details-marker { display: none; }
 .btn-menu-more { gap: 5px; }
 .btn-menu-pop { position: absolute; top: calc(100% + 4px); right: 0; min-width: 155px; background: var(--surface); border: 1px solid var(--border); border-radius: 5px; box-shadow: 0 6px 18px rgba(0,0,0,0.16); padding: 4px; z-index: 80; }
@@ -463,11 +465,12 @@ th { font-size: 0.74rem; font-weight: 600; letter-spacing: 0.03em; text-transfor
 }
 .btn-sm { min-height: 28px; padding: 0 10px; font-size: 0.8rem; }
 .btn-xs { min-height: 22px; padding: 0 8px; font-size: 0.72rem; }
-.btn-primary { background: var(--accent); color: var(--accent-text); font-weight: 600; }
-.btn-primary:hover { background: var(--accent-hover); }
+.btn-primary { background: var(--accent); border-color: color-mix(in srgb, var(--accent-hover) 85%, #000 15%); color: var(--accent-text); font-weight: 600; }
+.btn-primary:hover { background: var(--accent-hover); border-color: color-mix(in srgb, var(--accent-hover) 78%, #000 22%); }
 .btn-secondary { background: var(--surface-alt); border-color: var(--border-control); color: var(--text); }
 a.btn-secondary { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
-.btn-danger { background: var(--danger-bg); color: var(--danger); }
+.btn-danger { background: var(--danger-bg); border-color: color-mix(in srgb, var(--danger) 38%, transparent); color: var(--danger); }
+.btn-danger:hover { border-color: color-mix(in srgb, var(--danger) 55%, transparent); }
 .btn-danger:disabled, .btn-primary:disabled, .btn-secondary:disabled { opacity: 0.48; cursor: not-allowed; }
 .icon-btn { min-width: 30px; padding: 0 8px; background: transparent; border: 1px solid var(--border-control); }
 
