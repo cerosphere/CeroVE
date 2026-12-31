@@ -131,6 +131,15 @@ export async function handleNodeClick(e, ctx) {
       return true;
     }
     if (e.target.id === "shell-connect-btn") { connectShell(state.shellTarget); return true; }
+    if (e.target.id === "node-report-btn") {
+      try {
+        const r = await api("/node/support-bundle");
+        if ($("#cp-title")) $("#cp-title").textContent = "System Support Bundle (Redacted)";
+        if ($("#cp-body")) $("#cp-body").textContent = r.data?.text || "(empty)";
+        $("#config-preview-modal")?.showModal();
+      } catch (err) { await uiAlert("Support Bundle Failed", err.message); }
+      return true;
+    }
     if (e.target.id === "node-quick-shell" || e.target.closest("[data-node-shell]")) {
       state.scopeType = "node";
       state.scopeId = state.telemetry?.hostname || "cerove";

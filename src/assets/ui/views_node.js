@@ -22,6 +22,7 @@ export function renderNodeView(t, host, toolbar) {
   }
     heading = `Node '${host}' - ${formatTabTitle(state.tab)}`;
     toolbar.innerHTML = `<button type="button" class="btn-secondary btn-sm" data-open-bulk="1">Bulk Actions</button>
+      <button type="button" class="btn-secondary btn-sm" id="node-report-btn">Support Bundle</button>
       <button type="button" class="btn-secondary btn-sm" data-node-shell="1">Shell</button>
       <button type="button" class="btn-secondary btn-sm" data-node-power="reboot">Reboot</button>
       <button type="button" class="btn-danger btn-sm" data-node-power="shutdown">Shutdown</button>`;

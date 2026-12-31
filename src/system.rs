@@ -1429,9 +1429,124 @@ pub fn get_apt_changelog(pkg: &str) -> Result<String, String> {
     Err(format!("Changelog unavailable for '{base_pkg}': {}", err.trim()))
 }
 
+pub fn sanitize_report_line(line: &str) -> String {
+    const SECRET_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "passphrase",
+        "private_key",
+        "api_key",
+        "smtp_pass",
+        "auth_key",
+        "authorization",
+        "cookie",
+        "bind_pw",
+        "client_secret",
+    ];
+    let lower = line.to_ascii_lowercase();
+    let matched = SECRET_KEYS.iter().any(|k| {
+        if let Some(pos) = lower.find(k) {
+            let after = lower[pos + k.len()..].trim_start_matches(['"', '\'', ' ']);
+            after.starts_with(':') || after.starts_with('=')
+        } else {
+            false
+        }
+    });
+    if !matched {
+        return line.to_string();
+    }
+    if let Some(idx) = line.find(':').or_else(|| line.find('=')) {
+        let sep = &line[idx..=idx];
+        let trailing = if line.trim_end().ends_with(',') { "," } else { "" };
+        let key_part = &line[..idx];
+        let val_trimmed = line[idx + 1..].trim_start();
+        let redacted = if val_trimmed.starts_with('"') { "\"[REDACTED]\"" } else { "[REDACTED]" };
+        return format!("{key_part}{sep} {redacted}{trailing}");
+    }
+    "[REDACTED]".to_string()
+}
+
+fn run_report_cmd(cmd: &str, args: &[&str], max_lines: usize) -> String {
+    let mut full_args = vec!["5", cmd];
+    full_args.extend_from_slice(args);
+    match Command::new("timeout").args(&full_args).output() {
+        Ok(out) => {
+            let raw = if !out.stdout.is_empty() {
+                String::from_utf8_lossy(&out.stdout)
+            } else {
+                String::from_utf8_lossy(&out.stderr)
+            };
+            let lines: Vec<String> = raw
+                .lines()
+                .take(max_lines)
+                .map(sanitize_report_line)
+                .collect();
+            if lines.is_empty() { "(empty)".into() } else { lines.join("\n") }
+        }
+        Err(_) => "(unavailable)".into(),
+    }
+}
+
+pub fn collect_support_bundle() -> serde_json::Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hostname = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let os_release = fs::read_to_string("/etc/os-release")
+        .map(|s| s.lines().take(20).map(sanitize_report_line).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_else(|_| "(unavailable)".into());
+    let mut etc_files: Vec<String> = fs::read_dir("/etc/cero-ve")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    etc_files.sort();
+    let sections: Vec<(&str, String)> = vec![
+        ("uname", run_report_cmd("uname", &["-a"], 4)),
+        ("os_release", os_release),
+        ("package", run_report_cmd("dpkg-query", &["-W", "cero-ve-native"], 4)),
+        ("services", run_report_cmd("systemctl", &["is-active", "cero-daemon", "cero-proxy", "cero-waf", "cero-ha", "corosync", "frr"], 12)),
+        ("memory", run_report_cmd("free", &["-h"], 8)),
+        ("disk", run_report_cmd("df", &["-h"], 40)),
+        ("ip_addr", run_report_cmd("ip", &["-br", "addr"], 40)),
+        ("ip_route", run_report_cmd("ip", &["route"], 40)),
+        ("lvm", run_report_cmd("lvs", &["--noheadings", "-o", "vg_name,lv_name,lv_size,data_percent"], 40)),
+        ("zpool", run_report_cmd("zpool", &["status"], 40)),
+        ("quorum", run_report_cmd("corosync-quorumtool", &["-s"], 25)),
+        ("etc_files", if etc_files.is_empty() { "(none)".into() } else { etc_files.join("\n") }),
+        ("journal", run_report_cmd("journalctl", &["-u", "cero-daemon", "-n", "50", "--no-pager"], 50)),
+    ];
+    let mut text = format!("Cero VE Support Bundle v{}\nHost: {hostname}\nGenerated: {now}\n", env!("CARGO_PKG_VERSION"));
+    let mut map = serde_json::Map::new();
+    map.insert("version".into(), serde_json::json!(env!("CARGO_PKG_VERSION")));
+    map.insert("hostname".into(), serde_json::json!(hostname));
+    map.insert("generated_at".into(), serde_json::json!(now));
+    for (k, v) in sections {
+        text.push_str(&format!("\n=== {k} ===\n{v}\n"));
+        map.insert(k.into(), serde_json::json!(v));
+    }
+    map.insert("text".into(), serde_json::json!(text));
+    serde_json::Value::Object(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_secrets_in_support_report_lines() {
+        assert_eq!(sanitize_report_line("version=1.1.2"), "version=1.1.2");
+        assert_eq!(sanitize_report_line("smtp_pass=hunter2"), "smtp_pass= [REDACTED]");
+        assert_eq!(sanitize_report_line("  \"api_key\": \"sk-12345\","), "  \"api_key\": \"[REDACTED]\",");
+        assert_eq!(sanitize_report_line("Authorization: Bearer abc.def"), "Authorization: [REDACTED]");
+        assert_eq!(sanitize_report_line("cluster_token=supersecret"), "cluster_token= [REDACTED]");
+    }
 
     #[test]
     fn validates_datacenter_options_and_mac_prefix() {

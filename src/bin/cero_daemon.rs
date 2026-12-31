@@ -138,7 +138,7 @@ use cero_core::storage_pools::{
     UpdatePoolRequest,
 };
 use cero_core::system::{
-    add_apt_repo, add_apt_repo_preset, apt_upgrade_status, dispatch_notification_filtered,
+    add_apt_repo, add_apt_repo_preset, apt_upgrade_status, collect_support_bundle, dispatch_notification_filtered,
     get_apt_changelog, get_datacenter_options, get_host_system_info, get_ksm_status, get_metric_server_config,
     get_notification_config, get_tls_cert_info, list_apt_history, list_apt_repos, list_apt_updates, list_notes,
     list_services, node_power_action, read_syslog, refresh_apt_updates,
@@ -641,6 +641,7 @@ async fn main() {
         .route("/api/v1/ceph/mirror/{pool}", get(api_ceph_mirror_status).post(api_ceph_mirror_set))
         .route("/api/v1/ceph/scrub", post(api_ceph_scrub))
         .route("/api/v1/node/sriov", get(api_list_sriov).post(api_set_sriov))
+        .route("/api/v1/node/support-bundle", get(api_support_bundle))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
         .route("/api/v1/ceph/join", post(api_ceph_join))
@@ -7323,6 +7324,12 @@ struct SriovRequest {
 async fn api_vm_machine_types(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": list_qemu_machine_types() })).into_response()
+}
+
+async fn api_support_bundle(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Audit").await { Ok(i) => i, Err(e) => return e.into_response() };
+    record_audit(&info.username, "support-bundle", "node", true, "generated");
+    Json(json!({ "data": collect_support_bundle() })).into_response()
 }
 
 async fn api_list_sriov(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {

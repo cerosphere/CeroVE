@@ -74,6 +74,15 @@ async fn main() -> ExitCode {
         "services" => handle_services(&args[1..], as_json),
         "waf" => handle_waf(&args[1..], as_json),
         "tasks" => handle_tasks(&args[1..], as_json),
+        "report" => {
+            let bundle = cero_core::system::collect_support_bundle();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".into()));
+            } else {
+                print!("{}", bundle.get("text").and_then(|v| v.as_str()).unwrap_or(""));
+            }
+            Ok(())
+        }
         "cluster" => {
             if args.get(1).map(String::as_str) == Some("apply-synced") {
                 let mounts = ensure_remote_pools_mounted();
@@ -1257,18 +1266,62 @@ async fn handle_cluster_kv(args: &[String], as_json: bool) -> Result<(), String>
     Ok(())
 }
 
+fn completion_script(shell: &str) -> Result<String, String> {
+    let subspecs: &[(&str, &str)] = &[
+        ("status", ""),
+        ("vm", "list create start stop shutdown pause resume reset hibernate move-disk delete snapshot clone migrate backup"),
+        ("ct", "list create start stop reboot enter resize clone snapshot migrate backup delete"),
+        ("storage", "list disks sync-mounts orphans luks zfs-encrypted add delete"),
+        ("user", "list add delete"),
+        ("backup", "list restore delete dedup"),
+        ("services", "list start stop restart"),
+        ("waf", "status bans"),
+        ("tasks", ""),
+        ("audit", ""),
+        ("cluster", "status apply-synced kv repin-ssh"),
+        ("node", "info disks updates repos"),
+        ("network", "list diff apply revert"),
+        ("replication", "list add delete run"),
+        ("smb", "status shares"),
+        ("ha", "status enable disable groups affinity"),
+        ("stonith", "list fence"),
+        ("qdevice", "status"),
+        ("firewall", "status list add delete apply"),
+        ("sdn", "vnets list add delete apply"),
+        ("report", ""),
+        ("completion", "bash zsh"),
+    ];
+    let top = subspecs.iter().map(|(c, _)| *c).collect::<Vec<_>>().join(" ");
+    match shell {
+        "bash" => {
+            let cases = subspecs
+                .iter()
+                .filter(|(_, s)| !s.is_empty())
+                .map(|(c, s)| format!("      {c}) COMPREPLY=( $(compgen -W \"{s}\" -- \"$cur\") ) ;;"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(format!(
+                "_cero() {{\n  local cur=${{COMP_WORDS[COMP_CWORD]}}\n  local prev=${{COMP_WORDS[1]}}\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{top}\" -- \"$cur\") )\n  elif [[ $COMP_CWORD -eq 2 ]]; then\n    case \"$prev\" in\n{cases}\n    esac\n  fi\n}}\ncomplete -F _cero cero"
+            ))
+        }
+        "zsh" => {
+            let cases = subspecs
+                .iter()
+                .filter(|(_, s)| !s.is_empty())
+                .map(|(c, s)| format!("      {c}) sub=({s}); _describe 'subcommand' sub ;;"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(format!(
+                "#compdef cero\n_cero() {{\n  local -a cmds=({top}) sub\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  elif (( CURRENT == 3 )); then\n    case \"${{words[2]}}\" in\n{cases}\n    esac\n  fi\n}}\n_cero \"$@\""
+            ))
+        }
+        _ => Err("Usage: cero completion <bash|zsh>".into()),
+    }
+}
+
 fn handle_completion(args: &[String]) -> Result<(), String> {
     let shell = args.first().map(String::as_str).unwrap_or("bash");
-    let cmds = "status vm ct storage user backup services waf tasks audit cluster node network replication smb ha stonith qdevice firewall sdn completion";
-    match shell {
-        "bash" => println!(
-            "_cero() {{\n  local cur=${{COMP_WORDS[COMP_CWORD]}}\n  if [[ $COMP_CWORD -eq 1 ]]; then\n    COMPREPLY=( $(compgen -W \"{cmds}\" -- \"$cur\") )\n  fi\n}}\ncomplete -F _cero cero"
-        ),
-        "zsh" => println!(
-            "#compdef cero\n_cero() {{\n  local -a cmds=({cmds})\n  if (( CURRENT == 2 )); then\n    _describe 'command' cmds\n  fi\n}}\n_cero \"$@\""
-        ),
-        _ => return Err("Usage: cero completion <bash|zsh>".into()),
-    }
+    println!("{}", completion_script(shell)?);
     Ok(())
 }
 
@@ -1350,6 +1403,7 @@ fn print_help() {
          \x20 cero qdevice [status] [--json]\n\
          \x20 cero firewall [status|list|add <in|out> <ACCEPT|DROP|REJECT> <proto> [port] [comment]|delete <id>|apply] [--json]\n\
          \x20 cero sdn [vnets|list|add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]|delete <name>|apply] [--json]\n\
+         \x20 cero report [--json]\n\
          \x20 cero completion <bash|zsh>",
         env!("CARGO_PKG_VERSION")
     );
@@ -1382,5 +1436,17 @@ mod tests {
         assert_eq!(f.get("onboot").map(String::as_str), Some("true"));
         assert_eq!(f.get("password").map(String::as_str), Some("-"));
         assert!(parse_kv_flags(&["bare".into()]).is_err());
+    }
+
+    #[test]
+    fn generates_level2_completion_scripts() {
+        let bash = super::completion_script("bash").unwrap();
+        assert!(bash.contains("report"));
+        assert!(bash.contains("repin-ssh"));
+        assert!(bash.contains("COMP_CWORD -eq 2"));
+        let zsh = super::completion_script("zsh").unwrap();
+        assert!(zsh.contains("CURRENT == 3"));
+        assert!(zsh.contains("dedup"));
+        assert!(super::completion_script("fish").is_err());
     }
 }
