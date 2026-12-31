@@ -709,17 +709,58 @@ fn has_non_loopback_ipv4() -> bool {
     out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
 }
 
+pub const NET_BAK_PATH: &str = "/etc/network/interfaces.cero.bak";
+pub const NET_CONFIRM_PENDING: &str = "/run/cero-ve/net-confirm.pending";
+
+pub fn validate_rollback_secs(raw: u64) -> u64 {
+    if raw == 0 { 0 } else { raw.clamp(15, 300) }
+}
+
+pub fn build_rollback_script(secs: u64, active: &str, bak: &str, flag: &str) -> String {
+    format!(
+        "sleep {secs}; if [ -f '{flag}' ]; then cp '{bak}' '{active}' && ifreload -a && rm -f '{flag}' '{bak}'; fi"
+    )
+}
+
+pub fn network_rollback_status() -> serde_json::Value {
+    if let Ok(raw) = fs::read_to_string(NET_CONFIRM_PENDING) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return serde_json::json!({
+                "pending": true,
+                "deadline_ts": v.get("deadline_ts").and_then(|x| x.as_u64()).unwrap_or(0),
+            });
+        }
+        return serde_json::json!({ "pending": true, "deadline_ts": 0 });
+    }
+    serde_json::json!({ "pending": false })
+}
+
+pub fn confirm_network_apply() -> Result<(), String> {
+    if Path::new(NET_CONFIRM_PENDING).exists() {
+        fs::remove_file(NET_CONFIRM_PENDING).map_err(|e| e.to_string())?;
+    }
+    let _ = fs::remove_file(NET_BAK_PATH);
+    Ok(())
+}
+
 pub fn apply_network() -> Result<(), String> {
-    let bak_path = "/etc/network/interfaces.cero.bak";
+    apply_network_with_rollback(0)
+}
+
+pub fn apply_network_with_rollback(confirm_timeout_secs: u64) -> Result<(), String> {
+    let rollback_secs = validate_rollback_secs(confirm_timeout_secs);
     let had_ip_before = has_non_loopback_ipv4();
     let had_bak = if std::path::Path::new(NET_STAGED).exists() {
-        let backed = std::path::Path::new(NET_ACTIVE).exists() && fs::copy(NET_ACTIVE, bak_path).is_ok();
+        let backed = std::path::Path::new(NET_ACTIVE).exists() && fs::copy(NET_ACTIVE, NET_BAK_PATH).is_ok();
         fs::copy(NET_STAGED, NET_ACTIVE).map_err(|e| format!("Failed promoting {NET_STAGED}: {e}"))?;
         let _ = fs::remove_file(NET_STAGED);
         backed
+    } else if rollback_secs > 0 && std::path::Path::new(NET_ACTIVE).exists() {
+        fs::copy(NET_ACTIVE, NET_BAK_PATH).is_ok()
     } else {
         false
     };
+    let _ = fs::create_dir_all("/etc/iproute2/rt_tables.d");
     let out = Command::new("ifreload")
         .arg("-a")
         .output()
@@ -727,18 +768,33 @@ pub fn apply_network() -> Result<(), String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if had_bak {
-            let _ = fs::copy(bak_path, NET_ACTIVE);
+            let _ = fs::copy(NET_BAK_PATH, NET_ACTIVE);
             let _ = Command::new("ifreload").arg("-a").output();
         }
         return Err(err);
     }
     if had_bak && had_ip_before && !has_non_loopback_ipv4() {
-        let _ = fs::copy(bak_path, NET_ACTIVE);
+        let _ = fs::copy(NET_BAK_PATH, NET_ACTIVE);
         let _ = Command::new("ifreload").arg("-a").output();
-        let _ = fs::remove_file(bak_path);
+        let _ = fs::remove_file(NET_BAK_PATH);
         return Err("Network apply dropped all global IPv4 addresses; rolled back previous /etc/network/interfaces".into());
     }
-    let _ = fs::remove_file(bak_path);
+    if rollback_secs > 0 && had_bak {
+        let _ = fs::create_dir_all("/run/cero-ve");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let meta = serde_json::json!({ "deadline_ts": now.saturating_add(rollback_secs), "bak": NET_BAK_PATH });
+        fs::write(NET_CONFIRM_PENDING, meta.to_string()).map_err(|e| e.to_string())?;
+        let script = build_rollback_script(rollback_secs, NET_ACTIVE, NET_BAK_PATH, NET_CONFIRM_PENDING);
+        let _ = Command::new("setsid")
+            .args(["sh", "-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    } else {
+        let _ = fs::remove_file(NET_BAK_PATH);
+        let _ = fs::remove_file(NET_CONFIRM_PENDING);
+    }
     let _ = Command::new("/usr/sbin/cero-banner").status();
     Ok(())
 }
@@ -746,6 +802,16 @@ pub fn apply_network() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_deadman_rollback_timeout_and_script() {
+        assert_eq!(validate_rollback_secs(0), 0);
+        assert_eq!(validate_rollback_secs(5), 15);
+        assert_eq!(validate_rollback_secs(60), 60);
+        assert_eq!(validate_rollback_secs(999), 300);
+        let s = build_rollback_script(30, "/tmp/a", "/tmp/b", "/tmp/f");
+        assert!(s.contains("sleep 30") && s.contains("if [ -f '/tmp/f' ]") && s.contains("ifreload -a"));
+    }
 
     #[test]
     fn parses_ipv4_and_ipv6_gateways_and_dhcp_without_clobber() {

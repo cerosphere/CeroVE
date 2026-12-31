@@ -2539,6 +2539,8 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         extra_disk_meta: Vec::new(),
         hookscript: String::new(),
         cpuset: String::new(),
+        hugepages: String::new(),
+        confidential: String::new(),
         pending_orig: None,
     }
 }
@@ -3638,7 +3640,14 @@ pub async fn run_due_pbs_jobs() {
         if !job.enabled { continue; }
         let due = job.last_run == 0 || now.saturating_sub(job.last_run) >= job.interval_hours.max(1) * 3600;
         if due {
-            let _ = run_pbs_job_now(job.id).await;
+            let res = run_pbs_job_now(job.id).await;
+            if crate::system::get_notification_config().notify_on_backup {
+                let (title, body) = match &res {
+                    Ok(msg) => ("PBS Job Completed", format!("PBS {} job #{} ({}): {msg}", job.kind, job.id, job.repository)),
+                    Err(e) => ("PBS Job Failed", format!("PBS {} job #{} ({}) failed: {e}", job.kind, job.id, job.repository)),
+                };
+                let _ = crate::system::dispatch_notification(title, &body).await;
+            }
         }
     }
 }
@@ -3729,6 +3738,83 @@ pub struct DedupManifest {
     pub unique_new_bytes: u64,
     pub dedup_ratio_pct: f64,
     pub chunks: Vec<String>,
+    #[serde(default)]
+    pub immutable_until: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DedupPullJob {
+    pub id: String,
+    pub peer: String,
+    pub snap_id: String,
+    pub interval_mins: u64,
+    #[serde(default)]
+    pub last_run: u64,
+    #[serde(default)]
+    pub last_status: String,
+}
+
+const DEDUP_PULL_JOBS_FILE: &str = "/etc/cero-ve/dedup-pull-jobs.json";
+
+pub fn list_dedup_pull_jobs_at(path: &Path) -> Vec<DedupPullJob> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn list_dedup_pull_jobs() -> Vec<DedupPullJob> {
+    list_dedup_pull_jobs_at(Path::new(DEDUP_PULL_JOBS_FILE))
+}
+
+pub fn add_dedup_pull_job_at(path: &Path, id: &str, peer: &str, snap_id: &str, interval_mins: u64) -> Result<DedupPullJob, String> {
+    let cid = crate::kvm::sanitize_tag(id)?;
+    let cpeer = crate::kvm::sanitize_tag(peer)?;
+    let csnap = crate::kvm::sanitize_tag(snap_id)?;
+    let mut list = list_dedup_pull_jobs_at(path);
+    list.retain(|j| j.id != cid);
+    let job = DedupPullJob {
+        id: cid,
+        peer: cpeer,
+        snap_id: csnap,
+        interval_mins: interval_mins.clamp(5, 43_200),
+        last_run: 0,
+        last_status: "pending".into(),
+    };
+    list.push(job.clone());
+    if let Some(p) = path.parent() { let _ = fs::create_dir_all(p); }
+    fs::write(path, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(job)
+}
+
+pub fn add_dedup_pull_job(id: &str, peer: &str, snap_id: &str, interval_mins: u64) -> Result<DedupPullJob, String> {
+    add_dedup_pull_job_at(Path::new(DEDUP_PULL_JOBS_FILE), id, peer, snap_id, interval_mins)
+}
+
+pub fn delete_dedup_pull_job_at(path: &Path, id: &str) -> Result<(), String> {
+    let cid = crate::kvm::sanitize_tag(id)?;
+    let mut list = list_dedup_pull_jobs_at(path);
+    let before = list.len();
+    list.retain(|j| j.id != cid);
+    if list.len() == before {
+        return Err(format!("Dedup pull job '{cid}' not found"));
+    }
+    fs::write(path, serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+pub fn delete_dedup_pull_job(id: &str) -> Result<(), String> {
+    delete_dedup_pull_job_at(Path::new(DEDUP_PULL_JOBS_FILE), id)
+}
+
+pub fn record_dedup_pull_job_result(id: &str, status: &str) {
+    let p = Path::new(DEDUP_PULL_JOBS_FILE);
+    let mut list = list_dedup_pull_jobs_at(p);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if let Some(j) = list.iter_mut().find(|x| x.id == id) {
+        j.last_run = now;
+        j.last_status = status.chars().take(120).collect();
+        let _ = fs::write(p, serde_json::to_string_pretty(&list).unwrap_or_default());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3804,6 +3890,7 @@ pub fn dedup_put_file(store_root: &Path, snap_id: &str, src_file: &Path, chunk_s
         unique_new_bytes,
         dedup_ratio_pct,
         chunks,
+        immutable_until: 0,
     };
     let mp = man_dir.join(format!("{clean_id}.json"));
     let tmp = mp.with_extension("json.tmp");
@@ -3912,11 +3999,34 @@ pub fn dedup_list_manifests(store_root: &Path) -> Vec<DedupManifest> {
     out
 }
 
+pub fn dedup_set_immutable(store_root: &Path, snap_id: &str, until_ts: u64) -> Result<DedupManifest, String> {
+    let mut man = dedup_get_manifest(store_root, snap_id)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if man.immutable_until > now && until_ts < man.immutable_until {
+        return Err(format!(
+            "Cannot shorten active WORM lock on '{}' (locked until {})",
+            man.id, man.immutable_until
+        ));
+    }
+    man.immutable_until = until_ts;
+    dedup_write_manifest(store_root, &man)?;
+    Ok(man)
+}
+
 pub fn dedup_delete_manifest(store_root: &Path, snap_id: &str) -> Result<(), String> {
     let clean_id = crate::kvm::sanitize_tag(snap_id)?;
     let mp = store_root.join("manifests").join(format!("{clean_id}.json"));
     if !mp.exists() {
         return Err(format!("Dedup manifest '{clean_id}' not found"));
+    }
+    if let Ok(man) = dedup_get_manifest(store_root, &clean_id) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if man.immutable_until > now {
+            return Err(format!(
+                "Dedup snapshot '{clean_id}' is WORM-locked until {}",
+                man.immutable_until
+            ));
+        }
     }
     fs::remove_file(&mp).map_err(|e| e.to_string())
 }
@@ -4258,6 +4368,22 @@ malformed line\n";
         dedup_write_verified_chunk(&store2, &m2.chunks[0], &good_data).unwrap();
         assert!(dedup_has_chunk(&store2, &m2.chunks[0]));
         assert_eq!(dedup_read_chunk(&store2, &m2.chunks[0]).unwrap(), good_data);
+
+        // WORM retention lock blocks delete and shortening, allows extending
+        let future = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let locked = dedup_set_immutable(&store, "snap-2", future).unwrap();
+        assert_eq!(locked.immutable_until, future);
+        assert!(dedup_delete_manifest(&store, "snap-2").is_err());
+        assert!(dedup_set_immutable(&store, "snap-2", future - 600).is_err());
+        assert!(dedup_set_immutable(&store, "snap-2", future + 600).is_ok());
+
+        // Pull job CRUD round-trip
+        let jp = root.join("jobs.json");
+        let j = add_dedup_pull_job_at(&jp, "nightly", "node2", "snap-1", 60).unwrap();
+        assert_eq!(j.interval_mins, 60);
+        assert_eq!(list_dedup_pull_jobs_at(&jp).len(), 1);
+        delete_dedup_pull_job_at(&jp, "nightly").unwrap();
+        assert!(list_dedup_pull_jobs_at(&jp).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -95,6 +95,10 @@ pub struct NotificationConfig {
     pub notify_on_backup: bool,
     #[serde(default = "default_notify_true")]
     pub notify_on_ha: bool,
+    #[serde(default = "default_notify_true")]
+    pub notify_on_health: bool,
+    #[serde(default)]
+    pub muted_alerts: Vec<String>,
     #[serde(default)]
     pub subject_template: String,
     #[serde(default)]
@@ -422,6 +426,7 @@ pub fn get_notification_config() -> NotificationConfig {
             smtp_port: 587,
             notify_on_backup: true,
             notify_on_ha: true,
+            notify_on_health: true,
             ..NotificationConfig::default()
         });
     cfg.webhook_url = crate::auth::unseal_secret_or_empty(&cfg.webhook_url, "notifications.webhook_url");
@@ -484,11 +489,48 @@ pub fn allowed_notification_targets(cfg: &NotificationConfig, title: &str, messa
     out
 }
 
+pub fn is_alert_muted(cfg: &NotificationConfig, key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    cfg.muted_alerts.iter().any(|raw| {
+        let m = raw.trim().to_ascii_lowercase();
+        if m.is_empty() { return false; }
+        if let Some(prefix) = m.strip_suffix('*') {
+            k.starts_with(prefix)
+        } else {
+            k == m
+        }
+    })
+}
+
 pub fn render_notify_template(tpl: &str, title: &str, message: &str) -> String {
     if tpl.trim().is_empty() {
         return String::new();
     }
     tpl.replace("{title}", title).replace("{message}", message)
+}
+
+pub fn render_notify_subject(tpl: &str, title: &str, message: &str) -> String {
+    if tpl.trim().is_empty() {
+        return format!("[Cero VE] {title}");
+    }
+    let rendered = render_notify_template(tpl, title, message);
+    if tpl.contains("{title}") || tpl.contains("{message}") {
+        rendered
+    } else {
+        format!("{rendered} - {title}")
+    }
+}
+
+pub fn render_notify_body(tpl: &str, title: &str, message: &str) -> String {
+    if tpl.trim().is_empty() {
+        return message.to_string();
+    }
+    let rendered = render_notify_template(tpl, title, message);
+    if tpl.contains("{message}") {
+        rendered
+    } else {
+        format!("{message}\n\n{rendered}")
+    }
 }
 
 fn targets_for_matcher(target: &str) -> Vec<&'static str> {
@@ -535,14 +577,8 @@ pub async fn dispatch_notification_filtered(
 ) -> Result<Vec<String>, String> {
     let cfg = get_notification_config();
     let targets = resolve_notification_targets(&cfg, title, message, target_filter, matcher_name)?;
-    let rendered_subject = {
-        let s = render_notify_template(&cfg.subject_template, title, message);
-        if s.is_empty() { format!("[Cero VE] {title}") } else { s }
-    };
-    let rendered_body = {
-        let b = render_notify_template(&cfg.body_template, title, message);
-        if b.is_empty() { message.to_string() } else { b }
-    };
+    let rendered_subject = render_notify_subject(&cfg.subject_template, title, message);
+    let rendered_body = render_notify_body(&cfg.body_template, title, message);
     let mut delivered = Vec::new();
     let mut errors = Vec::new();
 
@@ -1429,9 +1465,124 @@ pub fn get_apt_changelog(pkg: &str) -> Result<String, String> {
     Err(format!("Changelog unavailable for '{base_pkg}': {}", err.trim()))
 }
 
+pub fn sanitize_report_line(line: &str) -> String {
+    const SECRET_KEYS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "passphrase",
+        "private_key",
+        "api_key",
+        "smtp_pass",
+        "auth_key",
+        "authorization",
+        "cookie",
+        "bind_pw",
+        "client_secret",
+    ];
+    let lower = line.to_ascii_lowercase();
+    let matched = SECRET_KEYS.iter().any(|k| {
+        if let Some(pos) = lower.find(k) {
+            let after = lower[pos + k.len()..].trim_start_matches(['"', '\'', ' ']);
+            after.starts_with(':') || after.starts_with('=')
+        } else {
+            false
+        }
+    });
+    if !matched {
+        return line.to_string();
+    }
+    if let Some(idx) = line.find(':').or_else(|| line.find('=')) {
+        let sep = &line[idx..=idx];
+        let trailing = if line.trim_end().ends_with(',') { "," } else { "" };
+        let key_part = &line[..idx];
+        let val_trimmed = line[idx + 1..].trim_start();
+        let redacted = if val_trimmed.starts_with('"') { "\"[REDACTED]\"" } else { "[REDACTED]" };
+        return format!("{key_part}{sep} {redacted}{trailing}");
+    }
+    "[REDACTED]".to_string()
+}
+
+fn run_report_cmd(cmd: &str, args: &[&str], max_lines: usize) -> String {
+    let mut full_args = vec!["5", cmd];
+    full_args.extend_from_slice(args);
+    match Command::new("timeout").args(&full_args).output() {
+        Ok(out) => {
+            let raw = if !out.stdout.is_empty() {
+                String::from_utf8_lossy(&out.stdout)
+            } else {
+                String::from_utf8_lossy(&out.stderr)
+            };
+            let lines: Vec<String> = raw
+                .lines()
+                .take(max_lines)
+                .map(sanitize_report_line)
+                .collect();
+            if lines.is_empty() { "(empty)".into() } else { lines.join("\n") }
+        }
+        Err(_) => "(unavailable)".into(),
+    }
+}
+
+pub fn collect_support_bundle() -> serde_json::Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let hostname = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    let os_release = fs::read_to_string("/etc/os-release")
+        .map(|s| s.lines().take(20).map(sanitize_report_line).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_else(|_| "(unavailable)".into());
+    let mut etc_files: Vec<String> = fs::read_dir("/etc/cero-ve")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    etc_files.sort();
+    let sections: Vec<(&str, String)> = vec![
+        ("uname", run_report_cmd("uname", &["-a"], 4)),
+        ("os_release", os_release),
+        ("package", run_report_cmd("dpkg-query", &["-W", "cero-ve-native"], 4)),
+        ("services", run_report_cmd("systemctl", &["is-active", "cero-daemon", "cero-proxy", "cero-waf", "cero-ha", "corosync", "frr"], 12)),
+        ("memory", run_report_cmd("free", &["-h"], 8)),
+        ("disk", run_report_cmd("df", &["-h"], 40)),
+        ("ip_addr", run_report_cmd("ip", &["-br", "addr"], 40)),
+        ("ip_route", run_report_cmd("ip", &["route"], 40)),
+        ("lvm", run_report_cmd("lvs", &["--noheadings", "-o", "vg_name,lv_name,lv_size,data_percent"], 40)),
+        ("zpool", run_report_cmd("zpool", &["status"], 40)),
+        ("quorum", run_report_cmd("corosync-quorumtool", &["-s"], 25)),
+        ("etc_files", if etc_files.is_empty() { "(none)".into() } else { etc_files.join("\n") }),
+        ("journal", run_report_cmd("journalctl", &["-u", "cero-daemon", "-n", "50", "--no-pager"], 50)),
+    ];
+    let mut text = format!("Cero VE Support Bundle v{}\nHost: {hostname}\nGenerated: {now}\n", env!("CARGO_PKG_VERSION"));
+    let mut map = serde_json::Map::new();
+    map.insert("version".into(), serde_json::json!(env!("CARGO_PKG_VERSION")));
+    map.insert("hostname".into(), serde_json::json!(hostname));
+    map.insert("generated_at".into(), serde_json::json!(now));
+    for (k, v) in sections {
+        text.push_str(&format!("\n=== {k} ===\n{v}\n"));
+        map.insert(k.into(), serde_json::json!(v));
+    }
+    map.insert("text".into(), serde_json::json!(text));
+    serde_json::Value::Object(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_secrets_in_support_report_lines() {
+        assert_eq!(sanitize_report_line("version=1.1.2"), "version=1.1.2");
+        assert_eq!(sanitize_report_line("smtp_pass=hunter2"), "smtp_pass= [REDACTED]");
+        assert_eq!(sanitize_report_line("  \"api_key\": \"sk-12345\","), "  \"api_key\": \"[REDACTED]\",");
+        assert_eq!(sanitize_report_line("Authorization: Bearer abc.def"), "Authorization: [REDACTED]");
+        assert_eq!(sanitize_report_line("cluster_token=supersecret"), "cluster_token= [REDACTED]");
+    }
 
     #[test]
     fn validates_datacenter_options_and_mac_prefix() {
@@ -1471,6 +1622,17 @@ mod tests {
         assert_eq!(allowed_notification_targets(&cfg, "Backup failed", "error"), vec!["smtp"]);
         assert!(allowed_notification_targets(&cfg, "HA failover", "node2").is_empty());
         assert_eq!(render_notify_template("[Alert] {title}", "Disk", "Full"), "[Alert] Disk");
+        assert_eq!(render_notify_subject("Notifications", "Cero VE Health Alert", "RAID"), "Notifications - Cero VE Health Alert");
+        assert_eq!(render_notify_subject("[Alert] {title}", "Disk", "Full"), "[Alert] Disk");
+        assert_eq!(render_notify_body("--- No reply", "Health", "md127 degraded"), "md127 degraded\n\n--- No reply");
+        assert_eq!(render_notify_body("Event: {message}", "Health", "md127 degraded"), "Event: md127 degraded");
+        let legacy: NotificationConfig = serde_json::from_str(r#"{"smtp_port":465}"#).unwrap();
+        assert!(legacy.notify_on_health);
+        assert!(legacy.muted_alerts.is_empty());
+        cfg.muted_alerts = vec!["mdadm-degraded".into(), "pool-full-*".into()];
+        assert!(is_alert_muted(&cfg, "MDADM-DEGRADED"));
+        assert!(is_alert_muted(&cfg, "pool-full-local"));
+        assert!(!is_alert_muted(&cfg, "smart-fail-sda"));
         assert_eq!(resolve_notification_targets(&cfg, "any", "any", Some("webhook"), None).unwrap(), vec!["webhook"]);
         assert_eq!(resolve_notification_targets(&cfg, "any", "any", None, Some("backup-only")).unwrap(), vec!["smtp"]);
         assert!(resolve_notification_targets(&cfg, "any", "any", None, Some("missing")).is_err());

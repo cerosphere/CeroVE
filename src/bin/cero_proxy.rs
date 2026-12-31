@@ -13,6 +13,7 @@ use tokio_rustls::TlsAcceptor;
 
 const DEFAULT_CERT: &str = "/etc/cero-ve/tls/cert.pem";
 const DEFAULT_KEY: &str = "/etc/cero-ve/tls/key.pem";
+const CLUSTER_CA_CERT: &str = "/etc/cero-ve/tls/cluster-ca.pem";
 
 #[tokio::main]
 async fn main() {
@@ -68,15 +69,22 @@ async fn main() {
                 {
                     if first[0] == 0x16 {
                         if let Ok(tls_stream) = acc.accept(stream).await {
-                            handle_stream(tls_stream, &target, peer_addr, true, false).await;
+                            let mtls = tls_stream
+                                .get_ref()
+                                .1
+                                .peer_certificates()
+                                .and_then(|cs| cs.first())
+                                .and_then(|c| cero_core::cluster::extract_cert_cn_and_serial(c.as_ref()))
+                                .filter(|(_, serial)| !cero_core::cluster::is_cert_serial_revoked(serial));
+                            handle_stream(tls_stream, &target, peer_addr, true, false, mtls).await;
                         }
                         return;
                     }
                 }
-                handle_stream(stream, &target, peer_addr, false, !allow_http && !peer_addr.ip().is_loopback()).await;
+                handle_stream(stream, &target, peer_addr, false, !allow_http && !peer_addr.ip().is_loopback(), None).await;
                 return;
             }
-            handle_stream(stream, &target, peer_addr, false, false).await;
+            handle_stream(stream, &target, peer_addr, false, false, None).await;
         });
     }
 }
@@ -95,14 +103,40 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, Str
         .ok_or_else(|| "No private key found in PEM".to_string())?;
 
     #[allow(deprecated)]
-    let cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| e.to_string())?;
+    let builder = ServerConfig::builder();
+    let cfg = if Path::new(CLUSTER_CA_CERT).is_file() {
+        let ca_file = File::open(CLUSTER_CA_CERT).map_err(|e| format!("cluster CA open: {e}"))?;
+        let mut ca_reader = BufReader::new(ca_file);
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut ca_reader) {
+            roots.add(cert.map_err(|e| format!("cluster CA parse: {e}"))?).map_err(|e| format!("cluster CA add: {e}"))?;
+        }
+        #[allow(deprecated)]
+        let verifier = tokio_rustls::rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| format!("mTLS verifier: {e}"))?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .map_err(|e| e.to_string())?
+    } else {
+        builder
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| e.to_string())?
+    };
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }
 
-async fn handle_stream<S>(mut client: S, target: &str, peer_addr: SocketAddr, is_tls: bool, redirect_https: bool)
+async fn handle_stream<S>(
+    mut client: S,
+    target: &str,
+    peer_addr: SocketAddr,
+    is_tls: bool,
+    redirect_https: bool,
+    mtls: Option<(String, String)>,
+)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -188,7 +222,8 @@ where
 
     let proto = if is_tls { "https" } else { "http" };
     let peer_ip = peer_addr.ip().to_string();
-    let forward_buf = inject_forwarded_headers(&buf[..n], &peer_ip, proto);
+    let mtls_ref = mtls.as_ref().map(|(cn, ser)| (cn.as_str(), ser.as_str()));
+    let forward_buf = inject_forwarded_headers(&buf[..n], &peer_ip, proto, mtls_ref);
 
     // Transparently splice HTTP API, streaming ISO uploads, and WebSockets to cero-daemon
     match TcpStream::connect(target).await {
@@ -210,7 +245,7 @@ where
     }
 }
 
-fn inject_forwarded_headers(raw: &[u8], peer_ip: &str, proto: &str) -> Vec<u8> {
+fn inject_forwarded_headers(raw: &[u8], peer_ip: &str, proto: &str, mtls: Option<(&str, &str)>) -> Vec<u8> {
     let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") else {
         return raw.to_vec();
     };
@@ -221,19 +256,25 @@ fn inject_forwarded_headers(raw: &[u8], peer_ip: &str, proto: &str) -> Vec<u8> {
     let is_upgrade = lower.contains("\r\nupgrade:") || lower.contains("connection: upgrade");
     let has_conn_close = lower.contains("\r\nconnection: close");
     let mut extra = format!("\r\nX-Forwarded-For: {peer_ip}\r\nX-Forwarded-Proto: {proto}");
+    if let Some((cn, serial)) = mtls {
+        extra.push_str(&format!("\r\nX-Cero-mTLS-CN: {cn}\r\nX-Cero-mTLS-Serial: {serial}"));
+    }
+    // Always strip client-supplied mTLS identity headers; only proxy-verified certs inject them.
     // Force single-request HTTP/1.1 close on non-upgrade requests so every request gets
     // X-Forwarded-For and closes TLS cleanly without stale keep-alive ERR_TOO_MANY_RETRIES.
-    let kept_hdrs: Vec<u8> = if hdr_end.is_some() && !is_upgrade && !has_conn_close {
+    let drop_conn = hdr_end.is_some() && !is_upgrade && !has_conn_close;
+    if drop_conn {
         extra.push_str("\r\nConnection: close");
-        let s = String::from_utf8_lossy(hdr_slice);
-        let filtered: Vec<&str> = s
-            .split("\r\n")
-            .filter(|l| !l.to_ascii_lowercase().starts_with("connection:"))
-            .collect();
-        filtered.join("\r\n").into_bytes()
-    } else {
-        hdr_slice.to_vec()
-    };
+    }
+    let s = String::from_utf8_lossy(hdr_slice);
+    let filtered: Vec<&str> = s
+        .split("\r\n")
+        .filter(|l| {
+            let ll = l.to_ascii_lowercase();
+            !ll.starts_with("x-cero-mtls-") && !(drop_conn && ll.starts_with("connection:"))
+        })
+        .collect();
+    let kept_hdrs = filtered.join("\r\n").into_bytes();
     let mut out = Vec::with_capacity(pos + extra.len() + kept_hdrs.len() + body_slice.len());
     out.extend_from_slice(&raw[..pos]);
     out.extend_from_slice(extra.as_bytes());
@@ -292,17 +333,22 @@ mod tests {
 
     #[test]
     fn injects_forwarded_and_close_except_websocket() {
-        let req = b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
-        let out = String::from_utf8(inject_forwarded_headers(req, "10.0.0.1", "https")).unwrap();
+        let req = b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Cero-mTLS-CN: spoof\r\nConnection: keep-alive\r\n\r\n";
+        let out = String::from_utf8(inject_forwarded_headers(req, "10.0.0.1", "https", None)).unwrap();
         assert!(out.contains("X-Forwarded-For: 10.0.0.1\r\n"));
         assert!(out.contains("Connection: close\r\n"));
         assert!(!out.to_ascii_lowercase().contains("keep-alive"));
+        assert!(!out.contains("spoof"));
+        let mtls_out = String::from_utf8(inject_forwarded_headers(req, "10.0.0.2", "https", Some(("node2", "ab12")))).unwrap();
+        assert!(mtls_out.contains("X-Cero-mTLS-CN: node2\r\n"));
+        assert!(mtls_out.contains("X-Cero-mTLS-Serial: ab12\r\n"));
+        assert!(!mtls_out.contains("spoof"));
         let ws = b"GET /ws/shell HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-        let ws_out = String::from_utf8(inject_forwarded_headers(ws, "10.0.0.1", "https")).unwrap();
+        let ws_out = String::from_utf8(inject_forwarded_headers(ws, "10.0.0.1", "https", None)).unwrap();
         assert!(ws_out.contains("Connection: Upgrade\r\n"));
         assert!(!ws_out.contains("Connection: close\r\n"));
         let bin = b"POST /upload HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n\xff\xfe\x00\x80";
-        let bin_out = inject_forwarded_headers(bin, "10.0.0.1", "https");
+        let bin_out = inject_forwarded_headers(bin, "10.0.0.1", "https", None);
         assert!(bin_out.ends_with(b"\r\n\r\n\xff\xfe\x00\x80"));
     }
 }

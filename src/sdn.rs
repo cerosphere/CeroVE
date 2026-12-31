@@ -935,6 +935,20 @@ pub async fn run_due_replications() {
         }
         job.last_run = now;
         changed = true;
+        if crate::system::get_notification_config().notify_on_backup {
+            let (title, body) = if job.last_status == "ok" {
+                (
+                    "ZFS Replication Completed",
+                    format!("Replication job #{} ({} -> {}:{}) succeeded", job.id, job.dataset, job.target_host, job.target_dataset),
+                )
+            } else {
+                (
+                    "ZFS Replication Failed",
+                    format!("Replication job #{} ({} -> {}:{}) status: {}", job.id, job.dataset, job.target_host, job.target_dataset, job.last_status),
+                )
+            };
+            let _ = crate::system::dispatch_notification(title, &body).await;
+        }
     }
     if changed {
         let _ = save_replication_jobs(&list);

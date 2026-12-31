@@ -25,6 +25,7 @@ function buildVmHwEditor(vm, key) {
       fg("CPU Type", `<select name="cpu_type">${cpus.map((c) => opt(c, c, vm.cpu_type)).join("")}</select>`),
       fg("CPU Limit (0=unlimited)", `<input name="cpu_limit" type="number" min="0" max="128" step="0.5" value="${vm.cpu_limit || 0}" />`),
       fg("CPU Units", `<input name="cpu_units" type="number" min="8" max="10000" value="${vm.cpu_units || 1024}" />`),
+      fg("CPU Affinity (cpuset)", `<input name="cpuset" value="${esc(vm.cpuset || "")}" placeholder="e.g. 0-3,6" />`),
     ].join("")];
   }
   if (key === "bios") {
@@ -219,7 +220,7 @@ export async function handleRowEditSubmit(form, onSaved) {
     const intFields = ["memory_mb", "balloon_min_mb", "sockets", "cores", "cpu_units", "vlan", "net0_rate_mbps", "io_mbps", "io_iops", "startup_order", "startup_delay"];
     const numFields = ["cpu_limit"];
     const boolStrFields = ["numa", "secure_boot", "discard", "rng", "protection", "onboot", "tablet", "localtime", "agent"];
-    const strFields = ["name", "os_type", "cpu_type", "bios", "machine", "iso", "net_mode", "nic_model", "mac_addr", "hookscript", "boot_order", "display"];
+    const strFields = ["name", "os_type", "cpu_type", "cpuset", "bios", "machine", "iso", "net_mode", "nic_model", "mac_addr", "hookscript", "boot_order", "display"];
     for (const k of intFields) if (fd.has(k)) body[k] = Number(fd.get(k) || 0);
     for (const k of numFields) if (fd.has(k)) body[k] = Number(fd.get(k) || 0);
     for (const k of boolStrFields) if (fd.has(k)) body[k] = String(fd.get(k)) === "1";

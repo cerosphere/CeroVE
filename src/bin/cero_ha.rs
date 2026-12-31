@@ -40,9 +40,19 @@ async fn main() {
             interval.tick().await;
             if ticks % 1440 == 0 {
                 match maybe_auto_renew_acme().await {
-                    Ok(Some(msg)) => println!("cero-ha ACME: {msg}"),
+                    Ok(Some(msg)) => {
+                        println!("cero-ha ACME: {msg}");
+                        if cero_core::system::get_notification_config().notify_on_health {
+                            let _ = cero_core::system::dispatch_notification("ACME Certificate Renewed", &msg).await;
+                        }
+                    }
                     Ok(None) => {}
-                    Err(e) => eprintln!("cero-ha ACME error: {e}"),
+                    Err(e) => {
+                        eprintln!("cero-ha ACME error: {e}");
+                        if cero_core::system::get_notification_config().notify_on_health {
+                            let _ = cero_core::system::dispatch_notification("ACME Auto-Renew Failed", &e).await;
+                        }
+                    }
                 }
             }
             ticks = ticks.wrapping_add(1);
@@ -55,13 +65,9 @@ async fn main() {
     });
     tokio::spawn(async {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
-        let mut last_sent: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut active_alerts: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         loop {
             interval.tick().await;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
             let mut alerts: Vec<(String, String)> = Vec::new();
             let tel = cero_core::telemetry::collect_telemetry();
             if tel.mem_total_bytes > 0 {
@@ -108,6 +114,8 @@ async fn main() {
             // TLS certificate expiry (<14 days)
             if let Ok(st) = std::process::Command::new("openssl")
                 .args(["x509", "-checkend", "1209600", "-noout", "-in", "/etc/cero-ve/tls/cert.pem"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
             {
                 if st.code() == Some(1) {
@@ -140,10 +148,20 @@ async fn main() {
                     }
                 }
             }
+            let ncfg = cero_core::system::get_notification_config();
+            if !ncfg.notify_on_health {
+                active_alerts.clear();
+                continue;
+            }
+            let current_keys: std::collections::HashSet<&str> = alerts.iter().map(|(k, _)| k.as_str()).collect();
+            active_alerts.retain(|k, _| current_keys.contains(k.as_str()));
             for (key, msg) in alerts {
-                let prev = last_sent.get(&key).copied().unwrap_or(0);
-                if now.saturating_sub(prev) >= 3600 {
-                    last_sent.insert(key, now);
+                if cero_core::system::is_alert_muted(&ncfg, &key) {
+                    active_alerts.remove(&key);
+                    continue;
+                }
+                if active_alerts.get(&key).map(String::as_str) != Some(msg.as_str()) {
+                    active_alerts.insert(key, msg.clone());
                     let _ = cero_core::system::dispatch_notification_filtered("Cero VE Health Alert", &msg, None, None).await;
                 }
             }

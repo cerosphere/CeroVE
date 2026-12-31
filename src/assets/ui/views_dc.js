@@ -775,8 +775,11 @@ export function renderDatacenterView(t, host, toolbar) {
             <div class="field-group"><label>Subject Template (opt.)</label><input name="subject_template" value="${esc(n.subject_template || "")}" placeholder="[Cero VE] {title}" /></div>
             <div class="field-group"><label>Body Template (opt.)</label><input name="body_template" value="${esc(n.body_template || "")}" placeholder="{message}" /></div>
           </div>
-          <label class="check-row"><input type="checkbox" name="notify_on_backup" value="1" ${n.notify_on_backup !== false ? "checked" : ""} /> Notify on scheduled backup events</label><br/>
-          <label class="check-row" style="margin-bottom:12px;"><input type="checkbox" name="notify_on_ha" value="1" ${n.notify_on_ha !== false ? "checked" : ""} /> Notify on HA auto-recovery events</label><br/>
+          <label class="check-row"><input type="checkbox" name="notify_on_backup" value="1" ${n.notify_on_backup !== false ? "checked" : ""} /> Notify on scheduled backup, PBS sync &amp; replication events</label><br/>
+          <label class="check-row"><input type="checkbox" name="notify_on_ha" value="1" ${n.notify_on_ha !== false ? "checked" : ""} /> Notify on HA auto-recovery events</label><br/>
+          <label class="check-row" style="margin-bottom:8px;"><input type="checkbox" name="notify_on_health" value="1" ${n.notify_on_health !== false ? "checked" : ""} /> Notify on host health &amp; ACME events</label><br/>
+          <div class="field-group"><label>Muted Health Alert Keys (comma-separated, supports trailing *)</label><input name="muted_alerts" value="${esc((n.muted_alerts || []).join(", "))}" placeholder="mdadm-degraded, pool-full-local" /></div>
+          <p class="helper-text" style="margin-top:-6px;">Keys: <code>mdadm-degraded</code>, <code>host-mem-high</code>, <code>root-disk-high</code>, <code>pool-full-&lt;id&gt;</code>, <code>tls-expiring</code>, <code>zfs-unhealthy</code>, <code>smart-fail-&lt;dev&gt;</code>.</p>
           <button type="submit" class="btn-primary">Save Notification Settings</button>
         </form></section>
         <section class="panel"><div class="panel-head"><h2>Notification Matchers (PVE 9 Routing Rules)</h2></div>

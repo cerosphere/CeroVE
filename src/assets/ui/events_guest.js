@@ -798,6 +798,7 @@ export async function handleGuestSubmit(e, formId, ctx) {
           cpu_type: String(fd.get("cpu_type") || "host"),
           cpu_limit: Number(fd.get("cpu_limit") || 0),
           cpu_units: Number(fd.get("cpu_units") || 1024),
+          cpuset: String(fd.get("cpuset") || "").trim(),
           memory_mb: Number(fd.get("memory_mb")),
           max_memory_mb: Number(fd.get("max_memory_mb") || 0),
           balloon_min_mb: Number(fd.get("balloon_min_mb") || 0),

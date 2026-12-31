@@ -103,7 +103,7 @@ use cero_core::lxc::{
     UpdateContainerRequest,
 };
 use cero_core::network::{
-    add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
+    add_bond, add_bridge, add_vlan, delete_interface, get_network_pending_diff,
     list_interfaces, revert_network_pending, update_interface, CreateBondRequest,
     CreateBridgeRequest, CreateVlanRequest, UpdateInterfaceRequest,
 };
@@ -138,7 +138,7 @@ use cero_core::storage_pools::{
     UpdatePoolRequest,
 };
 use cero_core::system::{
-    add_apt_repo, add_apt_repo_preset, apt_upgrade_status, dispatch_notification_filtered,
+    add_apt_repo, add_apt_repo_preset, apt_upgrade_status, collect_support_bundle, dispatch_notification_filtered,
     get_apt_changelog, get_datacenter_options, get_host_system_info, get_ksm_status, get_metric_server_config,
     get_notification_config, get_tls_cert_info, list_apt_history, list_apt_repos, list_apt_updates, list_notes,
     list_services, node_power_action, read_syslog, refresh_apt_updates,
@@ -641,6 +641,7 @@ async fn main() {
         .route("/api/v1/ceph/mirror/{pool}", get(api_ceph_mirror_status).post(api_ceph_mirror_set))
         .route("/api/v1/ceph/scrub", post(api_ceph_scrub))
         .route("/api/v1/node/sriov", get(api_list_sriov).post(api_set_sriov))
+        .route("/api/v1/node/support-bundle", get(api_support_bundle))
         .route("/api/v1/ceph/install", post(api_ceph_install))
         .route("/api/v1/ceph/bootstrap", post(api_ceph_bootstrap))
         .route("/api/v1/ceph/join", post(api_ceph_join))
@@ -672,6 +673,7 @@ async fn main() {
         .route("/api/v1/network/bond", post(api_add_bond))
         .route("/api/v1/network/vlan", post(api_add_vlan))
         .route("/api/v1/network/apply", post(api_apply_network))
+        .route("/api/v1/network/confirm", post(api_confirm_network))
         .route("/api/v1/network/revert", post(api_revert_network))
         .route("/api/v1/network/{name}", put(api_update_interface).delete(api_delete_interface))
         .route("/api/v1/tasks", get(api_list_tasks))
@@ -685,6 +687,12 @@ async fn main() {
         .route("/api/v1/cluster/resources", get(api_cluster_resources))
         .route("/api/v1/cluster/peers", get(api_cluster_peers))
         .route("/api/v1/cluster/peers/{name}/repin-ssh", post(api_cluster_repin_ssh))
+        .route("/api/v1/cluster/ca", get(api_cluster_ca_status))
+        .route("/api/v1/cluster/ca/init", post(api_cluster_ca_init))
+        .route("/api/v1/cluster/ca/issue", post(api_cluster_ca_issue))
+        .route("/api/v1/cluster/ca/revoke", post(api_cluster_ca_revoke))
+        .route("/api/v1/cluster/ca/mode", post(api_cluster_ca_mode))
+        .route("/api/v1/node/security/seal-key", get(api_node_seal_key_status).post(api_node_seal_key))
         .route("/api/v1/cluster/bulk", post(api_cluster_bulk))
         .route("/api/v1/cluster/tasks", get(api_cluster_tasks))
         .route("/api/v1/cluster/proxy", post(api_cluster_proxy))
@@ -843,8 +851,12 @@ async fn main() {
         .route("/api/v1/backups/dedup", get(api_list_dedup).post(api_put_dedup))
         .route("/api/v1/backups/dedup/gc", post(api_gc_dedup))
         .route("/api/v1/backups/dedup/pull", post(api_pull_dedup))
+        .route("/api/v1/backups/dedup/pull-jobs", get(api_list_dedup_pull_jobs).post(api_add_dedup_pull_job))
+        .route("/api/v1/backups/dedup/pull-jobs/{id}", delete(api_del_dedup_pull_job))
+        .route("/api/v1/backups/dedup/pull-jobs/{id}/run", post(api_run_dedup_pull_job))
         .route("/api/v1/backups/dedup/chunks/{hash}", get(api_get_dedup_chunk))
         .route("/api/v1/backups/dedup/{snap_id}", delete(api_del_dedup))
+        .route("/api/v1/backups/dedup/{snap_id}/lock", post(api_lock_dedup))
         .route("/api/v1/backups/dedup/{snap_id}/manifest", get(api_get_dedup_manifest))
         .route("/api/v1/backups/dedup/{snap_id}/restore", post(api_restore_dedup))
         .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
@@ -925,9 +937,28 @@ async fn require_auth(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<SessionInfo, (StatusCode, Json<serde_json::Value>)> {
+    if let (Some(cn), Some(ser)) = (
+        headers.get("x-cero-mtls-cn").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()),
+        headers.get("x-cero-mtls-serial").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if !cero_core::cluster::is_cert_serial_revoked(ser) {
+            if let Some(cl) = load_cluster() {
+                if cl.nodes.iter().any(|n| n.name == cn) {
+                    return Ok(SessionInfo {
+                        username: format!("@mtls:{cn}"),
+                        role: "Administrator".into(),
+                        expires_at: 0,
+                        external: false,
+                        token_id: None,
+                        realm: String::new(),
+                    });
+                }
+            }
+        }
+    }
     if let Some(ctok) = headers.get("x-cero-cluster-token").and_then(|v| v.to_str().ok()) {
         if let Some(cl) = load_cluster() {
-            if !cl.join_token.is_empty() && constant_time_eq(ctok.trim(), &cl.join_token) {
+            if !cl.require_mtls && !cl.join_token.is_empty() && constant_time_eq(ctok.trim(), &cl.join_token) {
                 return Ok(SessionInfo {
                     username: "@cluster".into(),
                     role: "Administrator".into(),
@@ -1077,20 +1108,23 @@ async fn api_login(State(state): State<AppState>, in_headers: HeaderMap, Json(re
         .to_string();
     let rl_key = format!("{client_ip}:{}", req.username);
     {
+        let pol = get_security_policy();
+        let max_fail = pol.max_login_failures as usize;
+        let lockout = pol.lockout_secs.clamp(15, 3600);
         let mut guard = state.login_failures.lock().await;
         if guard.len() > 4096 {
             guard.retain(|_, v| {
-                v.retain(|ts| now.saturating_sub(*ts) < 60);
+                v.retain(|ts| now.saturating_sub(*ts) < lockout);
                 !v.is_empty()
             });
             if guard.len() >= 4096 {
-                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed login attempts; retry in 60s" })));
+                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": format!("Too many failed login attempts; retry in {lockout}s") })));
             }
         }
         if let Some(entry) = guard.get_mut(&rl_key) {
-            entry.retain(|ts| now.saturating_sub(*ts) < 60);
-            if entry.len() >= 10 {
-                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed login attempts; retry in 60s" })));
+            entry.retain(|ts| now.saturating_sub(*ts) < lockout);
+            if max_fail > 0 && entry.len() >= max_fail {
+                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": format!("Too many failed login attempts; retry in {lockout}s") })));
             }
         }
     }
@@ -1352,11 +1386,14 @@ async fn api_tfa_finish(
         .to_string();
     let rl_key = format!("{client_ip}:{}", pending.username);
     {
+        let pol = get_security_policy();
+        let max_fail = pol.max_login_failures as usize;
+        let lockout = pol.lockout_secs.clamp(15, 3600);
         let mut guard = state.login_failures.lock().await;
         if let Some(entry) = guard.get_mut(&rl_key) {
-            entry.retain(|ts| now.saturating_sub(*ts) < 60);
-            if entry.len() >= 10 {
-                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": "Too many failed verification attempts; retry in 60s" })));
+            entry.retain(|ts| now.saturating_sub(*ts) < lockout);
+            if max_fail > 0 && entry.len() >= max_fail {
+                return (StatusCode::TOO_MANY_REQUESTS, HeaderMap::new(), Json(json!({ "error": format!("Too many failed verification attempts; retry in {lockout}s") })));
             }
         }
     }
@@ -3162,6 +3199,99 @@ struct KvPutRequest { value: serde_json::Value }
 #[derive(Deserialize)]
 struct KvMergeRequest { entries: Vec<cero_core::cluster::ConfigEntry> }
 
+#[derive(Deserialize)]
+struct CaIssueRequest {
+    node: String,
+    #[serde(default)]
+    rotate: bool,
+}
+
+#[derive(Deserialize)]
+struct CaRevokeRequest {
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    serial: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CaModeRequest {
+    require_mtls: bool,
+}
+
+#[derive(Deserialize)]
+struct SealKeyRequest {
+    #[serde(default)]
+    remove_plain: bool,
+}
+
+async fn api_cluster_ca_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::cluster::cluster_ca_status() })).into_response()
+}
+
+async fn api_cluster_ca_init(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::init_cluster_ca();
+    record_audit(&info.username, "cluster-ca-init", "cluster", res.is_ok(), "");
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "message": "Cluster CA ready; restart cero-proxy to activate mTLS verification", "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_ca_issue(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CaIssueRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::issue_cluster_client_cert(&req.node, req.rotate);
+    record_audit(&info.username, "cluster-ca-issue", &req.node, res.is_ok(), if req.rotate { "rotate=true" } else { "rotate=false" });
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_ca_revoke(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CaRevokeRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let out = if let Some(serial) = req.serial.as_deref().filter(|s| !s.trim().is_empty()) {
+        cero_core::cluster::revoke_cluster_serial(serial).map(|v| json!({ "revoked": v }))
+    } else if let Some(node) = req.node.as_deref().filter(|s| !s.trim().is_empty()) {
+        cero_core::cluster::revoke_cluster_node_cert(node).map(|s| json!({ "revoked_serial": s }))
+    } else {
+        Err("Provide node or serial".into())
+    };
+    record_audit(&info.username, "cluster-ca-revoke", req.node.as_deref().or(req.serial.as_deref()).unwrap_or("-"), out.is_ok(), "");
+    match out {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_cluster_ca_mode(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<CaModeRequest>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::cluster::set_cluster_require_mtls(req.require_mtls);
+    record_audit(&info.username, "cluster-ca-mode", "cluster", res.is_ok(), &format!("require_mtls={}", req.require_mtls));
+    match res {
+        Ok(val) => Json(json!({ "ok": true, "require_mtls": val })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_node_seal_key_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::auth::master_key_seal_status() })).into_response()
+}
+
+async fn api_node_seal_key(State(state): State<AppState>, headers: HeaderMap, body: Option<Json<SealKeyRequest>>) -> impl IntoResponse {
+    let info = match require_admin(&state, &headers).await { Ok(i) => i, Err(e) => return e.into_response() };
+    let remove_plain = body.map(|b| b.remove_plain).unwrap_or(false);
+    let res = cero_core::auth::seal_master_key_with_systemd_creds(remove_plain);
+    record_audit(&info.username, "security-seal-key", "master.key", res.is_ok(), &format!("remove_plain={remove_plain}"));
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "data": data })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
 async fn api_cluster_repin_ssh(State(state): State<AppState>, headers: HeaderMap, Path(name): Path<String>) -> impl IntoResponse {
     let info = match require_priv(&state, &headers, "/cluster", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
     let target = name.clone();
@@ -3497,7 +3627,7 @@ async fn api_history(
 
 async fn api_list_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_interfaces(), "pending_diff": get_network_pending_diff() })).into_response()
+    Json(json!({ "data": list_interfaces(), "pending_diff": get_network_pending_diff(), "rollback_pending": cero_core::network::network_rollback_status() })).into_response()
 }
 
 async fn api_revert_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -3519,12 +3649,27 @@ async fn api_add_bridge(State(state): State<AppState>, headers: HeaderMap, Json(
     }
 }
 
-async fn api_apply_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct ApplyNetworkRequest {
+    #[serde(default)]
+    rollback_secs: u64,
+}
+
+async fn api_apply_network(State(state): State<AppState>, headers: HeaderMap, body: Option<Json<ApplyNetworkRequest>>) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
-    let res = apply_network();
+    let secs = body.map(|b| b.rollback_secs).unwrap_or(0);
+    let res = cero_core::network::apply_network_with_rollback(secs);
     state.tasks.record_instant("network-apply", "ifreload", &res).await;
     match res {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => Json(json!({ "ok": true, "rollback": cero_core::network::network_rollback_status() })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_confirm_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::network::confirm_network_apply() {
+        Ok(()) => Json(json!({ "ok": true, "confirmed": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
@@ -4710,7 +4855,8 @@ async fn csrf_guard_mw(req: Request<Body>, next: Next) -> Response {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|c| c.contains("CeroSession="));
         let has_api_token = headers.get(header::AUTHORIZATION).is_some()
-            || headers.get("x-cero-cluster-token").is_some();
+            || headers.get("x-cero-cluster-token").is_some()
+            || headers.get("x-cero-mtls-cn").is_some();
         if has_cookie && !has_api_token {
             let sfs = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("");
             if sfs.eq_ignore_ascii_case("cross-site") {
@@ -7325,6 +7471,12 @@ async fn api_vm_machine_types(State(state): State<AppState>, headers: HeaderMap)
     Json(json!({ "data": list_qemu_machine_types() })).into_response()
 }
 
+async fn api_support_bundle(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/node", "Sys.Audit").await { Ok(i) => i, Err(e) => return e.into_response() };
+    record_audit(&info.username, "support-bundle", "node", true, "generated");
+    Json(json!({ "data": collect_support_bundle() })).into_response()
+}
+
 async fn api_list_sriov(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
     Json(json!({ "data": { "sriov": list_sriov_devices(), "mdev": list_mdev_devices() } })).into_response()
@@ -7466,6 +7618,76 @@ async fn api_get_dedup_chunk(State(state): State<AppState>, headers: HeaderMap, 
     {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DedupLockRequest {
+    #[serde(default)]
+    retain_days: u64,
+    #[serde(default)]
+    immutable_until: u64,
+}
+
+#[derive(Deserialize)]
+struct DedupPullJobRequest {
+    id: String,
+    peer: String,
+    snap_id: String,
+    #[serde(default = "default_pull_interval")]
+    interval_mins: u64,
+}
+
+fn default_pull_interval() -> u64 { 60 }
+
+async fn api_lock_dedup(State(state): State<AppState>, headers: HeaderMap, Path(snap_id): Path<String>, Json(req): Json<DedupLockRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let until = if req.immutable_until > 0 { req.immutable_until } else { now.saturating_add(req.retain_days.clamp(1, 3650) * 86_400) };
+    let res = cero_core::backup::dedup_set_immutable(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT), &snap_id, until);
+    record_audit(&info.username, "backup-dedup-lock", &snap_id, res.is_ok(), &format!("until={until}"));
+    match res {
+        Ok(m) => Json(json!({ "ok": true, "data": m })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_dedup_pull_jobs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::backup::list_dedup_pull_jobs() })).into_response()
+}
+
+async fn api_add_dedup_pull_job(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DedupPullJobRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::backup::add_dedup_pull_job(&req.id, &req.peer, &req.snap_id, req.interval_mins);
+    record_audit(&info.username, "backup-dedup-pull-job-add", &req.id, res.is_ok(), "");
+    match res {
+        Ok(j) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": j }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_del_dedup_pull_job(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::backup::delete_dedup_pull_job(&id);
+    record_audit(&info.username, "backup-dedup-pull-job-del", &id, res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_run_dedup_pull_job(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let Some(job) = cero_core::backup::list_dedup_pull_jobs().into_iter().find(|j| j.id == id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Job '{id}' not found") }))).into_response();
+    };
+    let res = cero_core::cluster::pull_dedup_snapshot(&job.peer, &job.snap_id).await;
+    cero_core::backup::record_dedup_pull_job_result(&id, if res.is_ok() { "ok" } else { res.as_ref().err().map(String::as_str).unwrap_or("error") });
+    record_audit(&info.username, "backup-dedup-pull-job-run", &id, res.is_ok(), "");
+    match res {
+        Ok(v) => Json(json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 
