@@ -1,0 +1,84 @@
+groups:
+  - name: cero-ve-alerts
+    interval: 30s
+    rules:
+      - alert: CeroNodeDown
+        expr: up{job="cero-ve"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cero VE node {{ $labels.instance }} is unreachable"
+          description: "Prometheus scrape of {{ $labels.instance }} has failed for over 1 minute."
+
+      - alert: CeroClusterQuorumLost
+        expr: cero_cluster_quorate == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cluster quorum lost on {{ $labels.instance }}"
+          description: "Corosync quorum gauge cero_cluster_quorate is 0."
+
+      - alert: CeroHighCpuUsage
+        expr: cero_cpu_usage_percent > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+          description: "Host CPU usage stayed above 90% for 5 minutes (current: {{ $value }}%)."
+
+      - alert: CeroHighIoWait
+        expr: cero_cpu_iowait_percent > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High IO wait on {{ $labels.instance }}"
+          description: "Host CPU iowait stayed above 30% for 5 minutes (current: {{ $value }}%)."
+
+      - alert: CeroHighMemoryUsage
+        expr: (cero_memory_used_bytes / clamp_min(cero_memory_total_bytes, 1)) * 100 > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High RAM usage on {{ $labels.instance }}"
+          description: "Host RAM usage exceeded 90% for 5 minutes (current: {{ $value }}%)."
+
+      - alert: CeroStoragePoolAlmostFull
+        expr: (cero_storage_used_bytes / clamp_min(cero_storage_total_bytes, 1)) * 100 >= 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Storage pool {{ $labels.pool }} above 85% on {{ $labels.instance }}"
+          description: "Pool {{ $labels.pool }} ({{ $labels.kind }}) is at {{ $value }}% capacity."
+
+      - alert: CeroStoragePoolCritical
+        expr: (cero_storage_used_bytes / clamp_min(cero_storage_total_bytes, 1)) * 100 >= 95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Storage pool {{ $labels.pool }} above 95% on {{ $labels.instance }}"
+          description: "Pool {{ $labels.pool }} ({{ $labels.kind }}) is at {{ $value }}% capacity."
+
+      - alert: CeroHighSwapUsage
+        expr: cero_swap_total_bytes > 0 and (cero_swap_used_bytes / cero_swap_total_bytes) * 100 > 80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High swap usage on {{ $labels.instance }}"
+          description: "Swap usage exceeded 80% for 10 minutes (current: {{ $value }}%)."
+
+      - alert: CeroGuestStoppedUnexpectedly
+        expr: cero_guest_up == 0 and changes(cero_guest_up[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Guest {{ $labels.kind }}/{{ $labels.id }} ({{ $labels.name }}) stopped"
+          description: "Guest transitioned to stopped state on {{ $labels.instance }}."

@@ -83,6 +83,7 @@ async fn main() -> ExitCode {
             }
             Ok(())
         }
+        "api" => handle_api(&args[1..]).await,
         "cluster" => {
             if args.get(1).map(String::as_str) == Some("apply-synced") {
                 let mounts = ensure_remote_pools_mounted();
@@ -778,6 +779,41 @@ async fn handle_backup(args: &[String], as_json: bool) -> Result<(), String> {
                     if as_json { println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?); }
                     else { println!("GC manifests={} kept={} removed={} reclaimed={}B", rep.manifests, rep.kept_chunks, rep.removed_chunks, rep.reclaimed_bytes); }
                 }
+                "lock" => {
+                    let sid = args.get(2).ok_or("Usage: cero backup dedup lock <snap_id> <days>")?;
+                    let days: u64 = args.get(3).and_then(|s| s.parse().ok()).ok_or("Missing numeric <days>")?;
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                    let m = cero_core::backup::dedup_set_immutable(root, sid, now.saturating_add(days.clamp(1, 3650) * 86_400))?;
+                    if as_json { println!("{}", serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?); }
+                    else { println!("WORM-locked '{}' until {}", m.id, m.immutable_until); }
+                }
+                "pull-job" => match args.get(2).map(String::as_str).unwrap_or("list") {
+                    "add" => {
+                        let id = args.get(3).ok_or("Usage: cero backup dedup pull-job add <id> <peer> <snap_id> <interval_mins>")?;
+                        let peer = args.get(4).ok_or("Missing <peer>")?;
+                        let sid = args.get(5).ok_or("Missing <snap_id>")?;
+                        let mins: u64 = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(60);
+                        let j = cero_core::backup::add_dedup_pull_job(id, peer, sid, mins)?;
+                        println!("{}", serde_json::to_string_pretty(&j).map_err(|e| e.to_string())?);
+                    }
+                    "delete" => {
+                        let id = args.get(3).ok_or("Usage: cero backup dedup pull-job delete <id>")?;
+                        cero_core::backup::delete_dedup_pull_job(id)?;
+                        println!("Deleted dedup pull job '{id}'");
+                    }
+                    "run" => {
+                        let id = args.get(3).ok_or("Usage: cero backup dedup pull-job run <id>")?;
+                        let job = cero_core::backup::list_dedup_pull_jobs().into_iter().find(|j| j.id == *id).ok_or_else(|| format!("Job '{id}' not found"))?;
+                        let rep = cero_core::cluster::pull_dedup_snapshot(&job.peer, &job.snap_id).await;
+                        cero_core::backup::record_dedup_pull_job_result(id, if rep.is_ok() { "ok" } else { "error" });
+                        let v = rep?;
+                        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+                    }
+                    _ => {
+                        let list = cero_core::backup::list_dedup_pull_jobs();
+                        println!("{}", serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?);
+                    }
+                },
                 "pull" => {
                     let peer = args.get(2).ok_or("Usage: cero backup dedup pull <peer> <snap_id>")?;
                     let sid = args.get(3).ok_or("Missing <snap_id>")?;
@@ -1335,6 +1371,72 @@ async fn handle_cluster_kv(args: &[String], as_json: bool) -> Result<(), String>
     Ok(())
 }
 
+fn validate_api_method_and_path(method: &str, path: &str) -> Result<String, String> {
+    let m = method.trim().to_ascii_uppercase();
+    if !matches!(m.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
+        return Err(format!("Unsupported HTTP method '{method}' (expected GET|POST|PUT|DELETE)"));
+    }
+    let p = path.trim();
+    if !p.starts_with('/') || p.starts_with("//") || p.contains(char::is_whitespace) {
+        return Err(format!("Invalid API path '{path}' (must start with single '/')"));
+    }
+    Ok(m)
+}
+
+async fn handle_api(args: &[String]) -> Result<(), String> {
+    let method_raw = args.first().ok_or("Usage: cero api <GET|POST|PUT|DELETE> <path> [json_body]")?;
+    let path = args.get(1).ok_or("Missing <path> (e.g. /api/v1/health)")?;
+    let method = validate_api_method_and_path(method_raw, path)?;
+    let url = format!("https://127.0.0.1:8006{path}");
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args(["-sk", "--max-time", "30", "-X", &method]);
+    let mut cfg = String::new();
+    if let Ok(tok) = env::var("CERO_API_TOKEN") {
+        if !tok.trim().is_empty() {
+            let val = if tok.contains(' ') || tok.contains('=') { tok } else { format!("Bearer {tok}") };
+            if let Some(h) = cero_core::cluster::curl_cfg_header("Authorization", &val) { cfg.push_str(&h); }
+        }
+    } else if let Ok(ck) = env::var("CERO_API_COOKIE") {
+        if !ck.trim().is_empty() {
+            if let Some(h) = cero_core::cluster::curl_cfg_header("Cookie", &ck) { cfg.push_str(&h); }
+        }
+    } else if std::path::Path::new(cero_core::cluster::CLUSTER_CLIENT_CERT).is_file()
+        && std::path::Path::new(cero_core::cluster::CLUSTER_CLIENT_KEY).is_file()
+    {
+        cmd.args(["--cert", cero_core::cluster::CLUSTER_CLIENT_CERT, "--key", cero_core::cluster::CLUSTER_CLIENT_KEY]);
+    } else if let Some(cl) = load_cluster() {
+        if !cl.require_mtls && !cl.join_token.is_empty() {
+            if let Some(h) = cero_core::cluster::curl_cfg_header("X-Cero-Cluster-Token", &cl.join_token) {
+                cfg.push_str(&h);
+            }
+        }
+    }
+    if !cfg.is_empty() {
+        cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
+    }
+    if let Some(body) = args.get(2) {
+        let _: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("Invalid JSON body: {e}"))?;
+        cmd.args(["-H", "Content-Type: application/json", "--data-binary", body]);
+    }
+    cmd.arg(&url).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("curl failed: {e}"))?;
+    if !cfg.is_empty() {
+        use tokio::io::AsyncWriteExt;
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(cfg.as_bytes()).await;
+        }
+    }
+    let out = child.wait_with_output().await.map_err(|e| format!("curl wait failed: {e}"))?;
+    if !out.stdout.is_empty() {
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        if !out.stdout.ends_with(b"\n") { println!(); }
+    }
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 fn completion_script(shell: &str) -> Result<String, String> {
     let subspecs: &[(&str, &str)] = &[
         ("status", ""),
@@ -1358,6 +1460,7 @@ fn completion_script(shell: &str) -> Result<String, String> {
         ("firewall", "status list add delete apply"),
         ("sdn", "vnets list add delete apply"),
         ("report", ""),
+        ("api", "GET POST PUT DELETE"),
         ("completion", "bash zsh"),
     ];
     let top = subspecs.iter().map(|(c, _)| *c).collect::<Vec<_>>().join(" ");
@@ -1473,6 +1576,7 @@ fn print_help() {
          \x20 cero firewall [status|list|add <in|out> <ACCEPT|DROP|REJECT> <proto> [port] [comment]|delete <id>|apply] [--json]\n\
          \x20 cero sdn [vnets|list|add <name> <vxlan|simple|vlan|qinq> <vni> [cidr]|delete <name>|apply] [--json]\n\
          \x20 cero report [--json]\n\
+         \x20 cero api <GET|POST|PUT|DELETE> <path> [json_body]\n\
          \x20 cero completion <bash|zsh>",
         env!("CARGO_PKG_VERSION")
     );
@@ -1517,5 +1621,14 @@ mod tests {
         assert!(zsh.contains("CURRENT == 3"));
         assert!(zsh.contains("dedup"));
         assert!(super::completion_script("fish").is_err());
+    }
+
+    #[test]
+    fn validates_cero_api_method_and_path() {
+        assert_eq!(super::validate_api_method_and_path("get", "/api/v1/health").unwrap(), "GET");
+        assert_eq!(super::validate_api_method_and_path("POST", "/api/v1/vms").unwrap(), "POST");
+        assert!(super::validate_api_method_and_path("TRACE", "/api/v1/health").is_err());
+        assert!(super::validate_api_method_and_path("GET", "//evil.com").is_err());
+        assert!(super::validate_api_method_and_path("GET", "http://127.0.0.1").is_err());
     }
 }

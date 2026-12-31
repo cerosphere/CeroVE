@@ -851,8 +851,12 @@ async fn main() {
         .route("/api/v1/backups/dedup", get(api_list_dedup).post(api_put_dedup))
         .route("/api/v1/backups/dedup/gc", post(api_gc_dedup))
         .route("/api/v1/backups/dedup/pull", post(api_pull_dedup))
+        .route("/api/v1/backups/dedup/pull-jobs", get(api_list_dedup_pull_jobs).post(api_add_dedup_pull_job))
+        .route("/api/v1/backups/dedup/pull-jobs/{id}", delete(api_del_dedup_pull_job))
+        .route("/api/v1/backups/dedup/pull-jobs/{id}/run", post(api_run_dedup_pull_job))
         .route("/api/v1/backups/dedup/chunks/{hash}", get(api_get_dedup_chunk))
         .route("/api/v1/backups/dedup/{snap_id}", delete(api_del_dedup))
+        .route("/api/v1/backups/dedup/{snap_id}/lock", post(api_lock_dedup))
         .route("/api/v1/backups/dedup/{snap_id}/manifest", get(api_get_dedup_manifest))
         .route("/api/v1/backups/dedup/{snap_id}/restore", post(api_restore_dedup))
         .route("/api/v1/backups/pbs-snapshots", get(api_pbs_snapshots))
@@ -7614,6 +7618,76 @@ async fn api_get_dedup_chunk(State(state): State<AppState>, headers: HeaderMap, 
     {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DedupLockRequest {
+    #[serde(default)]
+    retain_days: u64,
+    #[serde(default)]
+    immutable_until: u64,
+}
+
+#[derive(Deserialize)]
+struct DedupPullJobRequest {
+    id: String,
+    peer: String,
+    snap_id: String,
+    #[serde(default = "default_pull_interval")]
+    interval_mins: u64,
+}
+
+fn default_pull_interval() -> u64 { 60 }
+
+async fn api_lock_dedup(State(state): State<AppState>, headers: HeaderMap, Path(snap_id): Path<String>, Json(req): Json<DedupLockRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let until = if req.immutable_until > 0 { req.immutable_until } else { now.saturating_add(req.retain_days.clamp(1, 3650) * 86_400) };
+    let res = cero_core::backup::dedup_set_immutable(std::path::Path::new(cero_core::backup::DEDUP_DEFAULT_ROOT), &snap_id, until);
+    record_audit(&info.username, "backup-dedup-lock", &snap_id, res.is_ok(), &format!("until={until}"));
+    match res {
+        Ok(m) => Json(json!({ "ok": true, "data": m })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_list_dedup_pull_jobs(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
+    Json(json!({ "data": cero_core::backup::list_dedup_pull_jobs() })).into_response()
+}
+
+async fn api_add_dedup_pull_job(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<DedupPullJobRequest>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::backup::add_dedup_pull_job(&req.id, &req.peer, &req.snap_id, req.interval_mins);
+    record_audit(&info.username, "backup-dedup-pull-job-add", &req.id, res.is_ok(), "");
+    match res {
+        Ok(j) => (StatusCode::CREATED, Json(json!({ "ok": true, "data": j }))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_del_dedup_pull_job(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let res = cero_core::backup::delete_dedup_pull_job(&id);
+    record_audit(&info.username, "backup-dedup-pull-job-del", &id, res.is_ok(), "");
+    match res {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_run_dedup_pull_job(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> impl IntoResponse {
+    let info = match require_priv(&state, &headers, "/storage", "Sys.Modify").await { Ok(i) => i, Err(e) => return e.into_response() };
+    let Some(job) = cero_core::backup::list_dedup_pull_jobs().into_iter().find(|j| j.id == id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("Job '{id}' not found") }))).into_response();
+    };
+    let res = cero_core::cluster::pull_dedup_snapshot(&job.peer, &job.snap_id).await;
+    cero_core::backup::record_dedup_pull_job_result(&id, if res.is_ok() { "ok" } else { res.as_ref().err().map(String::as_str).unwrap_or("error") });
+    record_audit(&info.username, "backup-dedup-pull-job-run", &id, res.is_ok(), "");
+    match res {
+        Ok(v) => Json(json!({ "ok": true, "data": v })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
 
