@@ -2539,6 +2539,8 @@ fn parse_vma_qemu_conf(vmid: u32, filename: &str, conf: &str, disk_bytes: u64) -
         extra_disk_meta: Vec::new(),
         hookscript: String::new(),
         cpuset: String::new(),
+        hugepages: String::new(),
+        confidential: String::new(),
         pending_orig: None,
     }
 }

@@ -1150,8 +1150,22 @@ fn handle_network(args: &[String], as_json: bool) -> Result<(), String> {
             }
         }
         "apply" => {
-            cero_core::network::apply_network()?;
-            println!("Applied network configuration");
+            let secs = args
+                .windows(2)
+                .find(|w| w[0] == "--rollback-secs")
+                .and_then(|w| w[1].parse::<u64>().ok())
+                .unwrap_or(0);
+            cero_core::network::apply_network_with_rollback(secs)?;
+            if secs > 0 {
+                let st = cero_core::network::network_rollback_status();
+                println!("Applied network configuration with dead-man rollback (confirm via 'cero network confirm'): {st}");
+            } else {
+                println!("Applied network configuration");
+            }
+        }
+        "confirm" => {
+            cero_core::network::confirm_network_apply()?;
+            println!("Confirmed network configuration (rollback timer cancelled)");
         }
         "revert" => {
             cero_core::network::revert_network_pending()?;
@@ -1335,7 +1349,7 @@ fn completion_script(shell: &str) -> Result<String, String> {
         ("audit", ""),
         ("cluster", "status apply-synced kv repin-ssh ca"),
         ("node", "info disks updates repos seal-key"),
-        ("network", "list diff apply revert"),
+        ("network", "list diff apply confirm revert"),
         ("replication", "list add delete run"),
         ("smb", "status shares"),
         ("ha", "status enable disable groups affinity"),
@@ -1450,7 +1464,7 @@ fn print_help() {
          \x20 cero audit [limit] [--json]\n\
          \x20 cero cluster [status|apply-synced|kv [list|get|put|delete|sync]|ca [status|init|issue <node>|revoke <target>|mode <on|off>]|repin-ssh <peer>] [--json]\n\
          \x20 cero node [info|disks|updates|repos|seal-key [status|seal]] [--json]\n\
-         \x20 cero network [list|diff|apply|revert] [--json]\n\
+         \x20 cero network [list|diff|apply [--rollback-secs N]|confirm|revert] [--json]\n\
          \x20 cero replication [list|add <dataset> <target_host> <target_dataset> [interval_mins]|delete <id>|run] [--json]\n\
          \x20 cero smb [status|shares] [--json]\n\
          \x20 cero ha [status|enable <vm|ct> <id> [group]|disable <id>|groups|affinity] [--json]\n\

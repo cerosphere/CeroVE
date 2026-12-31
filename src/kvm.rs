@@ -338,6 +338,72 @@ pub struct VmConfig {
     pub hookscript: String,
     #[serde(default)]
     pub cpuset: String,
+    #[serde(default)]
+    pub hugepages: String,
+    #[serde(default)]
+    pub confidential: String,
+}
+
+pub fn validate_hugepages(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "" => Ok(String::new()),
+        "2M" | "2MB" => Ok("2M".into()),
+        "1G" | "1GB" => Ok("1G".into()),
+        other => Err(format!("Invalid hugepages '{other}' (expected '', '2M', or '1G')")),
+    }
+}
+
+pub fn validate_confidential(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => Ok(String::new()),
+        "sev-snp" => Ok("sev-snp".into()),
+        "tdx" => Ok("tdx".into()),
+        other => Err(format!("Invalid confidential mode '{other}' (expected '', 'sev-snp', or 'tdx')")),
+    }
+}
+
+pub fn build_mem_security_args(
+    memory_mb: u64,
+    numa: bool,
+    hugepages: &str,
+    confidential: &str,
+    has_virtiofs: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if !has_virtiofs {
+        match hugepages {
+            "2M" => out.extend([
+                "-object".into(),
+                format!("memory-backend-file,id=mem0,size={memory_mb}M,mem-path=/dev/hugepages,share=on,prealloc=on"),
+                "-numa".into(),
+                "node,nodeid=0,memdev=mem0".into(),
+            ]),
+            "1G" => out.extend([
+                "-object".into(),
+                format!("memory-backend-file,id=mem0,size={memory_mb}M,mem-path=/dev/hugepages-1G,share=on,prealloc=on"),
+                "-numa".into(),
+                "node,nodeid=0,memdev=mem0".into(),
+            ]),
+            _ if numa => out.extend(["-numa".into(), "node,nodeid=0".into()]),
+            _ => {}
+        }
+    }
+    match confidential {
+        "sev-snp" => out.extend([
+            "-object".into(),
+            "sev-snp-guest,id=sev0,cbitpos=51,reduced-phys-bits=1".into(),
+            "-machine".into(),
+            "confidential-guest-support=sev0".into(),
+        ]),
+        "tdx" => out.extend([
+            "-object".into(),
+            "tdx-guest,id=tdx0".into(),
+            "-machine".into(),
+            "confidential-guest-support=tdx0".into(),
+        ]),
+        _ => {}
+    }
+    out
 }
 
 pub fn validate_cpuset(raw: &str) -> Result<String, String> {
@@ -622,6 +688,10 @@ pub struct UpdateVmRequest {
     pub hookscript: Option<String>,
     #[serde(default)]
     pub cpuset: Option<String>,
+    #[serde(default)]
+    pub hugepages: Option<String>,
+    #[serde(default)]
+    pub confidential: Option<String>,
 }
 
 impl UpdateVmRequest {
@@ -635,6 +705,7 @@ impl UpdateVmRequest {
             iothread, nic_model, mac_addr, startup_order, startup_delay, tags,
             clear_pending, remove_cloudinit, remove_virtiofs_idx, os_type,
             secure_boot, protection, rng, tablet, localtime, hookscript, cpuset,
+            hugepages, confidential,
         } = self;
         iso.is_some()
             && name.is_none() && sockets.is_none() && cores.is_none() && cpu_type.is_none()
@@ -651,6 +722,7 @@ impl UpdateVmRequest {
             && remove_virtiofs_idx.is_none() && os_type.is_none() && secure_boot.is_none()
             && protection.is_none() && rng.is_none() && tablet.is_none()
             && localtime.is_none() && hookscript.is_none() && cpuset.is_none()
+            && hugepages.is_none() && confidential.is_none()
     }
 }
 
@@ -2295,6 +2367,8 @@ pub fn create_vm(req: CreateVmRequest) -> Result<VmView, String> {
         extra_disk_meta: Vec::new(),
         hookscript: validate_hookscript(req.hookscript.as_deref().unwrap_or(""))?,
         cpuset: String::new(),
+        hugepages: String::new(),
+        confidential: String::new(),
     };
 
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
@@ -2510,6 +2584,12 @@ pub fn update_vm(id: u32, req: UpdateVmRequest) -> Result<VmConfig, String> {
     if let Some(ref cs) = req.cpuset {
         cfg.cpuset = validate_cpuset(cs)?;
     }
+    if let Some(ref hp) = req.hugepages {
+        cfg.hugepages = validate_hugepages(hp)?;
+    }
+    if let Some(ref cf) = req.confidential {
+        cfg.confidential = validate_confidential(cf)?;
+    }
     if let Some(rm_fs) = req.remove_virtiofs_idx {
         if rm_fs < cfg.virtiofs_shares.len() {
             cfg.virtiofs_shares.remove(rm_fs);
@@ -2698,8 +2778,9 @@ pub fn start_vm_with_incoming(id: u32, incoming_port: Option<u16>) -> Result<(),
             "-numa",
             "node,nodeid=0,memdev=mem0",
         ]);
-    } else if cfg.numa {
-        cmd.args(["-numa", "node,nodeid=0"]);
+    }
+    for a in build_mem_security_args(cfg.memory_mb, cfg.numa, &cfg.hugepages, &cfg.confidential, virtiofsd_bin.is_some()) {
+        cmd.arg(a);
     }
     if cfg.hibernated {
         cmd.args(["-loadvm", "cero-hibernate"]);
@@ -4966,5 +5047,21 @@ mod cpuset_tests {
         assert!(validate_cpuset("0,abc").is_err());
         assert!(validate_cpuset("0;id").is_err());
         assert!(validate_cpuset("5000").is_err());
+    }
+
+    #[test]
+    fn validates_hugepages_and_confidential_flags() {
+        assert_eq!(super::validate_hugepages("2mb").unwrap(), "2M");
+        assert_eq!(super::validate_hugepages("1G").unwrap(), "1G");
+        assert!(super::validate_hugepages("4G").is_err());
+        assert_eq!(super::validate_confidential("SEV-SNP").unwrap(), "sev-snp");
+        assert_eq!(super::validate_confidential("tdx").unwrap(), "tdx");
+        assert!(super::validate_confidential("sgx").is_err());
+        let args = super::build_mem_security_args(4096, true, "2M", "sev-snp", false);
+        assert!(args.iter().any(|a| a.contains("/dev/hugepages,share=on")));
+        assert!(args.iter().any(|a| a.contains("sev-snp-guest,id=sev0")));
+        let tdx = super::build_mem_security_args(2048, false, "", "tdx", true);
+        assert!(!tdx.iter().any(|a| a.contains("mem0")));
+        assert!(tdx.iter().any(|a| a.contains("tdx-guest,id=tdx0")));
     }
 }

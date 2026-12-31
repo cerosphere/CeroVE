@@ -102,8 +102,8 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, Str
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "No private key found in PEM".to_string())?;
 
-    let builder = ServerConfig::builder();
     #[allow(deprecated)]
+    let builder = ServerConfig::builder();
     let cfg = if Path::new(CLUSTER_CA_CERT).is_file() {
         let ca_file = File::open(CLUSTER_CA_CERT).map_err(|e| format!("cluster CA open: {e}"))?;
         let mut ca_reader = BufReader::new(ca_file);
@@ -111,6 +111,7 @@ fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor, Str
         for cert in rustls_pemfile::certs(&mut ca_reader) {
             roots.add(cert.map_err(|e| format!("cluster CA parse: {e}"))?).map_err(|e| format!("cluster CA add: {e}"))?;
         }
+        #[allow(deprecated)]
         let verifier = tokio_rustls::rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
             .allow_unauthenticated()
             .build()

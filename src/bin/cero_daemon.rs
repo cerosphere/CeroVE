@@ -103,7 +103,7 @@ use cero_core::lxc::{
     UpdateContainerRequest,
 };
 use cero_core::network::{
-    add_bond, add_bridge, add_vlan, apply_network, delete_interface, get_network_pending_diff,
+    add_bond, add_bridge, add_vlan, delete_interface, get_network_pending_diff,
     list_interfaces, revert_network_pending, update_interface, CreateBondRequest,
     CreateBridgeRequest, CreateVlanRequest, UpdateInterfaceRequest,
 };
@@ -673,6 +673,7 @@ async fn main() {
         .route("/api/v1/network/bond", post(api_add_bond))
         .route("/api/v1/network/vlan", post(api_add_vlan))
         .route("/api/v1/network/apply", post(api_apply_network))
+        .route("/api/v1/network/confirm", post(api_confirm_network))
         .route("/api/v1/network/revert", post(api_revert_network))
         .route("/api/v1/network/{name}", put(api_update_interface).delete(api_delete_interface))
         .route("/api/v1/tasks", get(api_list_tasks))
@@ -3622,7 +3623,7 @@ async fn api_history(
 
 async fn api_list_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = require_auth(&state, &headers).await { return e.into_response(); }
-    Json(json!({ "data": list_interfaces(), "pending_diff": get_network_pending_diff() })).into_response()
+    Json(json!({ "data": list_interfaces(), "pending_diff": get_network_pending_diff(), "rollback_pending": cero_core::network::network_rollback_status() })).into_response()
 }
 
 async fn api_revert_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -3644,12 +3645,27 @@ async fn api_add_bridge(State(state): State<AppState>, headers: HeaderMap, Json(
     }
 }
 
-async fn api_apply_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+#[derive(Deserialize)]
+struct ApplyNetworkRequest {
+    #[serde(default)]
+    rollback_secs: u64,
+}
+
+async fn api_apply_network(State(state): State<AppState>, headers: HeaderMap, body: Option<Json<ApplyNetworkRequest>>) -> impl IntoResponse {
     if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
-    let res = apply_network();
+    let secs = body.map(|b| b.rollback_secs).unwrap_or(0);
+    let res = cero_core::network::apply_network_with_rollback(secs);
     state.tasks.record_instant("network-apply", "ifreload", &res).await;
     match res {
-        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Ok(()) => Json(json!({ "ok": true, "rollback": cero_core::network::network_rollback_status() })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn api_confirm_network(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = require_admin(&state, &headers).await { return e.into_response(); }
+    match cero_core::network::confirm_network_apply() {
+        Ok(()) => Json(json!({ "ok": true, "confirmed": true })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
 }
