@@ -1176,6 +1176,8 @@ export async function handleDcSubmit(e, formId, ctx) {
           smtp_to: String(fd.get("smtp_to") || ""),
           notify_on_backup: fd.get("notify_on_backup") === "1",
           notify_on_ha: fd.get("notify_on_ha") === "1",
+          notify_on_health: fd.get("notify_on_health") === "1",
+          muted_alerts: String(fd.get("muted_alerts") || "").split(",").map((s) => s.trim()).filter(Boolean),
           subject_template: String(fd.get("subject_template") || "").trim(),
           body_template: String(fd.get("body_template") || "").trim(),
           matchers: state.notifications?.matchers || [],

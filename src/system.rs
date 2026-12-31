@@ -95,6 +95,10 @@ pub struct NotificationConfig {
     pub notify_on_backup: bool,
     #[serde(default = "default_notify_true")]
     pub notify_on_ha: bool,
+    #[serde(default = "default_notify_true")]
+    pub notify_on_health: bool,
+    #[serde(default)]
+    pub muted_alerts: Vec<String>,
     #[serde(default)]
     pub subject_template: String,
     #[serde(default)]
@@ -422,6 +426,7 @@ pub fn get_notification_config() -> NotificationConfig {
             smtp_port: 587,
             notify_on_backup: true,
             notify_on_ha: true,
+            notify_on_health: true,
             ..NotificationConfig::default()
         });
     cfg.webhook_url = crate::auth::unseal_secret_or_empty(&cfg.webhook_url, "notifications.webhook_url");
@@ -482,6 +487,19 @@ pub fn allowed_notification_targets(cfg: &NotificationConfig, title: &str, messa
         }
     }
     out
+}
+
+pub fn is_alert_muted(cfg: &NotificationConfig, key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    cfg.muted_alerts.iter().any(|raw| {
+        let m = raw.trim().to_ascii_lowercase();
+        if m.is_empty() { return false; }
+        if let Some(prefix) = m.strip_suffix('*') {
+            k.starts_with(prefix)
+        } else {
+            k == m
+        }
+    })
 }
 
 pub fn render_notify_template(tpl: &str, title: &str, message: &str) -> String {
@@ -1608,6 +1626,13 @@ mod tests {
         assert_eq!(render_notify_subject("[Alert] {title}", "Disk", "Full"), "[Alert] Disk");
         assert_eq!(render_notify_body("--- No reply", "Health", "md127 degraded"), "md127 degraded\n\n--- No reply");
         assert_eq!(render_notify_body("Event: {message}", "Health", "md127 degraded"), "Event: md127 degraded");
+        let legacy: NotificationConfig = serde_json::from_str(r#"{"smtp_port":465}"#).unwrap();
+        assert!(legacy.notify_on_health);
+        assert!(legacy.muted_alerts.is_empty());
+        cfg.muted_alerts = vec!["mdadm-degraded".into(), "pool-full-*".into()];
+        assert!(is_alert_muted(&cfg, "MDADM-DEGRADED"));
+        assert!(is_alert_muted(&cfg, "pool-full-local"));
+        assert!(!is_alert_muted(&cfg, "smart-fail-sda"));
         assert_eq!(resolve_notification_targets(&cfg, "any", "any", Some("webhook"), None).unwrap(), vec!["webhook"]);
         assert_eq!(resolve_notification_targets(&cfg, "any", "any", None, Some("backup-only")).unwrap(), vec!["smtp"]);
         assert!(resolve_notification_targets(&cfg, "any", "any", None, Some("missing")).is_err());

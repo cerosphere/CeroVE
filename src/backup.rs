@@ -3640,7 +3640,14 @@ pub async fn run_due_pbs_jobs() {
         if !job.enabled { continue; }
         let due = job.last_run == 0 || now.saturating_sub(job.last_run) >= job.interval_hours.max(1) * 3600;
         if due {
-            let _ = run_pbs_job_now(job.id).await;
+            let res = run_pbs_job_now(job.id).await;
+            if crate::system::get_notification_config().notify_on_backup {
+                let (title, body) = match &res {
+                    Ok(msg) => ("PBS Job Completed", format!("PBS {} job #{} ({}): {msg}", job.kind, job.id, job.repository)),
+                    Err(e) => ("PBS Job Failed", format!("PBS {} job #{} ({}) failed: {e}", job.kind, job.id, job.repository)),
+                };
+                let _ = crate::system::dispatch_notification(title, &body).await;
+            }
         }
     }
 }

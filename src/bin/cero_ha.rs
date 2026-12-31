@@ -40,9 +40,19 @@ async fn main() {
             interval.tick().await;
             if ticks % 1440 == 0 {
                 match maybe_auto_renew_acme().await {
-                    Ok(Some(msg)) => println!("cero-ha ACME: {msg}"),
+                    Ok(Some(msg)) => {
+                        println!("cero-ha ACME: {msg}");
+                        if cero_core::system::get_notification_config().notify_on_health {
+                            let _ = cero_core::system::dispatch_notification("ACME Certificate Renewed", &msg).await;
+                        }
+                    }
                     Ok(None) => {}
-                    Err(e) => eprintln!("cero-ha ACME error: {e}"),
+                    Err(e) => {
+                        eprintln!("cero-ha ACME error: {e}");
+                        if cero_core::system::get_notification_config().notify_on_health {
+                            let _ = cero_core::system::dispatch_notification("ACME Auto-Renew Failed", &e).await;
+                        }
+                    }
                 }
             }
             ticks = ticks.wrapping_add(1);
@@ -138,9 +148,18 @@ async fn main() {
                     }
                 }
             }
+            let ncfg = cero_core::system::get_notification_config();
+            if !ncfg.notify_on_health {
+                active_alerts.clear();
+                continue;
+            }
             let current_keys: std::collections::HashSet<&str> = alerts.iter().map(|(k, _)| k.as_str()).collect();
             active_alerts.retain(|k, _| current_keys.contains(k.as_str()));
             for (key, msg) in alerts {
+                if cero_core::system::is_alert_muted(&ncfg, &key) {
+                    active_alerts.remove(&key);
+                    continue;
+                }
                 if active_alerts.get(&key).map(String::as_str) != Some(msg.as_str()) {
                     active_alerts.insert(key, msg.clone());
                     let _ = cero_core::system::dispatch_notification_filtered("Cero VE Health Alert", &msg, None, None).await;

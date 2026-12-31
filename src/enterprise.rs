@@ -1229,6 +1229,8 @@ pub async fn maybe_auto_renew_acme() -> Result<Option<String>, String> {
     }
     let ok = tokio::process::Command::new("openssl")
         .args(["x509", "-checkend", "2592000", "-noout", "-in", cert])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .await
         .map(|s| s.success())
